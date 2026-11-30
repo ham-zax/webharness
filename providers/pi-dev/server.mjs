@@ -70,8 +70,8 @@ const FILE_ACCESS_INSTRUCTIONS = [
 ].join('\n');
 
 // Token-cost rules for every client: each tool result stays in context and is re-billed on every later turn.
-const PUEUE_ROUTING = 'Queue long or duration-uncertain noninteractive work (builds, tests, installs) with pueue: just queue / pueue add --escape --print-task-id -- ...';
-const TERMINAL_ROUTING = 'For interactive or human-watched work, use terminal/terminal_open, then dev/wait and terminal/terminal_read.';
+const PUEUE_ROUTING = 'Queue finite jobs of long or uncertain duration (builds, tests, installs) with just queue <argv...> or pueue add --escape --print-task-id -- <argv...>. For shell syntax, pass bash, -lc, and the script as separate arguments. Capture the task ID and use dev/wait with pueue_task and task_id.';
+const TERMINAL_ROUTING = 'For interactive or human-watched work, use terminal/terminal_open, then dev/wait and terminal/terminal_read. Start persistent dev servers with terminal/terminal_open and check readiness with dev/wait using http_ready.';
 const DETACH_FALLBACK = 'Use detach=true only as a fallback when pueued is unavailable. It survives RPC disconnect. A bridge restart ends the job.';
 
 const EXECUTION_EFFICIENCY_INSTRUCTIONS = [
@@ -80,6 +80,7 @@ const EXECUTION_EFFICIENCY_INSTRUCTIONS = [
   '- Use run_script for short workflows that compute arguments dynamically. Print a summary and use exec(argv=["just", ...]) for recipes.',
   '- Use a direct tool for a single operation. Check command exit results before dependent steps; exec and bash can return failure text without throwing.',
   `- When Local is available, pack 2+ mixed ops/turn into one local_fallback_dispatch(calls:[...]) batch (concurrency for reads, sequential:true for edit->verify), or use tool_batch for independent calls to one downstream server/tool. run_script calls Dev tools only and cannot call wait. Use dev/exec or dev/bash for short known-duration commands (<15s). ${PUEUE_ROUTING} ${TERMINAL_ROUTING} ${DETACH_FALLBACK}`,
+  '- For an immediate Pueue status check, use just queue-status <id> in the WebHarness checkout or pueue log --json --lines 0 <id> elsewhere.',
   '- Quiet output: send builds and test runs to a /tmp log and print only the exit status plus the tail or failing lines (normally 25 lines or fewer); never dump schemas, full diffs, or passing-test output. Truncated outputs print a saved remote log path; inspect it with read(path=...). Call review_changes once after the final related edit instead of repeating Git status or diff (pass rev="HEAD~3..HEAD" or a commit SHA to inspect history read-only).',
   '- Localized bugs: when the report names a file, line, and reproduction, read that scope and verify with a targeted test before widening the investigation. Do not skip validation.',
   '- Deployment: after changing a running service, decide whether it needs a restart or reload, then confirm with a harmless readiness check before claiming it is live.',
@@ -574,7 +575,7 @@ if (pathMode === 'user') {
 if (mode === 'unrestricted') {
   registerTool('exec', {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    description: `Run structured argv with no shell parsing. Arguments are passed literally. Use for short known-duration commands (<15s). Queue long noninteractive work with Pueue. For detached jobs, wait on the exit file with companion_log_path. Output is bounded and truncated output has a retained-file path.`,
+    description: 'Run structured argv with no shell parsing. Arguments are passed literally. Use for short known-duration commands (<15s). Queue long noninteractive work with Pueue when it has a completion point. Start persistent dev servers with terminal/terminal_open. For detached jobs, wait on the exit file with companion_log_path. Output is bounded and truncated output has a retained-file path.',
   inputSchema: z.object({
       argv: z.array(z.string()).min(1).max(256).describe('Executable name/path followed by literal arguments. Do not add shell quoting around individual elements.'),
       cwd: cwdPath.optional(),
@@ -609,7 +610,7 @@ if (mode === 'unrestricted') {
 
   registerTool('bash', {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    description: `Run a noninteractive Bash program for short known-duration commands (<15s) that need pipes, redirects or other shell syntax. Use dev/exec for literal argv. Queue long noninteractive work with Pueue. For detached jobs, wait on the exit file with companion_log_path. Output is bounded.`,
+    description: 'Run a noninteractive Bash program for short known-duration commands (<15s) that need pipes, redirects or other shell syntax. Use dev/exec for literal argv. Queue long noninteractive work with Pueue when it has a completion point. Start persistent dev servers with terminal/terminal_open. For detached jobs, wait on the exit file with companion_log_path. Output is bounded.',
   inputSchema: z.object({
       command: z.string().min(1),
       cwd: cwdPath.optional(),

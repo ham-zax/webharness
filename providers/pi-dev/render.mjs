@@ -45,7 +45,7 @@ export function renderBashText(result) {
     status += ` · ${(result.duration_ms / 1000).toFixed(1)}s`;
   }
   if (result.timed_out) {
-    annotations.push('Hint: queue long noninteractive work with just queue <argv...>. Use terminal_open + dev/wait for interactive work, or detach:true + dev/wait if Pueue is unavailable.');
+    annotations.push('Hint: queue finite jobs with just queue <argv...>. Use terminal_open + dev/wait for interactive work or persistent dev servers (http_ready). Use detach:true + dev/wait if Pueue is unavailable.');
   }
   annotations.push(`[${status}]`);
   return appendLines(result.output, annotations);

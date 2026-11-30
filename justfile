@@ -69,14 +69,20 @@ lint:
     fi
     ./node_modules/.bin/oxlint
 
-# Queue any long command in pueued (parallel=1, survives bridge restarts).
+# Queue a finite job in pueued (parallel=1, survives bridge restarts).
 queue *CMD:
     #!/usr/bin/env bash
     exec pueue add --escape --print-task-id -- "$@"
 
-# Show compact pueue queue status.
-queue-status:
-    pueue status
+# Show the Pueue queue or one task's status without its log.
+queue-status ID="":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ -z "$1" ]]; then
+      exec pueue status
+    fi
+    pueue log --json --lines 0 -- "$1" |
+      jq -ce --arg id "$1" '(.[$id].task // error("Pueue task \($id) not found")) | {id, group, label, status}'
 
 # Show pueue log for a task ID.
 queue-log ID:

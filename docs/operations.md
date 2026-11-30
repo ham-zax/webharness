@@ -140,13 +140,16 @@ scripts/install-pueued-user.sh
 | Work | Route |
 | --- | --- |
 | Short commands with a known duration under 15 seconds | Use `dev/exec` for argv or `dev/bash` for shell syntax. |
-| Long or duration-uncertain noninteractive work such as builds, tests, and installs | Queue literal argv with `just queue <argv...>` or `pueue add --escape --print-task-id -- <argv...>`. Wait with `dev/wait` using `pueue_task`. |
+| Finite noninteractive work of long or uncertain duration, such as builds, tests, and installs | Queue literal argv with `just queue <argv...>` or `pueue add --escape --print-task-id -- <argv...>`. Capture the task ID and wait with `dev/wait` using `pueue_task`. |
+| Persistent dev servers | Start with `terminal/terminal_open` and check readiness with `dev/wait` using `http_ready`. Read startup output with `terminal/terminal_read`. |
 | Interactive or human-watched work | Start with `terminal/terminal_open`, observe with `dev/wait`, then inspect with `terminal/terminal_read`. |
 | Long noninteractive work when `pueued` is unavailable | Use `dev/exec` or `dev/bash` with `detach=true`. The job survives RPC disconnect and ends on bridge restart. Watch its exit file with `dev/wait` and read its log. |
 
 Use `dev/read(path="app.log", tail=50)` to read the last 50 lines, with file text capped at 16 KiB and line-range guidance for reading earlier lines. Set `tail` on individual `targets` to mix tail reads with forward pages in one call. Use a positive integer and omit `offset` and outline mode on tail targets. A batch reports runtime errors beside the relevant paths and returns an MCP error when every target fails.
 
-For a shell program, use `pueue add --print-task-id -- bash -lc '<cmd>'`. For submissions you may need to recover after a dropped reply, assign a stable operation key with `--label <op_key>`. Inspect `pueue status --json "label=<op_key>"` for the exact label and reuse the existing ID if you find it. A missing label leaves the outcome unknown because completed tasks may have been cleaned. Pueue permits duplicate labels, so avoid concurrent submissions with the same key.
+For a shell program, use `just queue bash -lc '<cmd>'` or `pueue add --escape --print-task-id -- bash -lc '<cmd>'`. Pass `bash`, `-lc`, and the script as three arguments. For submissions you may need to recover after a dropped reply, assign a stable operation key with `--label <op_key>`. Inspect `pueue status --json "label=<op_key>"` for the exact label and reuse the existing ID if you find it. A missing label leaves the outcome unknown because completed tasks may have been cleaned. Pueue permits duplicate labels, so avoid concurrent submissions with the same key.
+
+For an immediate state check, `just queue-status <id>` prints a single JSON record with the task's group, label, and status. Outside the WebHarness checkout, use `pueue log --json --lines 0 <id>` for a single task lookup.
 
 Arm `dev/wait` with a name and `condition: {kind: "pueue_task", task_id: 0}`, replacing `0` with the returned ID. You can pass `label` instead of `task_id`. The label must match exactly one task. The wait pins the task ID and its creation time across resumes, polling via `pueue log --json --lines 0 <id>` to avoid full-history status payloads. A matched wait reports the job result, including failures, and bounds log evidence to 8 KiB. Set `tail_lines` to 0 for a result without logs, or 1–100 to control the tail (default 40). Inside `local_fallback_dispatch(..., sequential: true, stop_on_error: true)`, a `dev/wait` that returns `pending`, `timed_out`, `cancelled`, `failed`, or a non-`Success` `pueue_task` result stops subsequent dependent steps cleanly.
 
@@ -155,7 +158,7 @@ For a detached Dev job, pass its exit path to `file_exists` and add `companion_l
 Repository `justfile` recipes (compact output, zero inline shell pipelines):
 
 - `just test-fast` / `test-pidev` / `test-shell` / `test-all`: log-redirected test suites printing only counts and failures.
-- `just queue <argv...>` / `queue-status` / `queue-log <id>`: submit and inspect `pueue` background tasks.
+- `just queue <argv...>` / `queue-status [id]` / `queue-log <id>`: submit and inspect `pueue` background tasks.
 - `just diff [args]` / `just loc`: AST diffs (`difft`) and LOC counts (`scc`) with standard fallbacks.
 - `just inspect-dev` / `inspect-local` / `inspect-mcp`: probe MCP servers directly via `mcp-inspector --cli`.
 - `just host-audit` / `init-connector-policy` / `render` / `status` / `deploy` / `update` / `ship "<msg>"`: audit, starter policy init, and standalone publish/deploy helpers (never mix `ship`/`deploy`/`update` into multi-step `calls[]` batches).

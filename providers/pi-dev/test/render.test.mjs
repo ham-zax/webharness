@@ -69,7 +69,7 @@ test('capped retained output is labeled as partial rather than full', () => {
 test('timeout is rendered as a native exceptional annotation with recovery hint', () => {
   assert.equal(
     renderBashText(record({ timed_out: true, exit_code: null, timeout_seconds: 30 })),
-    'Hint: queue long noninteractive work with just queue <argv...>. Use terminal_open + dev/wait for interactive work, or detach:true + dev/wait if Pueue is unavailable.\n[timed out after 30s · 0.0s]'
+    'Hint: queue finite jobs with just queue <argv...>. Use terminal_open + dev/wait for interactive work or persistent dev servers (http_ready). Use detach:true + dev/wait if Pueue is unavailable.\n[timed out after 30s · 0.0s]'
   );
 });
 

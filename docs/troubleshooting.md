@@ -7,7 +7,8 @@ Start with `webharness doctor` for configuration/reference-environment issues an
 That is usually a connector/RPC request-duration limit, not a WSL process limit.
 
 - For known commands under 15 seconds, use Dev `exec` for literal argv or `bash` for shell syntax.
-- Queue long or duration-uncertain noninteractive work with Pueue and wait using `dev/wait` with `pueue_task`. If Pueue is unavailable, use `detach=true` and wait for the exit file.
+- Queue finite jobs of long or uncertain duration with Pueue and wait on the returned ID using `dev/wait` with `pueue_task`. For a quick status check, use `just queue-status <id>` in the WebHarness checkout. If Pueue is unavailable, use `detach=true` and wait for the exit file.
+- For a persistent dev server, use `terminal/terminal_open` and check readiness with `dev/wait` using `http_ready`.
 - For interactive or human-watched work, use `terminal/terminal_open`, observe it with `dev/wait`, and inspect output with `terminal/terminal_read`.
 
 Dev's internal `timeout_seconds` is capped at 300 seconds. The client RPC budget controls how long the caller can wait for the response.

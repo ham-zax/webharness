@@ -59,7 +59,7 @@ export function createLocalBrokerServer({ broker } = {}) {
 
   const mcp = new McpServer(
     { name: 'local-tools', version: '0.1.0' },
-    { instructions: 'Use fallback_dispatch for ordered Dev and Local calls or parallel reads. Discover configured routes through tool_list and inspect schemas as needed. Dev may be fallback-only. Use dev/exec or dev/bash for known commands under 15s, Pueue for longer noninteractive work, and terminal/terminal_open with dev/wait for interactive work. For optional skill-library guidance, honor the configured workflow and invocation rules. Use find_skills then read_skill. Discovery is offline by default. Jev requires operator enablement and sends supplied context and approved evidence to TypeSafe.' }
+    { instructions: 'Use fallback_dispatch for ordered Dev and Local calls or parallel reads. Discover configured routes through tool_list and inspect schemas as needed. Dev may be fallback-only. Use dev/exec or dev/bash for known commands under 15s. Queue finite jobs of long or uncertain duration with Pueue using literal argv, then wait on the returned ID with dev/wait pueue_task. Use terminal/terminal_open with dev/wait for interactive work and persistent dev servers (http_ready). For optional skill-library guidance, honor the configured workflow and invocation rules. Use find_skills then read_skill. Discovery is offline by default. Jev requires operator enablement and sends supplied context and approved evidence to TypeSafe.' }
   );
   mcp.server.registerCapabilities({ tools: {} });
   mcp.server.setRequestHandler('tools/list', async () => ({ tools: [

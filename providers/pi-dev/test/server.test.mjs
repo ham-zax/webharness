@@ -242,7 +242,10 @@ test('built-in instructions ship token-efficiency rules ahead of the owner conte
     assert.match(published, /pack 2\+ mixed ops\/turn into one local_fallback_dispatch\(calls:\[\.\.\.\]\)/);
     assert.match(published, /tool_batch for independent calls to one downstream server\/tool/);
     assert.match(published, /short known-duration commands \(<15s\)/);
-    assert.match(published, /duration-uncertain noninteractive work.*just queue \/ pueue add --escape --print-task-id/);
+    assert.match(published, /Queue finite jobs.*just queue <argv\.\.\.> or pueue add --escape --print-task-id -- <argv\.\.\.>/);
+    assert.match(published, /pass bash, -lc, and the script as separate arguments.*Capture the task ID and use dev\/wait with pueue_task and task_id/);
+    assert.match(published, /persistent dev servers.*terminal\/terminal_open.*dev\/wait using http_ready/);
+    assert.match(published, /just queue-status <id>.*pueue log --json --lines 0 <id>/);
     assert.match(published, /detach=true only as a fallback when pueued is unavailable/);
     assert.match(published, /review_changes once after the final related edit/);
     assert.match(published, /restart or reload/);
