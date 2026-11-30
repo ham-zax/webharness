@@ -6,19 +6,15 @@ Start with `webharness doctor` for configuration/reference-environment issues an
 
 That is usually a connector/RPC request-duration limit, not a WSL process limit.
 
-Treat direct Dev `exec`/`bash` as short-RPC work only. Use 45 seconds as the routing target; if runtime is uncertain or may approach a minute, the mandatory Personal Workstation path is:
+- For known commands under 15 seconds, use Dev `exec` for literal argv or `bash` for shell syntax.
+- Queue long or duration-uncertain noninteractive work with Pueue and wait using `dev/wait` with `pueue_task`. If Pueue is unavailable, use `detach=true` and wait for the exit file.
+- For interactive or human-watched work, use `terminal/terminal_open`, observe it with `dev/wait`, and inspect output with `terminal/terminal_read`.
 
-1. start the work through Local `server="terminal"` with `terminal_open` in a durable Terminal session;
-2. use Dev `wait` for `terminal_exit`, `terminal_output`, a port, file, HTTP, or another readiness condition;
-3. call Local `server="terminal"`, tool `terminal_read`, for incremental or final output.
-
-The Dev provider can accept a larger internal `timeout_seconds`, but that does not extend the model-facing connector lifetime. Do not put a long suite into one direct MCP `exec`/`bash` request and interpret a transport timeout as a command failure.
-
-A `timeout_seconds` value above 300 is rejected before the command runs, with `timeout_seconds must be from 1 to 300`. The cap is deliberate, because the deadline cannot outlive the connector window. Do not raise it. Use the Terminal and `wait` path above, or pass `detach=true` to `exec` or `bash` and wait on its exit file.
+Dev's internal `timeout_seconds` is capped at 300 seconds. The client RPC budget controls how long the caller can wait for the response.
 
 **Per-client RPC budgets & soft auto-detach:** When `connector-policy.yaml` sets `rpc_budget_seconds` (`10..300`, e.g. `25` for Gemini or `40` default), `wake-proxy` sends `x-webharness-rpc-budget-ms` and patched 1MCP propagates `_meta["webharness/rpc-budget-ms"]` to Local and Dev:
 
-- Direct `exec`/`bash` commands running longer than `rpc_budget_seconds - 3s` automatically promote to durable background jobs (`stateDir/jobs/<jobId>.{log,exit}`) with a hard kill cap (`timeout_seconds`, default `120s`), returning partial output and the exact `wait(condition={kind:"file_exists",path:"..."})` follow-up.
+- Direct `exec`/`bash` commands running longer than `rpc_budget_seconds - 3s` automatically promote to durable background jobs (`stateDir/jobs/<jobId>.{log,exit}`) with a hard kill cap (`timeout_seconds`, default `120s`), returning partial output and the exact `wait(condition={kind:"file_exists",path:"...",companion_log_path:"..."})` follow-up.
 - `browser-daily/execute` defaults/clamps `timeoutMs` to `rpc_budget_seconds - 3s`.
 - `wait` clamps `hold_seconds` to `rpc_budget_seconds - 5s` so durable waits return `pending` before the client disconnects.
 - Sequential `local_fallback_dispatch(sequential: true)` batches track cumulative wall-clock time against the budget, forwarding the remaining milliseconds to each step and cleanly pausing remaining steps with `DEFERRED_AFTER_PROMOTION` or `DEFERRED_RPC_BUDGET` instead of timing out the outer RPC.

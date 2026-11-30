@@ -687,6 +687,7 @@ export class LazyIdleSupervisor {
     if (typeof isPinned !== 'function') throw new TypeError('isPinned function is required');
     this.isPinned = isPinned;
     this.startFn = start;
+    this.lastStartError = null;
     this.idleMs = idleMs;
     this.inner = null;
     this.startPromise = null;
@@ -706,7 +707,7 @@ export class LazyIdleSupervisor {
     if (this.closed) return 'closed';
     if (this.startPromise) return 'starting';
     if (this.closePromise) return 'stopping';
-    return this.inner?.alive ? 'running' : 'asleep';
+    return this.inner?.alive ? 'running' : 'idle_on_demand';
   }
 
   clearTimer() {
@@ -749,6 +750,10 @@ export class LazyIdleSupervisor {
         let inner;
         try {
           inner = await this.startFn({ signal: controller.signal });
+          this.lastStartError = null;
+        } catch (error) {
+          this.lastStartError = (error instanceof Error ? error.message : String(error)).slice(0, 256);
+          throw error;
         } finally {
           if (this.startAbortController === controller) this.startAbortController = null;
         }
@@ -841,15 +846,19 @@ export class DirectLocalServerPool {
     }
     if (hasStarting) return 'starting';
     if (hasStopping) return 'stopping';
-    return 'asleep';
+    return 'idle_on_demand';
   }
 
   serverState(server) {
     if (this.closed) return 'closed';
     const entry = this.entries.get(server);
-    if (!entry) return 'asleep';
+    if (!entry) return 'idle_on_demand';
     if (entry.permanentlyExited) return 'stopped';
     return entry.supervisor.state;
+  }
+
+  serverStartError(server) {
+    return this.entries.get(server)?.supervisor.lastStartError;
   }
 
   isServerLive(server) {

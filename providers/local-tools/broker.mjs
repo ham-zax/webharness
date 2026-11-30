@@ -1,4 +1,4 @@
-import { MIN_RPC_BUDGET_MS, currentCall, markMutation, toolResultErrorCode } from '../pi-dev/call-diagnostics.mjs';
+import { MIN_RPC_BUDGET_MS, WAIT_OUTCOME_META, currentCall, markMutation, toolResultErrorCode } from '../pi-dev/call-diagnostics.mjs';
 import { explainSchemaViolation, looksLikeSchemaValidationError } from '../../lib/schema-hint.mjs';
 import {
   DEV_ROUTE_ARG_HINTS,
@@ -70,6 +70,16 @@ function boundedDuration(value, fallback, name) {
 
 function isFailedBatchEntryResult(route, result) {
   if (result?.isError === true) return true;
+  if (route.server === 'dev' && route.tool === 'wait') {
+    const { status, pueueResult } = result?._meta?.[WAIT_OUTCOME_META] ?? {};
+    if (status !== undefined && status !== 'matched') return true;
+    if (pueueResult !== undefined) return pueueResult !== 'Success';
+    // Older Dev providers expose the outcome in the first text line.
+    const text = result?.content?.find(item => item.type === 'text')?.text ?? '';
+    if (/^(?:pending|timeout|failed|cancelled)\s/.test(text)) return true;
+    const terminal = /^matched \S+ pueue_task=\d+ result=(\S+)/.exec(text);
+    return terminal !== null && terminal[1] !== 'Success';
+  }
   if (route.server === 'dev' && (route.tool === 'exec' || route.tool === 'bash')) {
     return hasUnsuccessfulDevCommandFooter(result);
   }
@@ -242,9 +252,9 @@ function matchesQuery(item, query) {
     .some(value => value.toLowerCase().includes(needle));
 }
 
-function conciseServer(server, backendState) {
+function conciseServer(server, backendState, lastStartError) {
   // Configured capability is known; per-server readiness and counts require waking it.
-  return { server, available: null, toolCount: null, backendState };
+  return { server, available: null, toolCount: null, backendState, ...(lastStartError ? { lastStartError } : {}) };
 }
 
 function matchesServerQuery(item, query) {
@@ -576,7 +586,7 @@ export class LocalToolBroker {
           : (this.inner.state ?? 'unknown')
       );
       const matching = Array.from(publicServers)
-        .map(name => conciseServer(name, serverStateFor(name)))
+        .map(name => conciseServer(name, serverStateFor(name), this.inner.serverStartError?.(name)))
         .filter(item => matchesServerQuery(item, selectedQuery));
       const servers = matching.slice(offset, offset + selectedLimit);
       const nextOffset = offset + servers.length;

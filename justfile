@@ -69,8 +69,10 @@ lint:
     ./node_modules/.bin/oxlint
 
 # Queue any long command in pueued (parallel=1, survives bridge restarts).
+[positional-arguments]
 queue *CMD:
-    pueue add --print-task-id -- {{CMD}}
+    #!/usr/bin/env bash
+    exec pueue add --escape --print-task-id -- "$@"
 
 # Show compact pueue queue status.
 queue-status:
@@ -151,18 +153,154 @@ status:
 telemetry *ARGS="":
     node scripts/analyze-telemetry.mjs {{ARGS}}
 
-# Compact factual snapshot (git + pueue + tmux) for zero-hallucination session handoffs.
+# Compact, read-only snapshot for session handoffs.
 handoff-state:
-    @echo "=== git ==="
-    @git rev-parse --is-inside-work-tree >/dev/null 2>&1 && { \
-      echo "branch: $(git rev-parse --abbrev-ref HEAD) ($(git rev-parse --short HEAD))"; \
-      status="$(git status --short | head -n 30)"; \
-      if [ -n "$status" ]; then printf '%s\n' "$status"; else echo "clean working tree"; fi; \
-    } || echo "not a git repo"
-    @echo "=== pueue ==="
-    @if command -v pueue >/dev/null 2>&1; then pueue status 2>&1 || true; else echo "pueue: not installed"; fi
-    @echo "=== tmux ==="
-    @if command -v tmux >/dev/null 2>&1; then tmux list-sessions 2>/dev/null || echo "no active tmux sessions"; else echo "tmux: not installed"; fi
+    #!/usr/bin/env bash
+    set -euo pipefail
+    echo "=== host ==="
+    arch="$(uname -m 2>/dev/null || echo unknown)"
+    free="$(df -hP "${HOME:-.}" 2>/dev/null | awk 'NR == 2 { print $4 }')" || free=
+    printf 'arch: %s | home disk available: %s\n' "$arch" "${free:-unknown}"
+    state_base="${XDG_STATE_HOME:-${HOME:-.}/.local/state}/mcp-dev-bridge"
+    bridge_state="${MCP_BRIDGE_STATE_DIR:-$state_base}"
+    config="${MCP_LOCAL_INNER_CONFIG:-$bridge_state/local-1mcp/mcp.json}"
+    if command -v node >/dev/null 2>&1; then
+      lease_dir="$(node -e '
+        const fs = require("node:fs");
+        try {
+          const config = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+          process.stdout.write(config.mcpServers?.host?.env?.MCP_HOST_STATE_DIR || "");
+        } catch (error) { if (error.code !== "ENOENT") console.error("local config:", error.message); }
+      ' "$config")"
+      lease="${MCP_HOST_STATE_DIR:-${lease_dir:-$state_base/host}}/keep-awake.json"
+      node --input-type=module - "$lease" <<'JS'
+    import { readWindowsKeepAwakeLease } from './providers/pi-dev/windows-power.mjs';
+    try {
+      const lease = await readWindowsKeepAwakeLease(process.argv[2]);
+      if (!lease) {
+        console.log('keep-awake: no recorded lease');
+      } else {
+        const prefix = 'keep-awake: last recorded (unverified live)';
+        if (lease.state === 'active') {
+          const remaining = Date.parse(lease.expires_at) - Date.now();
+          const reason = lease.reason.replace(/\s+/g, ' ').slice(0, 120);
+          console.log('%s active (%s, reason: %s)', prefix, remaining > 0 ? '~' + Math.ceil(remaining / 60000) + 'm left' : 'expiry passed', reason);
+        } else if (lease.state === 'sleep_pending') {
+          const grace = lease.until_ms > Date.now() ? 'grace window open' : 'grace window elapsed';
+          console.log('%s sleep_pending (%s)', prefix, grace);
+        } else {
+          console.log('%s acquiring', prefix);
+        }
+      }
+    } catch (error) {
+      console.log('keep-awake: %s', error.message.toLowerCase().replace('corrupt windows keep-awake lease', 'corrupt lease'));
+    }
+    JS
+    else
+      echo "node: not installed (cannot inspect keep-awake state)"
+    fi
+    echo "=== git ==="
+    if ! command -v git >/dev/null 2>&1; then
+      echo "git: not installed"
+    elif git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+      branch="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || git symbolic-ref --short HEAD)"
+      head="$(git rev-parse --short HEAD 2>/dev/null || echo unborn)"
+      printf 'branch: %s (%s)\n' "$branch" "$head"
+      status="$(git --no-optional-locks status --short)"
+      if [ -n "$status" ]; then
+        awk 'NR <= 30 {print} END {if (NR > 30) printf "... git status truncated (+%d entries)\n", NR - 30}' <<< "$status"
+      else
+        echo "clean working tree"
+      fi
+    else
+      echo "not a git repo"
+    fi
+    echo "=== pueue ==="
+    if ! command -v pueue >/dev/null 2>&1; then
+      echo "pueue: not installed"
+    elif command -v node >/dev/null 2>&1; then
+      if queue="$(pueue status --json)"; then
+        node -e '
+          const fs = require("node:fs");
+          const { tasks } = JSON.parse(fs.readFileSync(0, "utf8"));
+          if (!tasks || typeof tasks !== "object") throw new Error("invalid Pueue task map");
+          const active = [];
+          const done = [];
+          for (const [id, task] of Object.entries(tasks)) {
+            const state = typeof task.status === "string" ? task.status : Object.keys(task.status ?? {})[0];
+            const row = { id, task, state };
+            if (state === "Done") done.push(row);
+            else active.push(row);
+          }
+          const completedAt = ({ task }) => Date.parse(task.status?.Done?.end ?? task.created_at) || 0;
+          done.sort((a, b) => completedAt(b) - completedAt(a) || Number(b.id) - Number(a.id));
+          for (const { id, task, state } of [...active, ...done.slice(0, 10)]) {
+            const label = String(task.label ?? "").replace(/\s+/g, " ").slice(0, 60);
+            const command = String(task.command ?? "").replace(/\s+/g, " ").slice(0, 100);
+            console.log("%s %s %s", id, state ?? "unknown", [label, command].filter(Boolean).join(" | "));
+          }
+          if (active.length + done.length === 0) console.log("no queued or completed tasks");
+        ' <<< "$queue" || echo "could not summarize Pueue status"
+      else
+        echo "pueue: status unavailable"
+      fi
+    else
+      pueue status 'status=running columns=id,status,label,command' &&
+        pueue status 'status=queued columns=id,status,label,command' &&
+        pueue status 'status=paused columns=id,status,label,command' &&
+        pueue status 'status=done columns=id,status,label,command last 10' || echo "pueue: status unavailable"
+    fi
+    echo "=== tmux ==="
+    if command -v tmux >/dev/null 2>&1; then tmux list-sessions 2>/dev/null || echo "no active tmux sessions"; else echo "tmux: not installed"; fi
+    echo "=== waits ==="
+    if command -v node >/dev/null 2>&1; then
+      waits_dir="$(node -e '
+        const fs = require("node:fs");
+        for (const file of process.argv.slice(1)) {
+          try {
+            const config = JSON.parse(fs.readFileSync(file, "utf8"));
+            const dir = config.mcpServers?.dev?.env?.MCP_DEV_STATE_DIR;
+            if (dir) { process.stdout.write(dir); break; }
+          } catch (error) { if (error.code !== "ENOENT") console.error("Dev config:", error.message); }
+        }
+      ' "$config" "$bridge_state/1mcp/mcp.json")"
+      waits_dir="${MCP_DEV_STATE_DIR:-${waits_dir:-$state_base/dev}}/waits"
+      node - "$waits_dir" <<'JS'
+    const { readdirSync, readFileSync } = require('node:fs');
+    const { join } = require('node:path');
+    const dir = process.argv[2];
+    const now = Date.now();
+    let entries;
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch (error) {
+      if (error.code !== 'ENOENT') {
+        console.log('waits: could not read state (%s)', error.code);
+        process.exit(0);
+      }
+      entries = [];
+    }
+    const pending = [];
+    for (const entry of entries) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      try {
+        const { status, name, condition, deadlineAtMs } = JSON.parse(readFileSync(join(dir, entry.name), 'utf8'));
+        if (status !== 'pending' || typeof name !== 'string' || typeof condition?.kind !== 'string'
+            || !Number.isFinite(deadlineAtMs) || deadlineAtMs <= now) continue;
+        pending.push({ name, kind: condition.kind, deadlineAtMs });
+      } catch {}
+    }
+    pending.sort((a, b) => a.deadlineAtMs - b.deadlineAtMs);
+    if (pending.length === 0) {
+      console.log('no pending waits');
+    } else {
+      for (const item of pending.slice(0, 20)) {
+        console.log('%s %s deadline=%s', item.name, item.kind, new Date(item.deadlineAtMs).toISOString());
+      }
+      if (pending.length > 20) console.log('... pending waits truncated (+%d)', pending.length - 20);
+    }
+    JS
+    else
+      echo "node: not installed (cannot inspect pending waits)"
+    fi
 
 # Compact host audit: pueued + CLI toolbox summary + WebHarness status overview.
 host-audit:

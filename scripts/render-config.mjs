@@ -529,6 +529,10 @@ export async function renderConfig(options) {
     rendered.mcpServers.dev.env.MCP_DEV_PATH_MODE = profileValues.MCP_DEV_PATH_MODE;
     rendered.mcpServers.dev.env.MCP_DEV_DEFAULT_CWD = personalDefaultCwd;
     if (isPersonal) {
+      localRendered.mcpServers.host.env = {
+        MCP_HOST_STATE_DIR: path.resolve(process.env.MCP_HOST_STATE_DIR || deployment.MCP_HOST_STATE_DIR
+          || path.join(defaultStateBase, 'mcp-dev-bridge', 'host')),
+      };
       if (ownerContextFile) rendered.mcpServers.dev.env.MCP_OWNER_CONTEXT_FILE = ownerContextFile;
       for (const key of OWNER_RUNTIME_ENV_KEYS) {
         if (ownerEnv[key] === undefined) continue;

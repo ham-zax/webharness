@@ -84,7 +84,7 @@ test('real MCP discovery stays cold and retains schema metadata and owner instru
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'dev-cold-'));
   const context = path.join(root, 'owner.md');
   await fs.writeFile(context, 'owner instructions');
-  const transport = new StdioClientTransport({command:process.execPath, args:[new URL('../server.mjs', import.meta.url).pathname], env:{...process.env, MCP_DEV_SHELL_MODE:'unrestricted', MCP_DEV_PATH_MODE:'user', MCP_DEV_DEFAULT_CWD:root, MCP_DEV_STATE_DIR:root, MCP_DEV_TERMINAL_SOCKET:path.join(root,'broker.sock'), MCP_OWNER_CONTEXT_FILE:context, MCP_DEV_WORKER_IDLE_MS:'60'}, stderr:'pipe'});
+  const transport = new StdioClientTransport({command:process.execPath, args:[new URL('../server.mjs', import.meta.url).pathname], env:{...process.env, MCP_DEV_SHELL_MODE:'unrestricted', MCP_DEV_PATH_MODE:'user', MCP_DEV_DEFAULT_CWD:root, MCP_DEV_STATE_DIR:root, MCP_DEV_TERMINAL_SOCKET:path.join(root,'broker.sock'), MCP_OWNER_CONTEXT_FILE:context, MCP_DEV_WORKER_IDLE_MS:'60', MCP_DEV_PREWARM_WORKER:'0'}, stderr:'pipe'});
   const client = new Client({name:'cold-test',version:'1'});
   t.after(async () => { await client.close(); await fs.rm(root,{recursive:true,force:true}); });
   await client.connect(transport);

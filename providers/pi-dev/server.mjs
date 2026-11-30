@@ -1,5 +1,5 @@
 import { constants as fsConstants } from 'node:fs';
-import { CALL_ID_META, RPC_BUDGET_META, traceCall, markMutation, diagnosticErrorCode, parseRpcBudgetMs } from './call-diagnostics.mjs';
+import { CALL_ID_META, RPC_BUDGET_META, WAIT_OUTCOME_META, traceCall, markMutation, diagnosticErrorCode, parseRpcBudgetMs } from './call-diagnostics.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/server';
@@ -70,12 +70,16 @@ const FILE_ACCESS_INSTRUCTIONS = [
 ].join('\n');
 
 // Token-cost rules for every client: each tool result stays in context and is re-billed on every later turn.
+const PUEUE_ROUTING = 'Queue long or duration-uncertain noninteractive work (builds, tests, installs) with pueue: just queue / pueue add --escape --print-task-id -- ...';
+const TERMINAL_ROUTING = 'For interactive or human-watched work, use terminal/terminal_open, then dev/wait and terminal/terminal_read.';
+const DETACH_FALLBACK = 'Use detach=true only as a fallback when pueued is unavailable. It survives RPC disconnect. A bridge restart ends the job.';
+
 const EXECUTION_EFFICIENCY_INSTRUCTIONS = [
   'Execution efficiency (each result stays in context and is re-billed on every later turn):',
   '- Batch inspection: read several known files in one read call with targets (up to 20) and locate code with search first; avoid one call per file or per Git check. Never use run_script for parallel reads, searches, or git history that native read(targets=[...]), search, and review_changes already do natively.',
-  '- CodeMode: prefer one run_script for short workflows with related Dev calls when steps compute arguments dynamically. Use Promise.all for independent reads inside a dynamic script. Await dependent edits and checks in order. Replace inline tools.bash pipelines inside run_script with justfile recipes called via exec(argv=["just", ...]). Print only the useful summary; intermediate results stay out of context.',
+  '- Use run_script for short workflows that compute arguments dynamically. Print a summary and use exec(argv=["just", ...]) for recipes.',
   '- Use a direct tool for a single operation. Check command exit results before dependent steps; exec and bash can return failure text without throwing.',
-  '- When Local is available, pack 2+ mixed ops/turn into one local_fallback_dispatch(calls:[...]) batch (concurrency for reads, sequential:true for edit->verify), or use tool_batch for independent calls to one downstream server/tool. run_script calls Dev tools only and cannot call wait. Start long work detached or in Terminal (or queue >15s / multi-stage jobs via pueue: just queue / pueue add --after), then observe it with wait.',
+  `- When Local is available, pack 2+ mixed ops/turn into one local_fallback_dispatch(calls:[...]) batch (concurrency for reads, sequential:true for edit->verify), or use tool_batch for independent calls to one downstream server/tool. run_script calls Dev tools only and cannot call wait. Use dev/exec or dev/bash for short known-duration commands (<15s). ${PUEUE_ROUTING} ${TERMINAL_ROUTING} ${DETACH_FALLBACK}`,
   '- Quiet output: send builds and test runs to a /tmp log and print only the exit status plus the tail or failing lines (normally 25 lines or fewer); never dump schemas, full diffs, or passing-test output. Truncated outputs print a saved remote log path; inspect it with read(path=...). Call review_changes once after the final related edit instead of repeating Git status or diff (pass rev="HEAD~3..HEAD" or a commit SHA to inspect history read-only).',
   '- Localized bugs: when the report names a file, line, and reproduction, read that scope and verify with a targeted test before widening the investigation. Do not skip validation.',
   '- Deployment: after changing a running service, decide whether it needs a restart or reload, then confirm with a harmless readiness check before claiming it is live.',
@@ -213,6 +217,7 @@ if (pathMode === 'user') {
       process_exit: localSource,
       tcp_listen: localSource,
       file_exists: localSource,
+      pueue_task: localSource,
       file_changed: localSource,
       http_ready: localSource,
       systemd_user: localSource,
@@ -348,17 +353,24 @@ function renderWaitResult(result) {
   return `${result.code ?? 'WAIT_FAILED'}: ${result.name}${result.evidence === undefined ? '' : ` ${String(result.evidence)}`}`;
 }
 
+const readTail = z.number({ error: 'INVALID_ARGUMENT: read tail must be a positive integer' })
+  .int({ error: 'INVALID_ARGUMENT: read tail must be a positive integer' })
+  .min(1, { error: 'INVALID_ARGUMENT: read tail must be a positive integer' })
+  .optional();
+
 registerTool('read', {
-  description: 'Read UTF-8 text in pages of at most 16 KiB. offset is a 1-based line; limit is a line count. Truncated results give the next offset. mode "outline" returns compact structural landmarks (L<line>: <symbol>) instead of full lines; targets reads up to 20 files in one call. A directory path is refused with EISDIR; use list_directory instead.' + (readDefaultLines ? ` Without limit, at most ${readDefaultLines} lines.` : ''),
+  description: 'Read UTF-8 text in pages of at most 16 KiB. offset is a 1-based line and limit is a line count. tail reads the last N lines and cannot be combined with offset, limit, or outline mode. Truncated results give offset guidance. mode "outline" returns compact structural landmarks (L<line>: <symbol>) instead of full lines; targets reads up to 20 files in one call and reports runtime errors per file. A directory path is refused with EISDIR; use list_directory instead.' + (readDefaultLines ? ` In lines mode without limit or tail, at most ${readDefaultLines} lines.` : ''),
   inputSchema: z.object({
     path: modelPath.optional(),
     offset: z.number().int().positive().optional(),
     limit: z.number().int().positive().optional(),
+    tail: readTail,
     mode: z.enum(['lines', 'outline']).optional().describe('lines (default) returns file text; outline returns structural landmarks only'),
     targets: z.array(z.object({
       path: modelPath,
       offset: z.number().int().positive().optional(),
       limit: z.number().int().positive().optional(),
+      tail: readTail,
       mode: z.enum(['lines', 'outline']).optional(),
     })).min(1).max(20).optional().describe('Read several files in one call; give either path or targets, not both')
   }),
@@ -373,6 +385,7 @@ registerTool('read', {
     ...pathPolicy,
     path: args.path,
     offset: args.offset,
+    tail: args.tail,
     limit: args.limit,
     defaultLines: readDefaultLines,
     mode: args.mode,
@@ -523,17 +536,16 @@ if (pathMode === 'user') {
 
   registerTool('wait', {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    description: 'Create, resume, or cancel one durable named condition/timer wait. Prefer this over polling or sleep loops. Arm with name+condition and resume later with name only. A pending wait stays durable and must be resumed by a later active model turn; it does not start one. A matched wait reports its evidence in the same call, including an already-satisfied condition at arm time. For long-running commands, start the process through Local server="terminal" with terminal_open, then use terminal_exit or terminal_output waits across short RPCs and inspect final output with terminal_read. timeout_seconds is the durable deadline (default 300s, max 24h); hold_seconds bounds only this invocation (default 10s, max 45s). Supports timer, Terminal output/exit, process exit, TCP listen, file exists/change, HTTP readiness, and user-systemd conditions. Terminal-output waits observe only output produced after arming and do not consume the Terminal model cursor.',
+    description: 'Arm a durable named wait for a condition or timer with name+condition, resume with name only, or cancel. Resume pending waits on a later active model turn. Use pueue_task with task_id or a unique label for the result and bounded log tail. Use terminal_exit or terminal_output for Terminal sessions. timeout_seconds sets the durable deadline (default 300s, max 24h). hold_seconds bounds this invocation (default 10s, max 45s). Terminal-output waits observe only new output without consuming the read cursor.',
     inputSchema: waitInputSchema,
   }, async (args, extra) => invokeWait(async () => {
     const result = await waitEngine.run(args, extra.signal, { maxHoldSeconds: extra.maxHoldSeconds });
-    if (result.status === 'failed') {
-      return {
-        isError: true,
-        content: [{ type: 'text', text: renderWaitResult(result) }],
-      };
-    }
-    return { content: [{ type: 'text', text: renderWaitResult(result) }] };
+    const pueueResult = result.details?.pueueResult;
+    return {
+      ...(result.status === 'failed' ? { isError: true } : {}),
+      content: [{ type: 'text', text: renderWaitResult(result) }],
+      _meta: { [WAIT_OUTCOME_META]: { status: result.status, ...(pueueResult === undefined ? {} : { pueueResult }) } },
+    };
   }));
 
   registerTool('file_ops', {
@@ -562,14 +574,14 @@ if (pathMode === 'user') {
 if (mode === 'unrestricted') {
   registerTool('exec', {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    description: 'Run structured argv with no shell parsing; arguments are passed literally. Prefer for ordinary commands. Use only when runtime is known and comfortably below 45s. For longer noninteractive work (installs, builds) pass detach=true: it returns at once with a log path and an exit file to wait on with Dev wait file_exists, then read the log. For interactive or human-watched work use Local terminal_open, Dev wait, then terminal_read. Output is bounded; truncated output has a retained-file path.',
+    description: `Run structured argv with no shell parsing. Arguments are passed literally. Use for short known-duration commands (<15s). Queue long noninteractive work with Pueue. For detached jobs, wait on the exit file with companion_log_path. Output is bounded and truncated output has a retained-file path.`,
   inputSchema: z.object({
       argv: z.array(z.string()).min(1).max(256).describe('Executable name/path followed by literal arguments. Do not add shell quoting around individual elements.'),
       cwd: cwdPath.optional(),
       timeout_seconds: z.number().positive().max(300, {
-        message: 'timeout_seconds must be from 1 to 300. A larger deadline is rejected because it cannot extend the connector window: start long work with Local terminal_open, observe it with Dev wait, then read output with terminal_read.'
+        message: `timeout_seconds must be from 1 to 300. This deadline cannot extend the connector window. ${PUEUE_ROUTING} ${TERMINAL_ROUTING}`
       }).optional().describe('Execution deadline: default 30s, max 300s; does not extend the connector window. Not allowed with detach.'),
-      detach: z.boolean().optional().describe('Start in the background with stdin closed and output to a log; returns job_id, pid, log_path and exit_path. Survives the call but not a WebHarness service restart.')
+      detach: z.boolean().optional().describe(`${DETACH_FALLBACK} Starts in the background with stdin closed and returns job_id, pid, log_path and exit_path.`)
     })
   }, async (args, extra) => invoke(async () => {
     if (args.detach) {
@@ -597,14 +609,14 @@ if (mode === 'unrestricted') {
 
   registerTool('bash', {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    description: 'Run a noninteractive Bash program for pipes, redirects or other shell syntax; otherwise prefer exec. Use only when runtime is known and comfortably below 45s. For longer noninteractive work pass detach=true (returns job_id, pid, log_path, exit_path) and pair with Dev wait. For interactive, human-watched or persistent work use Local terminal_open, Dev wait, then terminal_read. Output is bounded; never bypass Terminal human ownership.',
+    description: `Run a noninteractive Bash program for short known-duration commands (<15s) that need pipes, redirects or other shell syntax. Use dev/exec for literal argv. Queue long noninteractive work with Pueue. For detached jobs, wait on the exit file with companion_log_path. Output is bounded.`,
   inputSchema: z.object({
       command: z.string().min(1),
       cwd: cwdPath.optional(),
       timeout_seconds: z.number().positive().max(300, {
-        message: 'timeout_seconds must be from 1 to 300. A larger deadline is rejected because it cannot extend the connector window: start long work with Local terminal_open, observe it with Dev wait, then read output with terminal_read.'
+        message: `timeout_seconds must be from 1 to 300. This deadline cannot extend the connector window. ${PUEUE_ROUTING} ${TERMINAL_ROUTING}`
       }).optional().describe('Execution deadline: default 30s, max 300s; does not extend the connector window. Not allowed with detach.'),
-      detach: z.boolean().optional().describe('Start in the background with stdin closed and output to a log; returns job_id, pid, log_path and exit_path. Survives the call but not a WebHarness service restart.')
+      detach: z.boolean().optional().describe(`${DETACH_FALLBACK} Starts in the background with stdin closed and returns job_id, pid, log_path and exit_path.`)
     })
   }, async (args, extra) => invoke(async () => {
     if (args.detach) {

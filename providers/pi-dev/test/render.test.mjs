@@ -69,7 +69,7 @@ test('capped retained output is labeled as partial rather than full', () => {
 test('timeout is rendered as a native exceptional annotation with recovery hint', () => {
   assert.equal(
     renderBashText(record({ timed_out: true, exit_code: null, timeout_seconds: 30 })),
-    'Hint: for longer commands use detach:true + dev/wait, just queue <cmd>, or Local terminal_open + dev/wait.\n[timed out after 30s · 0.0s]'
+    'Hint: queue long noninteractive work with just queue <argv...>. Use terminal_open + dev/wait for interactive work, or detach:true + dev/wait if Pueue is unavailable.\n[timed out after 30s · 0.0s]'
   );
 });
 
@@ -89,7 +89,7 @@ test('soft-promoted command renders partial output, job metadata, and wait next-
     '[still running after 22.0s · promoted to job 1700000000000-abcd1234 (pid 4242, hard cap 120s)]',
     'log: /state/dev/jobs/1700000000000-abcd1234.log',
     'exit: /state/dev/jobs/1700000000000-abcd1234.exit',
-    'Next: wait {"name":"job-1700000000000-abcd1234","condition":{"kind":"file_exists","path":"/state/dev/jobs/1700000000000-abcd1234.exit"}}, then read the log.',
+    'Next: wait {"name":"job-1700000000000-abcd1234","condition":{"kind":"file_exists","path":"/state/dev/jobs/1700000000000-abcd1234.exit","companion_log_path":"/state/dev/jobs/1700000000000-abcd1234.log"}}',
   ].join('\n'));
 });
 

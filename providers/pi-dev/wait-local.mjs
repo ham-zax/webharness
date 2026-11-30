@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { constants } from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import { promisify } from 'node:util';
@@ -10,6 +11,7 @@ const LOCAL_KINDS = new Set([
   'process_exit',
   'tcp_listen',
   'file_exists',
+  'pueue_task',
   'file_changed',
   'http_ready',
   'systemd_user',
@@ -18,6 +20,10 @@ const LOCAL_KINDS = new Set([
 const SYSTEMD_UNIT_RE = /^[A-Za-z0-9@_.:-]{1,256}$/;
 const SYSTEMD_STATES = new Set(['active', 'inactive', 'failed']);
 const SYSTEMD_PROBE_TIMEOUT_MS = 2000;
+const PUEUE_PROBE_TIMEOUT_MS = 2000;
+const DEFAULT_TAIL_LINES = 40;
+const TAIL_MAX_BYTES = 8192;
+const SHORT_FILE_MAX_BYTES = 128;
 const MAX_TIMER_AFTER_SECONDS = 86399;
 const TIMER_ZONE_RE = /T.*(?:Z|[+-]\d{2}:\d{2})$/i;
 
@@ -31,6 +37,94 @@ function waitError(code, message, details) {
 
 function throwIfAborted(signal) {
   if (signal?.aborted) throw waitError('WAIT_ABORTED', 'wait request was aborted');
+}
+
+function validTailLines(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= 100;
+}
+
+function validTaskId(id) {
+  return Number.isSafeInteger(id) && id >= 0;
+}
+
+async function appendTail(header, text, lines, clipped = false) {
+  if (lines === 0 || typeof text !== 'string' || !text.trim()) return header;
+  const logicalLines = text.replace(/\r?\n$/, '').split('\n');
+  const selected = logicalLines.slice(-lines).join('\n');
+  if (!selected.trim()) return header;
+  // Keep the coding agent out of cold startup for discovery and plain waits.
+  const { truncateTail } = await import('@earendil-works/pi-coding-agent');
+  const page = truncateTail(selected, { maxBytes: TAIL_MAX_BYTES });
+  const truncated = clipped || logicalLines.length > lines || page.truncated;
+  return `${header}${truncated ? ' tail_truncated=true' : ''}\n--- tail ---\n${page.content}`;
+}
+
+async function sampleFileEnd(file, maxBytes, signal) {
+  let handle;
+  try {
+    handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile()) return { ok: false, reason: 'not_regular_file' };
+    const offset = Math.max(0, info.size - maxBytes);
+    const buffer = Buffer.alloc(info.size - offset);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, offset);
+    let start = 0;
+    // An offset into a large UTF-8 file can land on a continuation byte.
+    if (offset > 0) {
+      while (start < Math.min(3, bytesRead) && (buffer[start] & 0xc0) === 0x80) start += 1;
+    }
+    const sample = buffer.subarray(start, bytesRead);
+    if (sample.includes(0)) return { ok: false, reason: 'binary' };
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(sample);
+      return { ok: true, text, size: info.size, clipped: offset > 0 };
+    } catch {
+      return { ok: false, reason: 'invalid_utf8' };
+    }
+  } catch (error) {
+    return { ok: false, reason: error.code === 'ENOENT' ? 'missing' : 'read_error' };
+  } finally {
+    await handle?.close().catch(() => {});
+    throwIfAborted(signal);
+  }
+}
+
+async function fileExistsEvidence({ path, companionLogPath, readTailLines = 0 }, signal) {
+  const header = `file=${path} exists`;
+  if (readTailLines === 0 && companionLogPath === undefined) return header;
+  const matched = await sampleFileEnd(path, companionLogPath ? SHORT_FILE_MAX_BYTES : TAIL_MAX_BYTES + 4, signal);
+  const shortContent = matched.ok && matched.size <= SHORT_FILE_MAX_BYTES ? matched.text.trim() : '';
+  const evidence = shortContent && !/[\r\n]/.test(shortContent) ? `${header} content=${shortContent}` : header;
+  if (readTailLines === 0) return evidence;
+  if (companionLogPath !== undefined) {
+    const companion = await sampleFileEnd(companionLogPath, TAIL_MAX_BYTES + 4, signal);
+    return companion.ok
+      ? appendTail(evidence, companion.text, readTailLines, companion.clipped)
+      : `${evidence} companion_log=${companion.reason}`;
+  }
+  return evidence === header ? appendTail(header, matched?.text, readTailLines, matched?.clipped) : evidence;
+}
+
+function pueueResult(result) {
+  if (['Success', 'Killed', 'DependencyFailed'].includes(result)) return result;
+  if (result && typeof result === 'object') {
+    if (Number.isInteger(result.Failed)) return `Failed(${result.Failed})`;
+    if (Object.hasOwn(result, 'FailedToSpawn')) return 'FailedToSpawn';
+  }
+  return (JSON.stringify(result) ?? 'unknown').slice(0, 256);
+}
+
+function pueueDuration({ start, end }) {
+  if (typeof start !== 'string' || typeof end !== 'string'
+      || !TIMER_ZONE_RE.test(start) || !TIMER_ZONE_RE.test(end)) return '';
+  const seconds = (Date.parse(end) - Date.parse(start)) / 1000;
+  if (!Number.isFinite(seconds) || seconds < 0) return '';
+  return ` duration=${seconds.toFixed(seconds < 10 ? 1 : 0)}s`;
+}
+
+function pueueTextField(key, value) {
+  if (typeof value !== 'string' || !value.trim()) return '';
+  return ` ${key}=${value.replace(/\s+/g, ' ').trim().slice(0, 128)}`;
 }
 
 export function parseProcStatStartTime(line) {
@@ -158,6 +252,24 @@ function validateCondition(condition) {
       && (typeof condition.path !== 'string' || condition.path.length === 0)) {
     throw waitError('INVALID_WAIT_CONDITION', `${condition.kind} path must be non-empty`);
   }
+  if (condition.kind === 'file_exists') {
+    if (condition.read_tail_lines !== undefined && !validTailLines(condition.read_tail_lines)) {
+      throw waitError('INVALID_WAIT_CONDITION', 'file_exists read_tail_lines must be an integer from 0 to 100');
+    }
+    if (condition.companion_log_path !== undefined
+        && (typeof condition.companion_log_path !== 'string' || condition.companion_log_path.length === 0)) {
+      throw waitError('INVALID_WAIT_CONDITION', 'file_exists companion_log_path must be non-empty');
+    }
+  }
+  if (condition.kind === 'pueue_task') {
+    const { task_id: taskId, label, tail_lines: tailLines } = condition;
+    if ((taskId === undefined) === (label === undefined)
+        || (taskId !== undefined && !validTaskId(taskId))
+        || (label !== undefined && (typeof label !== 'string' || label.length < 1 || label.length > 128 || label.includes('\0')))
+        || (tailLines !== undefined && !validTailLines(tailLines))) {
+      throw waitError('INVALID_WAIT_CONDITION', 'pueue_task requires exactly one valid task_id or label and tail_lines from 0 to 100');
+    }
+  }
   if (condition.kind === 'http_ready') {
     if (typeof condition.url !== 'string' || condition.url.length === 0) {
       throw waitError('INVALID_WAIT_CONDITION', 'http_ready url must be non-empty');
@@ -212,6 +324,7 @@ export class LocalWaitSources {
     defaultCwd,
     fetchImpl = globalThis.fetch,
     systemctlBin = 'systemctl',
+    pueueBin = 'pueue',
     execFileImpl = execFileAsync,
     env = process.env,
     now = () => Date.now(),
@@ -221,17 +334,107 @@ export class LocalWaitSources {
     }
     if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl is required');
     if (typeof systemctlBin !== 'string' || systemctlBin.length === 0) throw new TypeError('systemctlBin is required');
+    if (typeof pueueBin !== 'string' || pueueBin.length === 0) throw new TypeError('pueueBin is required');
     if (typeof execFileImpl !== 'function') throw new TypeError('execFileImpl is required');
     this.defaultCwd = defaultCwd;
     this.fetchImpl = fetchImpl;
     this.systemctlBin = systemctlBin;
+    this.pueueBin = pueueBin;
     this.execFileImpl = execFileImpl;
     this.env = env;
     this.now = now;
   }
 
   pollIntervalMs(condition) {
-    return condition?.kind === 'http_ready' ? 500 : 250;
+    return condition?.kind === 'http_ready' || condition?.kind === 'pueue_task' ? 500 : 250;
+  }
+
+  async probePueue(args, signal) {
+    throwIfAborted(signal);
+    let stdout;
+    try {
+      ({ stdout } = await this.execFileImpl(this.pueueBin, args, {
+        encoding: 'utf8', timeout: PUEUE_PROBE_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024, signal,
+      }));
+    } catch (error) {
+      if (signal?.aborted || error?.name === 'AbortError' || error?.code === 'ABORT_ERR') {
+        throw waitError('WAIT_ABORTED', 'wait request was aborted');
+      }
+      const detail = `${error?.stderr ?? ''}\n${error?.message ?? ''}`;
+      if (['ENOENT', 'ECONNREFUSED', 'EACCES', 'EPERM'].includes(error?.code)
+          || /while connecting to daemon|did you start it\?|permission denied|connection refused|failed to connect|could not connect|couldn't connect|unable to connect|cannot connect|daemon (?:is )?(?:unreachable|not running)/i.test(detail)) {
+        throw waitError('WAIT_SOURCE_UNAVAILABLE', 'pueue is unavailable or its daemon cannot be reached');
+      }
+      throw waitError('WAIT_SOURCE_ERROR', `pueue ${args[0]} probe failed: ${detail.trim().slice(0, 256)}`);
+    }
+    throwIfAborted(signal);
+    let result;
+    try { result = JSON.parse(stdout); } catch {}
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw waitError('WAIT_SOURCE_ERROR', `pueue ${args[0]} returned invalid JSON`);
+    }
+    return result;
+  }
+
+  async pueueTasksForLabel(label, signal) {
+    const args = /^[A-Za-z0-9._:/-]+$/.test(label)
+      ? ['status', '--json', `label=${label}`]
+      : ['status', '--json'];
+    const { tasks } = await this.probePueue(args, signal);
+    if (!tasks || typeof tasks !== 'object' || Array.isArray(tasks)) {
+      throw waitError('WAIT_SOURCE_ERROR', 'pueue status returned no task map');
+    }
+    return tasks;
+  }
+
+  async pueueTaskById(taskId, signal) {
+    const logs = await this.probePueue(['log', '--json', '--lines', '0', String(taskId)], signal);
+    const entry = logs[String(taskId)];
+    if (!entry) return null;
+    if (typeof entry !== 'object' || !entry.task || typeof entry.task !== 'object' || Array.isArray(entry.task)) {
+      throw waitError('WAIT_SOURCE_ERROR', `pueue log returned invalid data for task ${taskId}`);
+    }
+    return entry.task;
+  }
+
+  async checkPueue(baseline, signal, armedTask) {
+    const { taskId, tailLines, createdAt, label } = baseline;
+    const task = armedTask !== undefined ? armedTask : await this.pueueTaskById(taskId, signal);
+    const header = `pueue_task=${taskId}`;
+    if (!task) {
+      return { status: 'failed', code: 'WAIT_SOURCE_ERROR', baseline, evidence: `${header} missing (cleaned or removed)` };
+    }
+    if ((createdAt != null && task.created_at !== createdAt)
+        || (label !== undefined && (task.label ?? null) !== label)) {
+      return {
+        status: 'failed', code: 'WAIT_SOURCE_ERROR', baseline,
+        evidence: `${header} replaced (expected created_at=${createdAt}, found created_at=${task.created_at})`,
+      };
+    }
+    if (!task.status) throw waitError('WAIT_SOURCE_ERROR', `pueue log returned invalid data for task ${taskId}`);
+    const done = task.status.Done;
+    // Arm with metadata only. The engine checks the persisted identity before fetching any tail.
+    if (!done || (armedTask !== undefined && tailLines > 0)) return { status: 'pending', baseline };
+    const result = pueueResult(done.result);
+    let evidence = `${header} result=${result}${pueueDuration(done)}`
+      + pueueTextField('group', task.group) + pueueTextField('label', task.label);
+    if (tailLines > 0) {
+      try {
+        const logs = await this.probePueue(['log', '--json', '--lines', String(tailLines), String(taskId)], signal);
+        const entry = logs[String(taskId)];
+        if (!entry || typeof entry.output !== 'string') throw new Error('log entry missing');
+        if (entry.task?.created_at !== undefined && entry.task.created_at !== createdAt) {
+          throw new Error('task identity changed');
+        }
+        evidence = await appendTail(evidence, entry.output, tailLines);
+      } catch (error) {
+        if (error.code === 'WAIT_ABORTED') throw error;
+        const reason = error.message.replace(/\s+/g, ' ').slice(0, 120);
+        evidence += ` tail_status=unavailable (${reason})`;
+      }
+    }
+    throwIfAborted(signal);
+    return { status: 'matched', baseline, evidence, details: { pueueResult: result } };
   }
 
   async arm(condition, signal) {
@@ -261,6 +464,30 @@ export class LocalWaitSources {
         baseline: { unit: validated.unit, state: validated.state ?? 'active' },
       };
     }
+    if (validated.kind === 'pueue_task') {
+      const { label, tail_lines: tailLines = DEFAULT_TAIL_LINES } = validated;
+      let taskId = validated.task_id;
+      let task;
+      if (label !== undefined) {
+        const tasks = await this.pueueTasksForLabel(label, signal);
+        const matches = Object.entries(tasks).filter(([, candidate]) => candidate?.label === label);
+        if (matches.length !== 1) {
+          const detail = matches.length === 0 ? 'no pueue task found for label' : 'ambiguous pueue label';
+          const ids = matches.length ? ` (matching IDs: ${matches.map(([id]) => id).join(', ')})` : '';
+          throw waitError('WAIT_SOURCE_ERROR', `${detail} ${label}${ids}; specify task_id`);
+        }
+        taskId = Number(matches[0][0]);
+        if (!validTaskId(taskId)) throw waitError('WAIT_SOURCE_ERROR', 'pueue status returned an invalid task ID');
+        task = matches[0][1];
+      } else {
+        task = await this.pueueTaskById(taskId, signal);
+      }
+      if (task && Object.hasOwn(task, 'created_at') && typeof task.created_at !== 'string') {
+        throw waitError('WAIT_SOURCE_ERROR', `pueue returned invalid created_at for task ${taskId}`);
+      }
+      const baseline = { taskId, createdAt: task?.created_at ?? null, label: task?.label ?? null, tailLines };
+      return this.checkPueue(baseline, signal, task);
+    }
     if (validated.kind === 'timer') {
       const nowMs = this.now();
       const targetAtMs = validated.after_seconds !== undefined
@@ -277,12 +504,19 @@ export class LocalWaitSources {
     const resolved = await resolveUserPath(this.defaultCwd, validated.path, { mustExist: false });
     throwIfAborted(signal);
     if (validated.kind === 'file_exists') {
+      const baseline = { path: resolved };
+      if (validated.companion_log_path !== undefined) {
+        baseline.companionLogPath = await resolveUserPath(this.defaultCwd, validated.companion_log_path, { mustExist: false });
+      }
+      if (validated.read_tail_lines !== undefined || baseline.companionLogPath !== undefined) {
+        baseline.readTailLines = validated.read_tail_lines ?? DEFAULT_TAIL_LINES;
+      }
       const current = await fingerprint(resolved);
       throwIfAborted(signal);
       if (current.exists) {
-        return { status: 'matched', baseline: { path: resolved }, evidence: `file=${resolved} exists` };
+        return { status: 'matched', baseline, evidence: await fileExistsEvidence(baseline, signal) };
       }
-      return { status: 'pending', baseline: { path: resolved } };
+      return { status: 'pending', baseline };
     }
     return { status: 'pending', baseline: { path: resolved, fingerprint: await fingerprint(resolved) } };
   }
@@ -400,12 +634,21 @@ export class LocalWaitSources {
         : { status: 'pending', baseline };
     }
 
+    if (condition.kind === 'pueue_task') {
+      if (!validTaskId(baseline.taskId) || baseline.tailLines !== (condition.tail_lines ?? DEFAULT_TAIL_LINES)
+          || (baseline.createdAt != null && typeof baseline.createdAt !== 'string')
+          || (condition.label !== undefined && baseline.label !== condition.label) || (condition.task_id !== undefined && baseline.taskId !== condition.task_id)) {
+        throw waitError('WAIT_STATE_CORRUPT', 'pueue wait baseline is invalid');
+      }
+      return this.checkPueue(baseline, signal);
+    }
+
     if (typeof baseline.path !== 'string') throw waitError('WAIT_STATE_CORRUPT', 'file wait baseline is invalid');
     const current = await fingerprint(baseline.path);
     throwIfAborted(signal);
     if (condition.kind === 'file_exists') {
       return current.exists
-        ? { status: 'matched', baseline, evidence: `file=${baseline.path} exists` }
+        ? { status: 'matched', baseline, evidence: await fileExistsEvidence(baseline, signal) }
         : { status: 'pending', baseline };
     }
     if (!baseline.fingerprint || typeof baseline.fingerprint !== 'object') {

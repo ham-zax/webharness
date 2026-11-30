@@ -1208,6 +1208,142 @@ test('read accepts targets and rejects both or neither path and targets', async 
   await assert.rejects(() => runRead({ workspaceRoot }), expected);
 });
 
+test('read tail returns accurate line ranges and bounds UTF-8 text', async t => {
+  const workspaceRoot = await tempDir('pi-read-tail-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  const read = async (path, tail) => (await runRead({ workspaceRoot, path, tail, defaultLines: 1 })).content[0].text;
+  await fs.writeFile(path.join(workspaceRoot, 'short.log'), 'one\ntwo\nthree');
+  assert.equal(await read('short.log', 2), 'two\nthree\n\n[tail · showing lines 2-3 of 3 (13 bytes total); use offset=1, limit=1 to read earlier lines.]');
+  assert.equal(await read('short.log', 10), 'one\ntwo\nthree\n\n[tail · showing lines 1-3 of 3 (13 bytes total).]');
+  await fs.writeFile(path.join(workspaceRoot, 'short-nl.log'), 'one\ntwo\nthree\n');
+  assert.equal(await read('short-nl.log', 2), 'two\nthree\n\n[tail · showing lines 2-3 of 3 (14 bytes total); use offset=1, limit=1 to read earlier lines.]');
+
+  const lines = Array.from({ length: 12 }, (_, i) => `${i + 1}: ${'雪'.repeat(1000)}`);
+  await fs.writeFile(path.join(workspaceRoot, 'big.log'), lines.join('\n') + '\n');
+  const capped = await read('big.log', 10);
+  const [body] = capped.split('\n\n[tail');
+  assert.equal(body, lines.slice(-5).join('\n'));
+  assert.ok(Buffer.byteLength(body) <= 16384);
+  assert.match(capped, /showing lines 8-12 of 12 .*use offset=1/);
+  await fs.writeFile(path.join(workspaceRoot, 'long-line.log'), `start\n${'雪'.repeat(6000)}\n`);
+  assert.match(await read('long-line.log', 3), /^\[Line 2 exceeds the 16384-byte read limit; 18007 bytes total\..*\]$/);
+});
+
+test('read validates every batch target before filesystem access and preserves cancellation', async () => {
+  const workspaceRoot = '/no-read-workspace';
+  const ok = { path: 'first.txt' };
+  await assert.rejects(runRead({ workspaceRoot, path: 'x.txt', tail: 1, limit: 1 }), /cannot combine limit and tail/);
+  for (const tail of [0, -1, 1.5, '2', null]) {
+    await assert.rejects(runRead({ workspaceRoot, path: 'x.txt', tail }), /INVALID_ARGUMENT: .*positive integer/);
+    await assert.rejects(runRead({ workspaceRoot, targets: [ok, { path: 'x.txt', tail }] }), /INVALID_ARGUMENT: .*positive integer/);
+  }
+  for (const [target, defaults, message] of [
+    [{ path: '' }, {}, /non-empty string/],
+    [{ path: 'x.txt', mode: 'unknown' }, {}, /mode must be lines or outline/],
+    [{ path: 'x.txt', tail: 1 }, { offset: 1 }, /cannot combine offset and tail/],
+    [{ path: 'x.txt', tail: 1 }, { limit: 1 }, /cannot combine limit and tail/],
+    [{ path: 'x.txt', limit: 1 }, { tail: 1 }, /cannot combine limit and tail/],
+    [{ path: 'x.txt', mode: 'outline' }, { tail: 1 }, /tail is only supported in lines mode/],
+  ]) {
+    await assert.rejects(runRead({ workspaceRoot, ...defaults, targets: [ok, target] }), { message });
+  }
+  for (const targets of [[], Array.from({ length: 21 }, () => ok)]) {
+    await assert.rejects(runRead({ workspaceRoot, targets }), /INVALID_ARGUMENT: .*contain from 1 to 20/);
+  }
+  const reason = new Error('cancelled read');
+  await assert.rejects(runRead({ workspaceRoot, targets: [ok] }, AbortSignal.abort(reason)), error => error === reason);
+});
+
+test('batch reads isolate runtime errors and keep complete sections within the byte cap', async t => {
+  const workspaceRoot = await tempDir('pi-read-batch-errors-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  await fs.mkdir(path.join(workspaceRoot, 'directory'));
+  await fs.writeFile(path.join(workspaceRoot, 'source.txt'), 'a\nb\nc');
+  await fs.writeFile(path.join(workspaceRoot, 'binary.bin'), Buffer.from([0, 1]));
+  await fs.writeFile(path.join(workspaceRoot, 'invalid.bin'), Buffer.from([0xff]));
+  const targets = [
+    { path: 'sou-rce.txt' }, { path: 'directory' }, { path: 'binary.bin' }, { path: 'invalid.bin' },
+    { path: 'source.txt', offset: 9 }, { path: 'source.txt', tail: 2 }, { path: 'source.txt', offset: 2, limit: 1 },
+  ];
+  const batch = (await runRead({ workspaceRoot, targets, defaultLines: 1 })).content[0].text;
+  assert.match(batch, /^=== sou-rce\.txt ===\n\[error: ENOENT: .*did you mean source\.txt\?\]/);
+  assert.match(batch, /=== directory ===\n\[error: EISDIR:/);
+  assert.match(batch, /=== binary\.bin ===\n\[error: .*text files only\]/);
+  assert.match(batch, /=== invalid\.bin ===\n\[error: .*UTF-8 text files only\]/);
+  assert.match(batch, /=== source\.txt ===\n\[error: Offset 9 is beyond end of file/);
+  assert.match(batch, /=== source\.txt ===\nb\nc\n\n\[tail/);
+  assert.match(batch, /=== source\.txt ===\nb\n\n\[truncated/);
+  await assert.rejects(runRead({ workspaceRoot, targets: targets.slice(0, 2) }), /sou-rce\.txt ===\n\[error: ENOENT: .*\]\n=== directory ===\n\[error: EISDIR:/);
+
+  const content = 'é'.repeat(8192);
+  await fs.writeFile(path.join(workspaceRoot, 'large.txt'), content);
+  const capped = (await runRead({ workspaceRoot, targets: [{ path: 'large.txt' }, { path: 'large.txt' }] })).content[0].text;
+  assert.equal(capped, `=== large.txt ===\n${content}\n\n[batch read truncated at 32768 bytes; next targets index: 1 (0-based)]`);
+  assert.ok(Buffer.byteLength(capped) <= 32768);
+});
+
+test('tail reads a bounded window and ignores invalid UTF-8 in the unread prefix', async t => {
+  const workspaceRoot = await tempDir('pi-read-large-tail-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  const target = path.join(workspaceRoot, 'huge.log');
+  const size = 5 * 1024 * 1024;
+  const ending = Buffer.from('\n雪\r\nlast\r\n');
+  const handle = await fs.open(target, 'w');
+  try {
+    await handle.write(Buffer.from([255]));
+    await handle.write(ending, 0, ending.length, size - ending.length);
+    // Fill the reverse window with valid text. The rest is sparse and starts with invalid UTF-8.
+    const window = Buffer.from('older\n'.repeat(11000));
+    await handle.write(window, 0, window.length, size - ending.length - window.length);
+  } finally {
+    await handle.close();
+  }
+  const open = fs.open;
+  let sampledBytes = 0;
+  t.mock.method(fs, 'readFile', () => assert.fail('tail must not use fs.readFile'));
+  t.mock.method(fs, 'open', async (...args) => {
+    const file = await open(...args);
+    const read = file.read.bind(file);
+    t.mock.method(file, 'read', async (...args) => {
+      const result = await read(...args);
+      sampledBytes += result.bytesRead;
+      return result;
+    });
+    return file;
+  });
+  const { content } = await runRead({ workspaceRoot, path: 'huge.log', tail: 2 });
+  assert.ok(sampledBytes > 0 && sampledBytes <= 256 * 1024);
+  const offset = size - ending.length + 1;
+  assert.equal(content[0].text, `雪\nlast\n\n[tail · showing last 2 lines (bytes ${offset}-${size} of ${size}); file exceeds tail scan window]`);
+});
+
+test('tail normalizes CRLF, keeps a final blank line, and gives a non-overlapping earlier page', async t => {
+  const workspaceRoot = await tempDir('pi-read-crlf-tail-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  await fs.writeFile(path.join(workspaceRoot, 'crlf.log'), 'a\r\nb\r\nc\r\n\r\n');
+  const result = await runRead({ workspaceRoot, path: 'crlf.log', tail: 2 });
+  assert.equal(result.content[0].text, 'c\n\n\n[tail · showing lines 3-4 of 4 (11 bytes total); use offset=1, limit=2 to read earlier lines.]');
+});
+
+test('batch read bounds long path errors and retains valid targets', async t => {
+  const workspaceRoot = await tempDir('pi-read-oversized-section-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  const longPath = '雪'.repeat(16000);
+  await fs.writeFile(path.join(workspaceRoot, 'valid.txt'), 'valid content');
+  const targets = [{ path: longPath }, { path: 'valid.txt' }];
+  const result = (await runRead({ workspaceRoot, targets })).content[0].text;
+  assert.match(result, /=== valid.txt ===\nvalid content$/);
+  assert.doesNotMatch(result, /�/);
+  assert.ok(Buffer.byteLength(result) < 600);
+
+  await assert.rejects(runRead({ workspaceRoot, targets: Array.from({ length: 20 }, (_, i) => ({ path: longPath + i })) }), error => {
+    assert.equal((error.message.match(/\[error: /g) ?? []).length, 20);
+    assert.ok(Buffer.byteLength(error.message) <= 32768);
+    assert.doesNotMatch(error.message, /�/);
+    return true;
+  });
+});
+
 test('edit anchor miss reports the closest numbered file lines', async () => {
   const workspaceRoot = await tempDir('pi-edit-anchor-');
   const file = path.join(workspaceRoot, 'anchor.txt');

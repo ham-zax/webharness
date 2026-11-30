@@ -29,7 +29,20 @@ const tcpListen = z.object({
 const fileExists = z.object({
   kind: z.literal('file_exists'),
   path: z.string().min(1),
+  read_tail_lines: z.number().int().min(0).max(100).optional(),
+  companion_log_path: z.string().min(1).optional(),
 }).strict();
+
+const pueueTask = z.object({
+  kind: z.literal('pueue_task'),
+  task_id: z.number().int().min(0).optional(),
+  label: z.string().min(1).max(128).refine(label => !label.includes('\0'), 'label cannot contain NUL').optional(),
+  tail_lines: z.number().int().min(0).max(100).optional().describe('Trailing log lines to include. Defaults to 40.'),
+}).strict().superRefine((value, ctx) => {
+  if ((value.task_id === undefined) === (value.label === undefined)) {
+    ctx.addIssue({ code: 'custom', path: ['task_id'], message: 'pueue_task requires exactly one of task_id or label' });
+  }
+});
 
 const fileChanged = z.object({
   kind: z.literal('file_changed'),
@@ -76,6 +89,7 @@ export const waitConditionSchema = z.discriminatedUnion('kind', [
   processExit,
   tcpListen,
   fileExists,
+  pueueTask,
   fileChanged,
   httpReady,
   systemdUser,

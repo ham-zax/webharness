@@ -756,7 +756,7 @@ test('broker works through the lazy inner wrapper without starting it on constru
   assert.equal(created.length, 0);
   const discovery = await broker.list({});
   assert.equal(created.length, 0);
-  assert.deepEqual(discovery.servers, [{ server: 'browser', available: null, toolCount: null, backendState: 'asleep' }]);
+  assert.deepEqual(discovery.servers, [{ server: 'browser', available: null, toolCount: null, backendState: 'idle_on_demand' }]);
   await broker.call({ server: 'browser', tool: 'fixture' });
   assert.equal(created.length, 1);
   await broker.shutdown();
@@ -767,8 +767,8 @@ test('broker works through the lazy inner wrapper without starting it on constru
 test('unscoped discovery paginates and filters without touching a sleeping backend', async t => {
   const configPath = await configFile(t, ['alpha', 'beta', 'gamma', 'dev']);
   const inner = {
-    serverState: () => 'asleep',
-    async listServerTools() { throw new Error('must stay asleep'); },
+    serverState: () => 'idle_on_demand',
+    async listServerTools() { throw new Error('must stay parked'); },
     async callServerTool() {},
     async close() {},
   };
@@ -1209,8 +1209,8 @@ test('DirectLocalServerPool wakes only the addressed server and negotiates both 
 
   const initial = await broker.list({});
   assert.deepEqual(initial.servers, [
-    { server: 'alpha', available: null, toolCount: null, backendState: 'asleep' },
-    { server: 'beta', available: null, toolCount: null, backendState: 'asleep' }
+    { server: 'alpha', available: null, toolCount: null, backendState: 'idle_on_demand' },
+    { server: 'beta', available: null, toolCount: null, backendState: 'idle_on_demand' }
   ]);
   assert.deepEqual(await readPids(alpha.pidLog), []);
   assert.deepEqual(await readPids(beta.pidLog), []);
@@ -1233,7 +1233,7 @@ test('DirectLocalServerPool wakes only the addressed server and negotiates both 
   const mid = await broker.list({});
   assert.deepEqual(mid.servers, [
     { server: 'alpha', available: null, toolCount: null, backendState: 'running' },
-    { server: 'beta', available: null, toolCount: null, backendState: 'asleep' }
+    { server: 'beta', available: null, toolCount: null, backendState: 'idle_on_demand' }
   ]);
 
   const betaRes = await broker.call({ server: 'beta', tool: 'ping_beta', arguments: { msg: 'two' } });
@@ -2183,4 +2183,83 @@ test('DirectLocalServerPool honors per-server idleMs and prunes servers removed 
   await normalClosed;
   assert.equal(pool.isServerLive('normal'), false);
   assert.ok(closed.includes('normal'));
+});
+
+test('sequential stop_on_error batches treat unfinished waits and failed Pueue tasks as barriers', async t => {
+  const configPath = await configFile(t, ['dev', 'fixture']);
+  for (const [waitResult, stops] of [
+    [{ content: [{ type: 'text', text: 'matched build pueue_task=4 result=Failed(2)' }] }, true],
+    [{ content: [{ type: 'text', text: 'pending build resume_required=true' }] }, true],
+    [{ content: [{ type: 'text', text: 'matched build pueue_task=4 result=Failed(2)' }],
+      _meta: { 'webharness/wait-outcome': { status: 'matched', pueueResult: 'Failed(2)' } } }, true],
+    [{ content: [{ type: 'text', text: 'pending build resume_required=true' }],
+      _meta: { 'webharness/wait-outcome': { status: 'pending' } } }, true],
+    [{ content: [{ type: 'text', text: 'matched build pueue_task=4 result=Success' }],
+      _meta: { 'webharness/wait-outcome': { status: 'matched', pueueResult: 'Success' } } }, false],
+  ]) {
+    const inner = fakeInner({
+      pages: server => ({ tools: [{ name: server === 'dev' ? 'wait' : 'ping' }] }),
+      callHandler: (_server, tool) => tool === 'wait' ? waitResult : { content: [{ type: 'text', text: 'ran' }] },
+    });
+    const broker = new LocalToolBroker({ inner, configPath });
+    try {
+      const result = await broker.fallbackDispatch({
+        sequential: true, stop_on_error: true, calls: [
+          { server: 'dev', tool: 'wait', arguments: { name: 'build' } },
+          { server: 'fixture', tool: 'ping' },
+        ],
+      });
+      const next = result.structuredContent.results[1];
+      assert.equal(next.status, stops ? 'rejected' : 'fulfilled');
+      if (stops) assert.equal(next.error.code, 'SKIPPED_AFTER_PRIOR_FAILURE');
+      assert.deepEqual(inner.callCalls.map(({ tool }) => tool), stops ? ['wait'] : ['wait', 'ping']);
+    } finally {
+      await broker.shutdown();
+    }
+  }
+});
+
+test('unscoped discovery shows a parked provider start error and clears it after recovery', async t => {
+  const configPath = await configFile(t, ['fixture']);
+  const message = 'provider start failed: ' + 'x'.repeat(300);
+  let starts = 0;
+  const pool = new DirectLocalServerPool({
+    configPath, idleMs: 0,
+    clientFactory: async () => {
+      starts += 1;
+      if (starts === 1) throw new Error(message);
+      return { alive: true, listTools: async () => ({ tools: [{ name: 'ping' }] }), close: async () => {} };
+    },
+  });
+  const broker = new LocalToolBroker({ configPath, inner: pool });
+  t.after(() => broker.shutdown());
+  await assert.rejects(pool.listServerTools('fixture'), /provider start failed/);
+  assert.deepEqual((await broker.list()).servers, [{
+    server: 'fixture', available: null, toolCount: null, backendState: 'idle_on_demand', lastStartError: message.slice(0, 256),
+  }]);
+  assert.equal(starts, 1, 'discovery must not retry the failed start');
+  await pool.listServerTools('fixture');
+  assert.deepEqual((await broker.list()).servers, [{
+    server: 'fixture', available: null, toolCount: null, backendState: 'running',
+  }]);
+});
+
+test('routing descriptions advertise Windows power tools only when host is configured', async t => {
+  const configPath = await configFile(t, ['terminal']);
+  const inner = fakeInner({ pages: {} });
+  const broker = new LocalToolBroker({ inner, configPath });
+  const server = createLocalBrokerServer({ broker });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'local-tools-test', version: '1.0.0' });
+  t.after(async () => { await client.close(); await server.close(); await broker.shutdown(); });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  const routeDescription = async () => (await client.listTools()).tools.find(tool => tool.name === 'fallback_dispatch').description;
+  assert.doesNotMatch(await routeDescription(), /host\/pc_/);
+  const config = JSON.parse(await fs.readFile(configPath, 'utf8'));
+  config.mcpServers.host = { command: 'fixture-host' };
+  await fs.writeFile(configPath, JSON.stringify(config));
+  assert.match(await routeDescription(), /host\/pc_sleep and host\/pc_keep_awake/);
+  assert.deepEqual(inner.listCalls, [], 'route descriptions must not start configured servers');
 });

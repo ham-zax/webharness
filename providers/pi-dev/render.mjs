@@ -7,6 +7,11 @@ function appendLines(output, annotations) {
   return `${base.endsWith('\n') ? base : `${base}\n`}${annotations.join('\n')}`;
 }
 
+function jobWaitHint(result) {
+  const condition = { kind: 'file_exists', path: result.exit_path, companion_log_path: result.log_path };
+  return `Next: wait ${JSON.stringify({ name: `job-${result.job_id}`, condition })}`;
+}
+
 export function renderBashText(result) {
   const annotations = [];
   if (result.promoted) {
@@ -17,7 +22,7 @@ export function renderBashText(result) {
       `[still running after ${softLabel} · promoted to job ${result.job_id} (pid ${result.pid}, hard cap ${result.hard_timeout_seconds}s)]`,
       `log: ${result.log_path}`,
       `exit: ${result.exit_path}`,
-      `Next: wait {"name":"job-${result.job_id}","condition":{"kind":"file_exists","path":"${result.exit_path}"}}, then read the log.`
+      jobWaitHint(result),
     );
     return appendLines(result.output, annotations);
   }
@@ -40,7 +45,7 @@ export function renderBashText(result) {
     status += ` · ${(result.duration_ms / 1000).toFixed(1)}s`;
   }
   if (result.timed_out) {
-    annotations.push('Hint: for longer commands use detach:true + dev/wait, just queue <cmd>, or Local terminal_open + dev/wait.');
+    annotations.push('Hint: queue long noninteractive work with just queue <argv...>. Use terminal_open + dev/wait for interactive work, or detach:true + dev/wait if Pueue is unavailable.');
   }
   annotations.push(`[${status}]`);
   return appendLines(result.output, annotations);
@@ -112,7 +117,7 @@ export function renderDetachedText(result) {
     `Started job ${result.job_id} (pid ${result.pid}) in ${result.cwd}`,
     `log: ${result.log_path}`,
     `exit: ${result.exit_path} (appears with the exit code when the job ends)`,
-    `Next: wait {"name":"job-${result.job_id}","condition":{"kind":"file_exists","path":"${result.exit_path}"}}, then read the log.`,
+    jobWaitHint(result),
   ].join('\n');
 }
 

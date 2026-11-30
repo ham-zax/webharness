@@ -18,6 +18,7 @@ import { runReviewChanges } from '../review-changes.mjs';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const server = path.resolve(here, '..', 'server.mjs');
+const hostServer = path.resolve(here, '..', 'host-server.mjs');
 const tempDir = prefix => fs.mkdtemp(path.join(os.tmpdir(), prefix));
 const execFileAsync = promisify(execFile);
 
@@ -235,14 +236,14 @@ test('built-in instructions ship token-efficiency rules ahead of the owner conte
     const published = client.getInstructions();
     assert.match(published, /read call with targets \(up to 20\)/);
     assert.match(published, /Never use run_script for parallel reads, searches, or git history/);
-    assert.match(published, /CodeMode: prefer one run_script for short workflows/);
-    assert.match(published, /Replace inline tools\.bash pipelines inside run_script with justfile recipes called via exec\(argv=\["just", \.\.\.\]\)/);
-    assert.match(published, /Promise\.all for independent reads/);
-    assert.match(published, /Await dependent edits and checks in order/);
+    assert.match(published, /Use run_script for short workflows that compute arguments dynamically/);
+    assert.match(published, /exec\(argv=\["just", \.\.\.\]\) for recipes/);
+    assert.match(published, /interactive or human-watched work.*terminal_open.*dev\/wait.*terminal_read/i);
     assert.match(published, /pack 2\+ mixed ops\/turn into one local_fallback_dispatch\(calls:\[\.\.\.\]\)/);
     assert.match(published, /tool_batch for independent calls to one downstream server\/tool/);
-    assert.match(published, /Start long work detached or in Terminal/);
-    assert.match(published, /pueue: just queue \/ pueue add --after/);
+    assert.match(published, /short known-duration commands \(<15s\)/);
+    assert.match(published, /duration-uncertain noninteractive work.*just queue \/ pueue add --escape --print-task-id/);
+    assert.match(published, /detach=true only as a fallback when pueued is unavailable/);
     assert.match(published, /review_changes once after the final related edit/);
     assert.match(published, /restart or reload/);
     assert.match(published, /80k-100k tokens/);
@@ -327,10 +328,10 @@ test('trusted-dev exposes structured exec alongside Bash and minimal schemas', a
     assert.deepEqual(Object.keys(exec.inputSchema.properties).sort(), ['argv', 'cwd', 'detach', 'timeout_seconds']);
     const bash = listed.tools.find(x => x.name === 'bash');
     assert.match(bash.description, /output is bounded/i);
-    assert.match(bash.description, /prefer exec/i);
+    assert.match(bash.description, /use dev\/exec for literal argv/i);
     assert.deepEqual(Object.keys(bash.inputSchema.properties).sort(), ['command', 'cwd', 'detach', 'timeout_seconds']);
     const read = listed.tools.find(x => x.name === 'read');
-    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['limit', 'mode', 'offset', 'path', 'targets']);
+    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['limit', 'mode', 'offset', 'path', 'tail', 'targets']);
     const edit = listed.tools.find(x => x.name === 'edit');
     assertEditV2Schema(edit);
     assert.match(edit.inputSchema.properties.targets.items.properties.path.description, /workspace root/i);
@@ -407,8 +408,11 @@ test('personal user mode exposes file_ops alongside edit with user-path descript
     const bash = listed.tools.find(x => x.name === 'bash');
     assert.match(bash.description, /bounded.*noninteractive|noninteractive.*bounded/i);
     assert.match(bash.inputSchema.properties.timeout_seconds.description, /30.*300/i);
-    assert.match(bash.description, /persistent.*Local terminal_open/i);
-    assert.match(exec.description, /45s.*Local terminal_open/i);
+    for (const tool of [exec, bash]) {
+      assert.match(tool.description, /short known-duration commands \(<15s\)/);
+      assert.match(tool.description, /short known-duration commands.*Queue long noninteractive work with Pueue/i);
+      assert.match(tool.inputSchema.properties.detach.description, /pueued is unavailable.*survives RPC disconnect.*bridge restart/);
+    }
     assert.match(bash.inputSchema.properties.cwd.description, /relative.*default.*absolute/i);
     const edit = listed.tools.find(x => x.name === 'edit');
     assertEditV2Schema(edit);
@@ -423,17 +427,24 @@ test('personal user mode exposes file_ops alongside edit with user-path descript
     assert.deepEqual(write.inputSchema.properties.encoding.enum, ['utf8', 'base64']);
     assert.ok(write.inputSchema.properties.mode && write.inputSchema.properties.mkdir_parents);
     assert.equal(exec.inputSchema.properties.detach.type, 'boolean');
-    assert.match(exec.description, /detach=true.*wait file_exists/i);
+    assert.match(exec.description, /detached jobs.*wait on the exit file with companion_log_path/i);
     const wait = listed.tools.find(x => x.name === 'wait');
     assert.match(wait.description, /durable named.*wait/i);
+    assert.match(wait.description, /pueue_task.*result and bounded log tail/);
+    const conditions = wait.inputSchema.properties.condition.oneOf ?? wait.inputSchema.properties.condition.anyOf;
+    const pueue = conditions.find(schema => schema.properties.kind.const === 'pueue_task');
+    assert.equal(pueue.properties.task_id.minimum, 0);
+    assert.equal(pueue.properties.tail_lines.maximum, 100);
+    const fileExists = conditions.find(schema => schema.properties.kind.const === 'file_exists');
+    assert.equal(fileExists.properties.read_tail_lines.maximum, 100);
+    assert.equal(fileExists.properties.companion_log_path.type, 'string');
     assert.match(wait.description, /timer/i);
-    assert.match(wait.description, /pending.*durable|durable.*pending/i);
-    assert.match(wait.description, /must.*resum.*active.*model turn|model turn.*must.*resum/i);
+    assert.match(wait.description, /pueue_task.*unique label.*terminal_exit or terminal_output/);
+    assert.match(wait.description, /resume pending waits on a later active model turn/i);
     assert.match(wait.description, /timeout_seconds.*durable.*deadline/i);
     assert.match(wait.description, /hold_seconds.*invocation/i);
     assert.match(wait.description, /timeout_seconds.*default 300/i);
     assert.match(wait.description, /hold_seconds.*default 10/i);
-    assert.match(wait.description, /polling|sleep/i);
     const fileOps = listed.tools.find(x => x.name === 'file_ops');
     assert.deepEqual(Object.keys(fileOps.inputSchema.properties).sort(), ['cwd', 'operations']);
     assert.match(fileOps.description, /move.*delete|delete.*move/i);
@@ -514,7 +525,7 @@ test('review_changes supports read-only rev commit and range inspection', async 
   await assert.rejects(() => runReviewChanges({ defaultCwd: root, rev: 'nonexistent-ref-xyz' }), /INVALID_ARGUMENT: unknown Git revision/);
 });
 
-test('wait schema enforces create, resume, and cancel modes plus exact first-phase condition kinds', async () => {
+test('wait schema validates create, resume, and cancel modes and condition options', async () => {
   const { waitInputSchema } = await import('../wait-schema.mjs');
   const validKinds = [
     { kind: 'terminal_output', session: 'term', literal: 'READY' },
@@ -522,6 +533,9 @@ test('wait schema enforces create, resume, and cancel modes plus exact first-pha
     { kind: 'process_exit', pid: 123 },
     { kind: 'tcp_listen', port: 4321 },
     { kind: 'file_exists', path: 'ready.flag' },
+    { kind: 'file_exists', path: 'ready.flag', read_tail_lines: 2, companion_log_path: 'ready.log' },
+    { kind: 'pueue_task', task_id: 0 },
+    { kind: 'pueue_task', label: 'build', tail_lines: 0 },
     { kind: 'file_changed', path: 'watched.txt' },
     { kind: 'http_ready', url: 'http://127.0.0.1:8080/health' },
     { kind: 'systemd_user', unit: 'demo.service' },
@@ -553,8 +567,16 @@ test('wait schema enforces create, resume, and cancel modes plus exact first-pha
     { kind: 'timer', at: '2026-08-17Z' },
     { kind: 'timer', at: '2026-08-17T00:00:00' },
     { kind: 'timer', after_seconds: 5, at: '2026-08-17T00:00:05Z' },
+    { kind: 'pueue_task' },
+    { kind: 'pueue_task', task_id: 0, label: 'build' },
+    { kind: 'pueue_task', task_id: -1 },
+    { kind: 'pueue_task', task_id: 0, tail_lines: 101 },
+    { kind: 'pueue_task', label: '' },
+    { kind: 'pueue_task', label: 'build\0x' },
+    { kind: 'file_exists', path: 'ready.flag', read_tail_lines: -1 },
+    { kind: 'file_exists', path: 'ready.flag', companion_log_path: '' },
   ]) {
-    assert.equal(waitInputSchema.safeParse({ name: 'bad-timer', condition }).success, false, JSON.stringify(condition));
+    assert.equal(waitInputSchema.safeParse({ name: 'invalid-condition', condition }).success, false, JSON.stringify(condition));
   }
 });
 
@@ -580,6 +602,7 @@ test('personal timer wait matches an already-due absolute target through MCP', a
     });
     assert.equal(result.isError, undefined);
     assert.equal(textOf(result), 'matched due-timer timer=2000-01-01T00:00:00.000Z reached');
+    assert.deepEqual(result._meta['webharness/wait-outcome'], { status: 'matched' });
   });
 });
 
@@ -1418,7 +1441,7 @@ test('user exec detach runs through the worker and completes a file_exists wait'
     assert.equal(started.isError, undefined);
     const job = started.structuredContent;
     assert.equal(job.cwd, await fs.realpath(defaultCwd));
-    assert.match(started.content[0].text, /Next: wait .*file_exists/);
+    assert.match(started.content[0].text, /Next: wait .*file_exists.*companion_log_path/);
     const waited = await client.callTool({
       name: 'wait',
       arguments: { name: `job-${job.job_id}`, condition: { kind: 'file_exists', path: job.exit_path }, hold_seconds: 10 },
@@ -1499,6 +1522,77 @@ test('read serves outline mode and multi-file targets through MCP', async () => 
     }));
     assert.match(searched, /mod\.mjs:5:export class Beta/);
     assert.match(searched, /\[1 match\]$/);
+  });
+});
+
+test('Host MCP exposes keep-awake and validates actions before Windows interop', async t => {
+  const stateDir = await tempDir('pi-host-test-');
+  t.after(() => fs.rm(stateDir, { recursive: true, force: true }));
+  await withClientAt(hostServer, { MCP_HOST_STATE_DIR: stateDir }, async client => {
+    const { tools } = await client.listTools();
+    assert.deepEqual(tools.map(tool => tool.name).sort(), ['pc_keep_awake', 'pc_sleep']);
+    const { description, inputSchema } = tools.find(tool => tool.name === 'pc_keep_awake');
+    assert.match(description, /Display sleep stays enabled.*480 minutes.*pc_sleep takes precedence/);
+    assert.deepEqual(inputSchema.properties.action.enum, ['start', 'status', 'release']);
+    assert.equal(inputSchema.properties.duration_minutes.maximum, 480);
+    const call = args => client.callTool({ name: 'pc_keep_awake', arguments: args });
+    const status = await call({});
+    assert.deepEqual(status.structuredContent, { active: false });
+    assert.deepEqual(status.content, [{ type: 'text', text: 'No active Windows keep-awake session.' }]);
+    const release = await call({ action: 'release' });
+    assert.equal(release.structuredContent.released, false);
+    for (const args of [{ duration_minutes: 5 }, { action: 'status', reason: 'invalid' }, { action: 'release', duration_minutes: 5 }]) {
+      const result = await call(args);
+      assert.equal(result.isError, true);
+      assert.match(textOf(result), /require action="start"/);
+    }
+  });
+});
+
+test('MCP read exposes tail paging and isolates target errors', async t => {
+  const { workspaceRoot, stateDir, env } = await fixture();
+  t.after(async () => {
+    await fs.rm(workspaceRoot, { recursive: true, force: true });
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+  await fs.writeFile(path.join(workspaceRoot, 'app.log'), 'boot\nready\ndone');
+  await fs.writeFile(path.join(workspaceRoot, 'source.txt'), 'alpha\nbeta\ngamma');
+
+  await withClient({ ...env, MCP_DEV_READ_DEFAULT_LINES: '1' }, async client => {
+    const { tools } = await client.listTools();
+    const { properties } = tools.find(tool => tool.name === 'read').inputSchema;
+    for (const schema of [properties.tail, properties.targets.items.properties.tail]) {
+      assert.equal(schema.type, 'integer');
+      assert.equal(schema.minimum, 1);
+    }
+    const read = args => client.callTool({ name: 'read', arguments: args });
+    const single = await read({ path: 'app.log', tail: 2 });
+    assert.ok(!single.isError);
+    assert.match(textOf(single), /^ready\ndone\n\n\[tail · showing lines 2-3 of 3/);
+
+    const mixed = await read({ tail: 2, targets: [{ path: 'sou-rce.txt' }, { path: 'app.log' }] });
+    assert.ok(!mixed.isError);
+    assert.match(textOf(mixed), /=== sou-rce\.txt ===\n\[error: ENOENT: .*did you mean source\.txt\?\]/);
+    assert.match(textOf(mixed), /=== app\.log ===\nready\ndone/);
+    const paged = await read({ targets: [{ path: 'app.log', tail: 1 }, { path: 'source.txt', offset: 2, limit: 1 }] });
+    assert.ok(!paged.isError);
+    assert.match(textOf(paged), /=== app\.log ===\ndone[\s\S]*=== source\.txt ===\nbeta\n/);
+
+    const failed = await read({ targets: [{ path: 'absent-one' }, { path: 'absent-two' }] });
+    assert.equal(failed.isError, true);
+    assert.match(textOf(failed), /=== absent-one ===\n\[error: ENOENT.*\n=== absent-two ===\n\[error: ENOENT/);
+
+    for (const fields of [{ tail: 0 }, { tail: -1 }, { tail: 1.5 }, { tail: 1, offset: 1 }, { tail: 1, mode: 'outline' }]) {
+      for (const args of [
+        { path: 'app.log', ...fields },
+        { targets: [{ path: 'absent-one' }, { path: 'app.log', ...fields }] },
+      ]) {
+        const invalid = await read(args);
+        assert.equal(invalid.isError, true);
+        assert.match(textOf(invalid), /INVALID_ARGUMENT:/);
+        assert.doesNotMatch(textOf(invalid), /ENOENT/);
+      }
+    }
   });
 });
 

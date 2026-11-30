@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 
 export const CALL_ID_META = 'webharness/call-id';
+export const WAIT_OUTCOME_META = 'webharness/wait-outcome';
 export const MUTATION_META = 'webharness/mutation-state';
 export const RPC_BUDGET_META = 'webharness/rpc-budget-ms';
 export const MIN_RPC_BUDGET_MS = 5_000;

@@ -85,13 +85,218 @@ test('file_exists is pending while absent and matches after creation', async (t)
   const source = new LocalWaitSources({ defaultCwd: dir });
   const condition = { kind: 'file_exists', path: 'ready.flag' };
   const armed = await source.arm(condition);
-  assert.equal(armed.status, 'pending');
-  assert.equal(armed.baseline.path, path.join(dir, 'ready.flag'));
+  const baseline = { path: path.join(dir, 'ready.flag') };
+  assert.deepEqual(armed, { status: 'pending', baseline });
   assert.equal((await source.check(record(condition, armed.baseline))).status, 'pending');
 
   await fs.writeFile(path.join(dir, 'ready.flag'), 'ready\n');
   const result = await source.check(record(condition, armed.baseline));
+  assert.deepEqual(result, { status: 'matched', baseline, evidence: `file=${baseline.path} exists` });
+});
+
+test('file_exists adds short exit content and a bounded companion tail on resume', async t => {
+  const dir = await tempDir(t);
+  const source = new LocalWaitSources({ defaultCwd: dir });
+  const condition = { kind: 'file_exists', path: 'build.exit', companion_log_path: 'build.log', read_tail_lines: 2 };
+  const armed = await source.arm(condition);
+  const baseline = {
+    path: path.join(dir, 'build.exit'), companionLogPath: path.join(dir, 'build.log'), readTailLines: 2,
+  };
+  assert.deepEqual(armed, { status: 'pending', baseline });
+  await fs.writeFile(baseline.path, '2\n');
+  await fs.writeFile(baseline.companionLogPath, `old\n${'雪'.repeat(7000)}end\n`);
+  const result = await source.check(record(condition, baseline));
   assert.equal(result.status, 'matched');
+  const [header, tail] = result.evidence.split('\n--- tail ---\n');
+  assert.equal(header, `file=${baseline.path} exists content=2 tail_truncated=true`);
+  assert.ok(Buffer.byteLength(tail) <= 8192);
+  assert.match(tail, /^雪+end$/);
+});
+
+test('file_exists handles missing and binary companions and supports an inline file tail', async t => {
+  const dir = await tempDir(t);
+  const source = new LocalWaitSources({ defaultCwd: dir });
+  const exit = path.join(dir, 'ok.exit');
+  const companion = path.join(dir, 'build.log');
+  const condition = { kind: 'file_exists', path: exit, companion_log_path: 'build.log' };
+  await fs.writeFile(exit, '0\n');
+  const header = `file=${exit} exists content=0`;
+  const missing = await source.arm(condition);
+  assert.deepEqual(missing, {
+    status: 'matched', baseline: { path: exit, companionLogPath: companion, readTailLines: 40 }, evidence: `${header} companion_log=missing`,
+  });
+  await fs.mkdir(companion);
+  assert.equal((await source.arm(condition)).evidence, `${header} companion_log=not_regular_file`);
+  await fs.rmdir(companion);
+  await fs.writeFile(companion, Buffer.from([0, 255]));
+  assert.equal((await source.arm(condition)).evidence, `${header} companion_log=binary`);
+  await fs.writeFile(companion, Buffer.from([255]));
+  assert.equal((await source.arm(condition)).evidence, `${header} companion_log=invalid_utf8`);
+  await fs.writeFile(companion, 'last\n');
+  assert.equal((await source.arm({ ...condition, read_tail_lines: 0 })).evidence, header);
+  assert.equal((await source.arm(condition)).evidence, `${header}\n--- tail ---\nlast`);
+  await fs.writeFile(exit, 'line one\nline two\nline three\n');
+  assert.equal((await source.arm({ kind: 'file_exists', path: exit, read_tail_lines: 2 })).evidence,
+    `file=${exit} exists tail_truncated=true\n--- tail ---\nline two\nline three`);
+});
+
+function pueueFixture(...responses) {
+  const calls = [];
+  const source = new LocalWaitSources({
+    defaultCwd: process.cwd(),
+    pueueBin: 'fixture-pueue',
+    async execFileImpl(file, args, options) {
+      calls.push(args);
+      assert.equal(file, 'fixture-pueue');
+      assert.equal(options.timeout, 2000);
+      assert.equal(options.maxBuffer, 8 * 1024 * 1024);
+      assert.equal(options.encoding, 'utf8');
+      assert.ok('signal' in options);
+      assert.ok(responses.length > 0, 'unexpected Pueue call');
+      const response = responses.shift();
+      if (response instanceof Error) throw response;
+      return { stdout: JSON.stringify(response) };
+    },
+  });
+  return { source, calls };
+}
+
+const createdAt = '2026-11-29T11:59:00Z';
+
+function pueueTask(id, status, overrides) {
+  return { id, group: 'default', label: 'build', status, created_at: createdAt, ...overrides };
+}
+
+function pueueLog(id, status, output, overrides) {
+  return { [id]: { task: pueueTask(id, status, overrides), output } };
+}
+
+for (const [result, rendered] of [
+  ['Success', 'Success'], [{ Failed: 2 }, 'Failed(2)'], ['Killed', 'Killed'],
+  ['DependencyFailed', 'DependencyFailed'], [{ FailedToSpawn: 'permission denied' }, 'FailedToSpawn'],
+  [{ Other: 'reason' }, '{"Other":"reason"}'],
+]) {
+  test(`pueue_task matches already done and formats ${rendered}`, async () => {
+    const done = { Done: { start: '2026-11-29T12:00:00Z', end: '2026-11-29T12:00:12Z', result } };
+    const { source, calls } = pueueFixture(pueueLog(0, done, ''));
+    const condition = { kind: 'pueue_task', task_id: 0, tail_lines: 0 };
+    assert.equal(source.pollIntervalMs(condition), 500);
+    assert.deepEqual(await source.arm(condition), {
+      status: 'matched', baseline: { taskId: 0, createdAt, label: 'build', tailLines: 0 },
+      evidence: `pueue_task=0 result=${rendered} duration=12s group=default label=build`,
+      details: { pueueResult: rendered },
+    });
+    assert.deepEqual(calls, [['log', '--json', '--lines', '0', '0']]);
+  });
+}
+
+test('pueue_task moves from running to done with a bounded UTF-8 log', async () => {
+  const done = { Done: { start: '2026-11-29T12:00:00Z', end: '2026-11-29T12:00:00.400Z', result: 'Success' } };
+  const { source, calls } = pueueFixture(pueueLog(1, { Running: {} }, ''), pueueLog(1, done, ''), pueueLog(1, done, `old\n${'雪'.repeat(9000)}\nend\n`));
+  const condition = { kind: 'pueue_task', task_id: 1 };
+  const baseline = { taskId: 1, createdAt, label: 'build', tailLines: 40 };
+  assert.deepEqual(await source.arm(condition), { status: 'pending', baseline });
+  const result = await source.check(record(condition, baseline));
+  assert.equal(result.status, 'matched');
+  const [header, tail] = result.evidence.split('\n--- tail ---\n');
+  assert.match(header, /result=Success duration=0\.4s .*tail_truncated=true$/);
+  assert.ok(Buffer.byteLength(tail) <= 8192);
+  assert.equal(tail, 'end');
+  assert.deepEqual(calls, [['log', '--json', '--lines', '0', '1'], ['log', '--json', '--lines', '0', '1'], ['log', '--json', '--lines', '40', '1']]);
+});
+
+test('pueue_task resolves labels literally (filtering safe keys) and requires one match', async () => {
+  const safeLabel = 'build-key_1:main';
+  const safeTask = pueueTask(2, { Running: {} }, { label: safeLabel });
+  const safeFixture = pueueFixture({ tasks: { 2: safeTask } });
+  assert.deepEqual(await safeFixture.source.arm({ kind: 'pueue_task', label: safeLabel, tail_lines: 1 }), {
+    status: 'pending', baseline: { taskId: 2, createdAt, label: safeLabel, tailLines: 1 },
+  });
+  assert.deepEqual(safeFixture.calls, [['status', '--json', `label=${safeLabel}`]]);
+
+  const label = 'build & verify = "repo"';
+  const done = pueueTask(0, { Done: { result: 'Success' } }, { label });
+  const active = pueueTask(3, { Running: {} }, { label });
+  const near = pueueTask(1, 'Queued', { label: `${label}-other` });
+  const condition = { kind: 'pueue_task', label, tail_lines: 1 };
+  const { source, calls } = pueueFixture({ tasks: { 1: near, 3: active } });
+  assert.deepEqual(await source.arm(condition), { status: 'pending', baseline: { taskId: 3, createdAt, label, tailLines: 1 } });
+  assert.deepEqual(calls, [['status', '--json']]);
+  for (const [tasks, message] of [
+    [{ 1: near }, /no pueue task found for label.*specify task_id/],
+    [{ 0: done, 3: active }, /ambiguous pueue label.*matching IDs: 0, 3.*specify task_id/],
+  ]) {
+    await assert.rejects(pueueFixture({ tasks }).source.arm(condition), { code: 'WAIT_SOURCE_ERROR', message });
+  }
+  await assert.rejects(source.arm({ ...condition, label: 'build\0x' }), { code: 'INVALID_WAIT_CONDITION' });
+});
+
+test('pueue missing and replaced tasks fail without reading log tails', async () => {
+  const condition = { kind: 'pueue_task', task_id: 7 };
+  const response = {};
+  const missing = { status: 'failed', code: 'WAIT_SOURCE_ERROR', evidence: 'pueue_task=7 missing (cleaned or removed)' };
+  const { source, calls } = pueueFixture(response, pueueLog(7, 'Queued', ''), response);
+  assert.deepEqual(await source.arm(condition), { ...missing, baseline: { taskId: 7, createdAt: null, label: null, tailLines: 40 } });
+  const { baseline } = await source.arm(condition);
+  assert.deepEqual(await source.check(record(condition, baseline)), { ...missing, baseline });
+  assert.ok(calls.every(args => args[0] === 'log' && args[3] === '0'));
+
+  for (const changes of [{ created_at: '2026-11-30T12:00:00Z' }, { label: 'replacement' }]) {
+    const { source, calls } = pueueFixture(pueueLog(7, { Done: { result: 'Success' } }, '', changes));
+    const result = await source.check(record(condition, baseline));
+    assert.equal(result.status, 'failed');
+    assert.equal(result.code, 'WAIT_SOURCE_ERROR');
+    assert.match(result.evidence, /^pueue_task=7 replaced \(expected created_at=.*found created_at=/);
+    assert.deepEqual(calls, [['log', '--json', '--lines', '0', '7']]);
+  }
+  const invalid = pueueFixture(pueueLog(7, 'Queued', '', { created_at: 123 }));
+  await assert.rejects(invalid.source.arm(condition), { code: 'WAIT_SOURCE_ERROR', message: /invalid created_at/ });
+});
+
+test('pueue confirms terminal metadata before attempting a best-effort tail', async () => {
+  const id = 7;
+  const condition = { kind: 'pueue_task', task_id: id, tail_lines: 2 };
+  const done = { Done: { result: { Failed: 2 } } };
+  for (const [response, reason] of [
+    [new Error('logging timed out'), /timed out/],
+    [Object.assign(new Error('stdout maxBuffer length exceeded'), { code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' }), /maxBuffer/],
+    [pueueLog(id, done, 'wrong task log', { created_at: 'replacement' }), /identity changed/],
+  ]) {
+    const { source, calls } = pueueFixture(
+      pueueLog(id, done, ''), pueueLog(id, { Paused: {} }, ''), pueueLog(id, done, ''), response,
+    );
+    const { baseline, status } = await source.arm(condition);
+    assert.equal(status, 'pending');
+    assert.deepEqual(calls, [['log', '--json', '--lines', '0', '7']]);
+    assert.equal((await source.check(record(condition, baseline))).status, 'pending');
+    const terminal = await source.check(record(condition, baseline));
+    assert.equal(terminal.status, 'matched');
+    assert.match(terminal.evidence, /^pueue_task=7 result=Failed\(2\).*tail_status=unavailable/);
+    assert.match(terminal.evidence, reason);
+    assert.doesNotMatch(terminal.evidence, /wrong task log|--- tail ---/);
+    assert.deepEqual(calls, [
+      ['log', '--json', '--lines', '0', '7'], ['log', '--json', '--lines', '0', '7'],
+      ['log', '--json', '--lines', '0', '7'], ['log', '--json', '--lines', '2', '7'],
+    ]);
+  }
+});
+
+test('pueue reports missing CLI or daemon immediately and preserves abort', async () => {
+  const condition = { kind: 'pueue_task', task_id: 0 };
+  for (const [response, code] of [
+    [Object.assign(new Error('spawn pueue ENOENT'), { code: 'ENOENT' }), 'WAIT_SOURCE_UNAVAILABLE'],
+    [Object.assign(new Error('probe failed'), { stderr: 'Failed to connect to the daemon: Connection refused' }), 'WAIT_SOURCE_UNAVAILABLE'],
+    [Object.assign(new Error('probe failed'), { stderr: 'Error while connecting to daemon. Did you start it?' }), 'WAIT_SOURCE_UNAVAILABLE'],
+    [Object.assign(new Error('spawn failed'), { code: 'EACCES' }), 'WAIT_SOURCE_UNAVAILABLE'],
+    [Object.assign(new Error('aborted'), { code: 'ABORT_ERR' }), 'WAIT_ABORTED'],
+  ]) {
+    const { source, calls } = pueueFixture(response);
+    await assert.rejects(source.arm(condition), { code });
+    assert.equal(calls.length, 1);
+  }
+  const { source, calls } = pueueFixture();
+  await assert.rejects(source.arm(condition, AbortSignal.abort()), { code: 'WAIT_ABORTED' });
+  assert.deepEqual(calls, []);
 });
 
 test('file_changed records an existing-file baseline and matches modification', async (t) => {

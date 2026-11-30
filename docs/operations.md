@@ -27,6 +27,8 @@ Omitting `--enable-startup` prepares dependencies, config, and `~/.local/bin` co
 
 For smaller profiles (`restricted`, `trusted-dev`), install the bridge unit with `scripts/install-systemd-user.sh` and start `mcp-dev-bridge.service`. For lower-level Terminal repair, run `scripts/install-terminal-broker-user.sh`.
 
+On the Personal Workstation, `host/pc_keep_awake(action="start", duration_minutes=120, reason="Long-running build")` keeps Windows awake while leaving display sleep enabled. The default duration is 120 minutes and the cap is 480 minutes. Call `host/pc_keep_awake()` to verify the holder or pass `action="release"` to end the request early. Renewal acquires the new holder before releasing the previous one. Explicit `host/pc_sleep` schedules a Windows helper with a roughly 10-second delay and blocks keep-awake starts during the grace window. `just handoff-state` reports the last recorded lease without checking the live holder.
+
 If a non-login shell lacks the user D-Bus environment:
 
 ```bash
@@ -135,10 +137,27 @@ scripts/install-pueued-user.sh
 
 `pueued.service` runs in its own cgroup with `parallel=1` so heavy builds and tests survive `mcp-dev-bridge.service` restarts.
 
+| Work | Route |
+| --- | --- |
+| Short commands with a known duration under 15 seconds | Use `dev/exec` for argv or `dev/bash` for shell syntax. |
+| Long or duration-uncertain noninteractive work such as builds, tests, and installs | Queue literal argv with `just queue <argv...>` or `pueue add --escape --print-task-id -- <argv...>`. Wait with `dev/wait` using `pueue_task`. |
+| Interactive or human-watched work | Start with `terminal/terminal_open`, observe with `dev/wait`, then inspect with `terminal/terminal_read`. |
+| Long noninteractive work when `pueued` is unavailable | Use `dev/exec` or `dev/bash` with `detach=true`. The job survives RPC disconnect and ends on bridge restart. Watch its exit file with `dev/wait` and read its log. |
+
+Use `dev/read(path="app.log", tail=50)` to read the last 50 lines, with file text capped at 16 KiB and line-range guidance for reading earlier lines. Set `tail` on individual `targets` to mix tail reads with forward pages in one call. Use a positive integer and omit `offset` and outline mode on tail targets. A batch reports runtime errors beside the relevant paths and returns an MCP error when every target fails.
+
+For a shell program, use `pueue add --print-task-id -- bash -lc '<cmd>'`. For submissions you may need to recover after a dropped reply, assign a stable operation key with `--label <op_key>`. Inspect `pueue status --json "label=<op_key>"` for the exact label and reuse the existing ID if you find it. A missing label leaves the outcome unknown because completed tasks may have been cleaned. Pueue permits duplicate labels, so avoid concurrent submissions with the same key.
+
+Arm `dev/wait` with a name and `condition: {kind: "pueue_task", task_id: 0}`, replacing `0` with the returned ID. You can pass `label` instead of `task_id`. The label must match exactly one task. The wait pins the task ID and its creation time across resumes, polling via `pueue log --json --lines 0 <id>` to avoid full-history status payloads. A matched wait reports the job result, including failures, and bounds log evidence to 8 KiB. Set `tail_lines` to 0 for a result without logs, or 1–100 to control the tail (default 40). Inside `local_fallback_dispatch(..., sequential: true, stop_on_error: true)`, a `dev/wait` that returns `pending`, `timed_out`, `cancelled`, `failed`, or a non-`Success` `pueue_task` result stops subsequent dependent steps cleanly.
+
+For a detached Dev job, pass its exit path to `file_exists` and add `companion_log_path` for the job log. The wait then reports the exit file's short single-line content and the bounded companion tail when available. Use `read_tail_lines` to set the number of lines, including 0 to omit the tail.
+
 Repository `justfile` recipes (compact output, zero inline shell pipelines):
 
 - `just test-fast` / `test-pidev` / `test-shell` / `test-all`: log-redirected test suites printing only counts and failures.
-- `just queue <cmd>` / `queue-status` / `queue-log <id>`: submit and inspect `pueue` background tasks.
+- `just queue <argv...>` / `queue-status` / `queue-log <id>`: submit and inspect `pueue` background tasks.
 - `just diff [args]` / `just loc`: AST diffs (`difft`) and LOC counts (`scc`) with standard fallbacks.
 - `just inspect-dev` / `inspect-local` / `inspect-mcp`: probe MCP servers directly via `mcp-inspector --cli`.
 - `just host-audit` / `init-connector-policy` / `render` / `status` / `deploy` / `update` / `ship "<msg>"`: audit, starter policy init, and standalone publish/deploy helpers (never mix `ship`/`deploy`/`update` into multi-step `calls[]` batches).
+
+Unscoped Local discovery reports `idle_on_demand` for parked providers and includes `lastStartError` after a failed startup. A successful startup clears the error.

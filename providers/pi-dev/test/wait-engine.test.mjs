@@ -8,6 +8,51 @@ import { WaitEngine } from '../wait-engine.mjs';
 import { LocalWaitSources } from '../wait-local.mjs';
 import { WaitStore } from '../wait-state.mjs';
 
+test('Pueue waits pin the resolved task across resumes and retain terminal evidence', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'wait-engine-pueue-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new WaitStore({ stateDir: path.join(root, 'state') });
+  const label = 'build-key';
+  const createdAt = '2026-11-29T11:59:00Z';
+  const calls = [];
+  let status = { Running: {} };
+  let removed = false;
+  const source = new LocalWaitSources({
+    defaultCwd: root,
+    async execFileImpl(_file, args) {
+      calls.push(args);
+      const task = { id: 0, label, status, created_at: createdAt };
+      const payload = args[0] === 'status'
+        ? { tasks: removed ? {} : { 0: task } }
+        : (removed ? {} : { 0: { task, output: 'first\nlast\n' } });
+      return { stdout: JSON.stringify(payload) };
+    },
+  });
+  const engine = new WaitEngine({ store, sources: { pueue_task: source } });
+  const condition = { kind: 'pueue_task', label, tail_lines: 1 };
+  assert.equal((await engine.run({ name: 'build', condition, hold_seconds: 0 })).status, 'pending');
+  assert.deepEqual((await store.read('build')).baseline, { taskId: 0, createdAt, label, tailLines: 1 });
+  status = { Done: { result: { Failed: 2 } } };
+  const result = await engine.run({ name: 'build', hold_seconds: 0 });
+  assert.equal(result.status, 'matched');
+  assert.match(result.evidence, /^pueue_task=0 result=Failed\(2\).*\n--- tail ---\nlast$/);
+  assert.deepEqual(result.details, { pueueResult: 'Failed(2)' });
+  assert.deepEqual(calls, [
+    ['status', '--json', 'label=build-key'], ['log', '--json', '--lines', '0', '0'],
+    ['log', '--json', '--lines', '0', '0'], ['log', '--json', '--lines', '1', '0'],
+  ]);
+  assert.deepEqual(await engine.run({ name: 'build', hold_seconds: 0 }), result);
+
+  status = { Running: {} };
+  assert.equal((await engine.run({ name: 'removed', condition, hold_seconds: 0 })).status, 'pending');
+  removed = true;
+  const gone = await engine.run({ name: 'removed', hold_seconds: 0 });
+  assert.equal(gone.status, 'failed');
+  assert.equal(gone.code, 'WAIT_SOURCE_ERROR');
+  assert.equal(gone.evidence, 'pueue_task=0 missing (cleaned or removed)');
+  assert.deepEqual(await engine.run({ name: 'removed', hold_seconds: 0 }), gone);
+});
+
 function abortableDelay(ms, signal) {
   return new Promise((resolve, reject) => {
     let settled = false;

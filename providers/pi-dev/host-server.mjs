@@ -4,7 +4,12 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { z } from 'zod';
 import { createStdioErrorReporter } from './stdio-diagnostics.mjs';
 
-import { runWindowsSleep } from './windows-power.mjs';
+import {
+  getWindowsKeepAwakeStatus,
+  releaseWindowsKeepAwake,
+  runWindowsSleep,
+  startWindowsKeepAwake,
+} from './windows-power.mjs';
 
 function errorResult(error) {
   return {
@@ -33,6 +38,46 @@ function createHostServer() {
       const signal = AbortSignal.any([ctx.mcpReq.signal, shutdownController.signal]);
       const text = await runWindowsSleep({ wakeAt: args.wake_at, signal });
       return { content: [{ type: 'text', text }] };
+    } catch (error) {
+      return errorResult(error);
+    }
+  });
+  server.registerTool('pc_keep_awake', {
+    title: 'Keep Windows PC Awake',
+    description: 'Start, check, or release a bounded system keep-awake request on the Personal Workstation. Display sleep stays enabled, the hard cap is 480 minutes, and an explicit pc_sleep takes precedence. Status is the default action. Pass duration_minutes and reason only when starting.',
+    inputSchema: z.object({
+      action: z.enum(['start', 'status', 'release']).optional(),
+      duration_minutes: z.number().int().min(1).max(480).optional(),
+      reason: z.string().min(1).max(120).optional(),
+    }).superRefine(({ action, duration_minutes, reason }, ctx) => {
+      if (action !== 'start' && (duration_minutes !== undefined || reason !== undefined)) {
+        ctx.addIssue({ code: 'custom', message: 'duration_minutes and reason require action="start"' });
+      }
+    }),
+    annotations: {
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: false,
+    },
+  }, async (args, ctx) => {
+    try {
+      const signal = AbortSignal.any([ctx.mcpReq.signal, shutdownController.signal]);
+      if (args.action === 'release') {
+        const result = await releaseWindowsKeepAwake({ signal });
+        return { content: [{ type: 'text', text: result.message }], structuredContent: result };
+      }
+      const result = args.action === 'start'
+        ? await startWindowsKeepAwake({ durationMinutes: args.duration_minutes, reason: args.reason, signal })
+        : await getWindowsKeepAwakeStatus({ signal });
+      let text = result.active
+        ? `Windows keep-awake is active for about ${result.remaining_minutes} minutes (until ${result.expires_at}). Reason: ${result.reason}`
+        : 'No active Windows keep-awake session.';
+      if (result.state === 'sleep_pending') {
+        text = 'Windows sleep helper is pending.' + (result.release_unverified ? ' Keep-awake release is unverified.' : '');
+      }
+      if (result.prior_release_warning) text += ` Warning: ${result.prior_release_warning}`;
+      return { content: [{ type: 'text', text }], structuredContent: result };
     } catch (error) {
       return errorResult(error);
     }

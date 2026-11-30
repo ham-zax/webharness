@@ -8,7 +8,7 @@ The `personal` profile is the full WSL2 reference deployment running with the WS
 Dev       read list_directory search edit write import_file file_ops review_changes wait exec bash run_script
 Local     tool_list tool_schema tool_call fallback_dispatch tool_batch
             |-- terminal          durable tmux PTYs
-            |-- host              Windows pc_sleep
+            |-- host              Windows pc_sleep and pc_keep_awake
             |-- skill-library     find_skills / read_skill
             |-- browser-fast      observe / execute (Windows default; WSLg on request)
             |-- browser-daily     optional everyday browser via paired browse relay
@@ -49,13 +49,23 @@ For clients without native MCP, use [non-native-ai-mcp-python.md](non-native-ai-
 | `exec` | Shell-free `argv[]` execution (short-RPC target <45s). `detach: true` returns `job_id`/`log_path`/`exit_path` for noninteractive background work (stops on bridge restart; use `pueued` or Terminal for restart survival). |
 | `bash` | Short-RPC native Bash only when pipes, redirects, variables, or compound syntax are required. Never run bare `pkill -f <pattern>` (can kill the runner); use `pgrep -f "[p]attern"`. |
 | `run_script` | Sandboxed QuickJS VM (no FS/net/timers) calling Dev tools (max 32 calls, 4x parallel reads, 30s default / 120s max). Reserve for dynamic JS-computed loops; prefer `local_fallback_dispatch(calls:[...], sequential:true)` for static pipelines. |
-| `wait` | Durable named conditions: `terminal_output`, `terminal_exit`, `process_exit`, `tcp_listen`, `file_exists`, `file_changed`, `http_ready`, `systemd_user`, `timer` (`after_seconds` or `at`). Independent cursor from `terminal_read`; `hold_seconds=0` arms without blocking. |
+| `wait` | Durable named conditions: `terminal_output`, `terminal_exit`, `process_exit`, `tcp_listen`, `file_exists`, `file_changed`, `http_ready`, `systemd_user`, `timer` (`after_seconds` or `at`), and `pueue_task`. Independent cursor from `terminal_read`; `hold_seconds=0` arms without blocking. |
 
 Built-in Dev initialization instructions always enforce: search with `search`, outline large files with `read(mode="outline")`, discover names with `list_directory`, treat `ENOENT`/`EISDIR`/`ENOTDIR` as routing signals, and never conclude filesystem access is gone solely because `exec`/`bash` failed.
+
+For long noninteractive work, submit with `pueue add --label <op_key> --print-task-id -- <cmd>` and wait with `dev/wait` using `condition: {kind: "pueue_task", task_id: <id>}`. Before retrying a submission after disconnect, look up `pueue status "label=<op_key>"` and reuse the existing ID if present. Use one submitter per key. The wait returns the result and up to 8 KiB of log tail.
+
+For detached Dev jobs, `file_exists` can also report an exit file's short content and a tail from `companion_log_path`. Set `read_tail_lines` to choose how many lines to include, or 0 to omit the tail.
 
 ## Local `host/pc_sleep`
 
 Sleeps the Windows host after a 10s grace period (`confirm: true` required). Optional timezone-qualified `wake_at` (at least 2 minutes ahead) registers a replaceable Windows Task Scheduler wake task; omitting `wake_at` clears any prior wake task.
+
+## Local `host/pc_keep_awake`
+
+Use `host/pc_keep_awake(action="start", duration_minutes=120, reason="WebHarness active work session")` to keep the Windows system awake while display sleep stays enabled. Start defaults to 120 minutes and accepts 1–480 minutes. The reason must be a single line of 1–120 characters. A new start replaces the previous request.
+
+Call the tool with no arguments to check status, or with `action="release"` to end the request early. The detached Windows holder releases its request at the deadline, including after the idle Host provider parks. An explicit `host/pc_sleep` releases the request before scheduling sleep. `just handoff-state` shows remaining time from the local lease file.
 
 ## Local Terminal & human handoff
 
