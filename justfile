@@ -3,6 +3,7 @@
 # counts and failing lines so LLM/agent context stays clean.
 
 set shell := ["bash", "--norc", "-euo", "pipefail", "-c"]
+set positional-arguments
 
 # List available recipes.
 default:
@@ -69,7 +70,6 @@ lint:
     ./node_modules/.bin/oxlint
 
 # Queue any long command in pueued (parallel=1, survives bridge restarts).
-[positional-arguments]
 queue *CMD:
     #!/usr/bin/env bash
     exec pueue add --escape --print-task-id -- "$@"
