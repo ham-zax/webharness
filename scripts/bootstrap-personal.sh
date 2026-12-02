@@ -57,6 +57,16 @@ STATE_DIR="${STATE_DIR:-${MCP_BRIDGE_STATE_DIR:-$STATE_BASE/mcp-dev-bridge}}"
 RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
 USER_BIN_DIR="${PERSONAL_USER_BIN_DIR:-$USER_HOME/.local/bin}"
 
+IS_WSL=0
+if [ -n "${WSL_DISTRO_NAME:-}" ] || [ -n "${WSL_INTEROP:-}" ] || grep -qiE 'microsoft|wsl' /proc/sys/kernel/osrelease 2>/dev/null; then
+  IS_WSL=1
+  # WSL often lacks global IPv6 routing while DNS returns AAAA records; force IPv4-first for npm/Node downloads.
+  case " ${NODE_OPTIONS:-} " in
+    *" --dns-result-order=ipv4first "*) ;;
+    *) export NODE_OPTIONS="${NODE_OPTIONS:+${NODE_OPTIONS} }--dns-result-order=ipv4first --no-network-family-autoselection" ;;
+  esac
+fi
+
 if [ -n "${BRIDGE_SYSTEMD_TARGET_DIR:-}" ] && [ -n "${TERMINAL_SYSTEMD_TARGET_DIR:-}" ] && \
    [ "$BRIDGE_SYSTEMD_TARGET_DIR" != "$TERMINAL_SYSTEMD_TARGET_DIR" ]; then
   echo "BRIDGE_SYSTEMD_TARGET_DIR and TERMINAL_SYSTEMD_TARGET_DIR must match for personal bootstrap" >&2
@@ -99,21 +109,41 @@ if [ ! -e "$POLICY_FILE" ]; then
   echo "installed starter connector-policy: $POLICY_FILE"
 fi
 
+if [ "$IS_WSL" -eq 1 ]; then
+  OWNER_ENV_DIR="$POLICY_DIR/owner"
+  OWNER_GUI_ENV="$OWNER_ENV_DIR/gui.env"
+  if [ ! -e "$OWNER_GUI_ENV" ]; then
+    mkdir -p "$OWNER_ENV_DIR"
+    chmod 0700 "$OWNER_ENV_DIR"
+    cat > "$OWNER_GUI_ENV" <<'EOF'
+GALLIUM_DRIVER=d3d12
+MCP_BROWSER_DEFAULT_TARGET=linux
+EOF
+    chmod 0600 "$OWNER_GUI_ENV"
+    echo "installed starter WSL owner gui.env: $OWNER_GUI_ENV"
+  fi
+fi
+
 RENDER_ARGS=(--profile personal --env-file "$ENV_FILE" --state-dir "$STATE_DIR" --repo-root "$ROOT")
 echo "== rendering Personal Workstation MCP composition =="
 HOME="$USER_HOME" XDG_RUNTIME_DIR="$RUNTIME_DIR" node "$ROOT/scripts/render-config.mjs" "${RENDER_ARGS[@]}"
 
 mkdir -p "$USER_BIN_DIR"
-WSL_TERM_LINK="$USER_BIN_DIR/wsl-term"
-if [ -e "$WSL_TERM_LINK" ] && [ ! -L "$WSL_TERM_LINK" ]; then
-  echo "refusing to replace non-symlink $WSL_TERM_LINK" >&2
-  exit 1
-fi
-ln -sfn "$ROOT/bin/wsl-term" "$WSL_TERM_LINK"
-echo "installed wsl-term: $WSL_TERM_LINK -> $ROOT/bin/wsl-term"
+install_user_bin_link() {
+  local name="$1" target="$2" link="$USER_BIN_DIR/$1"
+  if [ -e "$link" ] && [ ! -L "$link" ]; then
+    echo "refusing to replace non-symlink $link" >&2
+    exit 1
+  fi
+  ln -sfn "$target" "$link"
+  echo "installed $name: $link -> $target"
+}
+install_user_bin_link wsl-term "$ROOT/bin/wsl-term"
+install_user_bin_link wh-browser "$ROOT/scripts/wh-browser.cjs"
+install_user_bin_link agent-browser "$ROOT/providers/browser-fast/agent-browser-cli.mjs"
 case ":$PATH:" in
-  *":$USER_BIN_DIR:"*) echo "wsl-term user bin is already on PATH" ;;
-  *) echo "wsl-term will be available from the standard user-local bin in future login shells: $USER_BIN_DIR" ;;
+  *":$USER_BIN_DIR:"*) echo "user bin is already on PATH: $USER_BIN_DIR" ;;
+  *) echo "CLIs will be available from the standard user-local bin in future login shells: $USER_BIN_DIR" ;;
 esac
 
 if [ "$ENABLE_STARTUP" -ne 1 ]; then
@@ -202,6 +232,8 @@ cat <<EOF
 WebHarness Personal Workstation startup is installed and active.
 - WSL does not get launched by Windows through this script.
 - Once this WSL user manager starts, the enabled harness services start automatically.
-- wsl-term: $WSL_TERM_LINK
+- wsl-term: $USER_BIN_DIR/wsl-term
+- wh-browser: $USER_BIN_DIR/wh-browser
+- agent-browser: $USER_BIN_DIR/agent-browser
 - ChatGPT still requires the configured MCP URL/OAuth connection and a client refresh when schemas change.
 EOF

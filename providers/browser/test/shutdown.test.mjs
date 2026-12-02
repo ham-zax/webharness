@@ -107,6 +107,7 @@ exec ${JSON.stringify(process.execPath)} ${JSON.stringify(workerScript)} "$@"
       HOME: path.join(root, 'home'),
       XDG_STATE_HOME: path.join(root, 'state'),
       MCP_BROWSER_DEFAULT_TARGET: 'linux',
+      MCP_BROWSER_DEVTOOLS_BIN: workerScript,
       PATH: `${binDir}:${process.env.PATH}`,
     },
   };

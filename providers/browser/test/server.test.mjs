@@ -230,9 +230,14 @@ test('child configs keep Linux and Windows execution resource-local', () => {
     PULSE_SERVER: 'unix:/mnt/wslg/PulseServer'
   };
   const linux = childConfig('linux', env);
-  assert.equal(linux.command, 'npx');
+  assert.equal(linux.command, process.execPath);
   assert.deepEqual(linux.env, env);
-  assert.ok(linux.args.includes('chrome-devtools-mcp@1.8.0'));
+  assert.ok(linux.args[0].endsWith('chrome-devtools-mcp.js'));
+
+  const npxLinux = childConfig('linux', { ...env, MCP_BROWSER_DEVTOOLS_USE_NPX: '1' });
+  assert.equal(npxLinux.command, 'npx');
+  assert.deepEqual(npxLinux.env, env);
+  assert.ok(npxLinux.args.includes('chrome-devtools-mcp@1.14.0'));
 
   const attachedLinux = childConfig('linux', env, [], { browserUrl: 'http://127.0.0.1:42425' });
   assert.deepEqual(
@@ -407,5 +412,30 @@ test('browser router keeps a broken Linux browser configuration a visible error 
 
   await assert.rejects(router.listTools(), /BROWSER_FAST_CONFIG_INVALID/);
   assert.equal(factoryCalls, 0);
+  await router.shutdown();
+});
+
+test('browser router advertises resolved defaultTarget in schemas and gives actionable Linux browser_profile error', async () => {
+  const childFactory = async () => ({
+    alive: true,
+    async listTools() {
+      return { tools: [{ name: 'list_pages', inputSchema: { type: 'object', properties: {} } }] };
+    },
+    async callTool() { return { content: [] }; },
+    async close() {}
+  });
+  const router = new BrowserRouter({
+    childFactory,
+    env: { DISPLAY: ':0' },
+    defaultTarget: 'linux',
+    linuxBackendResolve: async () => ({ browser: 'chrome' })
+  });
+  const tools = await router.listTools();
+  assert.match(tools[0].inputSchema.properties.browser_target.description, /currently "linux"/);
+
+  await assert.rejects(
+    router.call({ tool: 'list_pages', arguments: { browser_target: 'linux', browser_profile: 'custom' } }),
+    /browser_profile requires an explicit browser_backend for Linux.*browser_backend: "chrome".*browser_backend: "cloakbrowser"/
+  );
   await router.shutdown();
 });

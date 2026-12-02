@@ -6,7 +6,7 @@ Use this reference for the default managed Linux/WSLg browser path: `browser-fas
 
 ```text
 ChatGPT / workflow
-  -> Local -> browser-fast (observe / execute)
+  -> Local -> browser-fast (observe / execute / inspect)
        -> Agent Browser: accessibility snapshots, refs, tab/target identity
        -> CloakBrowser runtime: persistent Chromium profile, lifecycle, humanized Playwright input
 ```
@@ -56,10 +56,10 @@ Calling `browser-fast.observe` for Linux launches or reuses the headed managed p
 
 For requests that explicitly require a window visible on Windows, browser content and desktop projection are separate checks. A browser snapshot or screenshot proves rendered content. Completion requires a host-desktop capture showing the projected window or explicit human confirmation; otherwise report desktop visibility as unverified.
 
-## CloakBrowser 0.6.5 notes
+## CloakBrowser 0.7.3 notes
 
-The repository pins `cloakbrowser@0.6.5` with `playwright-core`. The binary is downloaded once into `~/.cloakbrowser` (signature and checksum verified) for Linux x86_64 or arm64; `scripts/setup-cloakbrowser.sh` pre-downloads it.
+The repository pins `cloakbrowser@0.7.3` with `playwright-core`. The binary is downloaded once into `~/.cloakbrowser` (signature and checksum verified) for Linux x86_64 or arm64; `scripts/setup-cloakbrowser.sh` pre-downloads it.
 
-Without a license key the wrapper runs the free Chromium 146 build. A key in `CLOAKBROWSER_LICENSE_KEY` or `~/.cloakbrowser/license.key` (`cloakbrowser login`) selects the newer build; the free key allows one concurrent session, so several live profiles need the keyless build or a paid key. Do not claim the newer build is active without checking.
+Without a license key the wrapper runs the free Chromium build. A key in `CLOAKBROWSER_LICENSE_KEY` or `~/.cloakbrowser/license.key` (`cloakbrowser login`) selects the newer build; the free key allows one concurrent session, so several live profiles need the keyless build or a paid key. Do not claim the newer build is active without checking.
 
-Profile options in `browser-fast.json`: `headless`, `humanize`, `humanPreset` (`default` or `careful`), `timezone`, `locale`, `extensions`, `platform` (`windows` or `macos`) and `fingerprint` (integer seed). Omit `fingerprint`: the wrapper then stores one seed per profile in `<profile>/.cloakbrowser-seed`, which keeps the identity stable across restarts. On Linux the default persona is a Windows desktop; install the Windows font set upstream documents before relying on that persona against strict detectors.
+Profile options in `browser-fast.json`: `headless`, `humanize`, `humanPreset` (`default` or `careful`), `timezone`, `locale`, `extensions`, `proxy`, `geoip`, `platform` (`windows` or `macos`) and `fingerprint` (integer seed). Omit `fingerprint`: the wrapper then stores one seed per profile in `<profile>/.cloakbrowser-seed`, which keeps the identity stable across restarts. On Linux the default persona is a Windows desktop; install the Windows font set upstream documents before relying on that persona against strict detectors.

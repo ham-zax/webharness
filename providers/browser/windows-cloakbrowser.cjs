@@ -8,7 +8,7 @@ const [runtimeDir, profileDir, rawTimeoutMs, rawOptionsJson] = process.argv.slic
 const timeoutMs = Number(rawTimeoutMs || 30000);
 const options = rawOptionsJson ? JSON.parse(rawOptionsJson) : {};
 const activePortFile = path.join(profileDir, 'DevToolsActivePort');
-const CLOAKBROWSER_VERSION = '0.7.2';
+const CLOAKBROWSER_VERSION = '0.7.3';
 
 function readEndpoint() {
   try {

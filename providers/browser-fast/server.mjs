@@ -1,4 +1,6 @@
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -8,18 +10,27 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 import { createStdioErrorReporter } from '../../lib/stdio-diagnostics.mjs';
 import { ensureWindowsChrome } from '../browser/windows-chrome-runtime.mjs';
-import { defaultBrowserTarget, resolveLinuxBrowserBackend } from './browser-backend-config.mjs';
+import {
+  OWNER_BROWSER_FAST_ENV_KEYS,
+  defaultBrowserTarget,
+  loadOwnerBrowserEnv,
+  resolveLinuxBrowserBackend
+} from './browser-backend-config.mjs';
 import { ManagedCloakBrowserRuntime } from './cloakbrowser-runtime.mjs';
 import { resolveBrowserMemory } from './browser-memory.mjs';
 import { readTargetInfo } from './target-info.mjs';
 import { readExternalCdpPages, ownedBootstrapPage, closeExternalOwnedPage } from './external-pinned-session.mjs';
 
-export const AGENT_BROWSER_VERSION = '0.43.0';
+export const AGENT_BROWSER_VERSION = '0.45.0';
 export const DEFAULT_SESSION_PREFIX = 'mcp-browser-fast';
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
+const WH_BROWSER_CLI = path.resolve(DIR, '..', '..', 'scripts', 'wh-browser.cjs');
+const SHARED_DAEMON_CALL_TIMEOUT_MS = 15 * 60 * 1000;
 const AGENT_BROWSER_JS = path.join(DIR, 'node_modules', 'agent-browser', 'bin', 'agent-browser.js');
-const WINDOWS_AGENT_BROWSER_SOURCE = path.join(DIR, 'node_modules', '@agent-browser', 'cli-win32-x64-msvc', 'bin', 'agent-browser-win32-x64.exe');
+const WINDOWS_AGENT_BROWSER_BIN_DIR = path.join(DIR, 'node_modules', '@agent-browser', 'cli-win32-x64-msvc', 'bin');
+const WINDOWS_AGENT_BROWSER_SOURCE = path.join(WINDOWS_AGENT_BROWSER_BIN_DIR, 'agent-browser.exe');
+const WINDOWS_AGENT_BROWSER_LEGACY_BIN_SOURCE = path.join(WINDOWS_AGENT_BROWSER_BIN_DIR, 'agent-browser-win32-x64.exe');
 const WINDOWS_AGENT_BROWSER_LEGACY_SOURCE = path.join(DIR, 'node_modules', 'agent-browser', 'bin', 'agent-browser-win32-x64.exe');
 const WINDOWS_RUNNER_SOURCE = path.join(DIR, 'windows-runner.cjs');
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
@@ -92,7 +103,10 @@ function browserSelection(target, backend, profile) {
     return { browserBackend: backend ?? 'chrome', browserProfile };
   }
   if (browserProfile !== undefined && backend === undefined) {
-    throw fastError('INVALID_ARGUMENT', 'browser_profile requires an explicit browser_backend for Linux');
+    throw fastError(
+      'INVALID_ARGUMENT',
+      'browser_profile requires an explicit browser_backend for Linux: pass browser_backend: "chrome" (auto-creates named profiles) or browser_backend: "cloakbrowser" (uses profiles defined in ~/.config/mcp-dev-bridge/browser-fast.json)'
+    );
   }
   return { browserBackend: backend, browserProfile };
 }
@@ -308,11 +322,12 @@ export class AgentBrowserRunner {
     this.externalDefaultInspected = new Set();
     this.cloakbrowserClaims = new Map();
     this.cloakbrowserAllocationTails = new Map();
+    this.tabSessions = new Map();
     this.closed = false;
   }
 
   async resolveWindowsBinarySource() {
-    for (const candidate of [this.windowsSource, WINDOWS_AGENT_BROWSER_LEGACY_SOURCE]) {
+    for (const candidate of [this.windowsSource, WINDOWS_AGENT_BROWSER_LEGACY_BIN_SOURCE, WINDOWS_AGENT_BROWSER_LEGACY_SOURCE]) {
       try {
         const stat = await fs.stat(candidate);
         if (stat.isFile()) return { path: candidate, size: stat.size };
@@ -344,11 +359,30 @@ export class AgentBrowserRunner {
             exists = (await fs.stat(executable)).isFile();
           } catch {}
           if (!exists) {
-            await this.processRunner('/mnt/c/Windows/System32/cmd.exe', [
-              '/d', '/c', 'npm', 'install', '--no-save', '--prefix', windowsRuntimeDir,
-              `@agent-browser/cli-win32-x64-msvc@${AGENT_BROWSER_VERSION}`
-            ], { cwd: '/mnt/c' });
-            const installedExe = path.join(runtimeDir, 'node_modules', '@agent-browser', 'cli-win32-x64-msvc', 'bin', 'agent-browser-win32-x64.exe');
+            const installedBinDir = path.join(runtimeDir, 'node_modules', '@agent-browser', 'cli-win32-x64-msvc', 'bin');
+            const findInstalledExe = async () => {
+              for (const name of ['agent-browser.exe', 'agent-browser-win32-x64.exe']) {
+                const candidate = path.join(installedBinDir, name);
+                try {
+                  if ((await fs.stat(candidate)).isFile()) return candidate;
+                } catch {}
+              }
+              return null;
+            };
+            let installedExe = await findInstalledExe();
+            if (!installedExe) {
+              await this.processRunner('/mnt/c/Windows/System32/cmd.exe', [
+                '/d', '/c', 'npm', 'install', '--no-save', '--prefix', windowsRuntimeDir,
+                `@agent-browser/cli-win32-x64-msvc@${AGENT_BROWSER_VERSION}`
+              ], { cwd: '/mnt/c' });
+              installedExe = await findInstalledExe();
+            }
+            if (!installedExe) {
+              throw fastError(
+                'WINDOWS_AGENT_BROWSER_BINARY_MISSING',
+                `could not find agent-browser.exe or agent-browser-win32-x64.exe under ${installedBinDir}`
+              );
+            }
             await fs.copyFile(installedExe, executable);
           }
         }
@@ -454,7 +488,9 @@ export class AgentBrowserRunner {
       .update(`${backend.session}\0${String(sessionTab)}`)
       .digest('hex')
       .slice(0, 16);
-    return `${DEFAULT_SESSION_PREFIX}-linux-tab-${token}`;
+    const session = `${DEFAULT_SESSION_PREFIX}-linux-tab-${token}`;
+    this.tabSessions.set(String(sessionTab), session);
+    return session;
   }
 
   async linuxAgentBatch(backend, commands, { bail = true } = {}) {
@@ -749,6 +785,25 @@ export class AgentBrowserRunner {
     };
   }
 
+  claimTab(target, { browserBackend, browserProfile, tab } = {}) {
+    if (target !== 'linux' || browserBackend !== 'cloakbrowser' || !browserProfile || !tab) return;
+    const claims = this.cloakbrowserClaims.get(browserProfile) ?? new Map();
+    claims.set(tab, this.now());
+    this.cloakbrowserClaims.set(browserProfile, claims);
+  }
+
+  releaseTab(target, { browserBackend, browserProfile, tab } = {}) {
+    if (target !== 'linux' || !tab) return;
+    if (browserBackend === 'cloakbrowser' && browserProfile) {
+      this.cloakbrowserClaims.get(browserProfile)?.delete(tab);
+    }
+    const session = this.tabSessions.get(String(tab));
+    if (session) {
+      this.externalPinnedReady.delete(session);
+      this.tabSessions.delete(String(tab));
+    }
+  }
+
   async prepareObservation(target, { browserBackend, browserProfile, tab } = {}) {
     if (target !== 'linux') return { tab, browserBackend, browserProfile };
     const selected = await this.linuxBackendResolve({ browser: browserBackend, profile: browserProfile });
@@ -760,7 +815,8 @@ export class AgentBrowserRunner {
     return await this.withCloakBrowserAllocation(selected.profileName, async () => {
       const liveTargets = await this.cloakbrowserRuntime.listTargets(selected.profileName);
       const liveIds = new Set(liveTargets.map(item => item.targetId));
-      const blankIds = new Set(liveTargets.filter(item => item.url === 'about:blank').map(item => item.targetId));
+      const isBlankUrl = url => url === 'about:blank' || url === 'chrome://newtab/' || url === '';
+      const blankIds = new Set(liveTargets.filter(item => isBlankUrl(item.url)).map(item => item.targetId));
       const claims = this.cloakbrowserClaims.get(selected.profileName) ?? new Map();
       const now = this.now();
       for (const [claimed, claimedAt] of claims) {
@@ -772,6 +828,13 @@ export class AgentBrowserRunner {
       }
 
       let targetId = tab;
+      if (targetId !== undefined && !liveIds.has(targetId)) {
+        this.releaseTab(target, { browserBackend: selected.browser, browserProfile: selected.profileName, tab: targetId });
+        throw fastError(
+          'BROWSER_FAST_TAB_NOT_FOUND',
+          `tab ${targetId} is no longer open in managed CloakBrowser profile ${selected.profileName}; call observe() without tab to attach to an active tab`
+        );
+      }
       if (targetId === undefined) {
         const reusableBlank = liveTargets.find(item => blankIds.has(item.targetId) && !claims.has(item.targetId));
         targetId = reusableBlank?.targetId ?? (claims.size === 0 ? liveTargets[0]?.targetId : undefined);
@@ -831,11 +894,15 @@ export class AgentBrowserRunner {
         const current = tabs.find(item => item.active === true) ?? tabs[0];
         const currentTab = current?.targetId ?? current?.tabId;
         if (!currentTab || currentTab !== requestedTab) {
+          const stillOpen = tabs.some(item => (item.targetId ?? item.tabId) === requestedTab);
+          const recovery = stillOpen
+            ? `tab ${requestedTab} is still open but not active; call observe({ tab: "${requestedTab}" }) to refocus and refresh refs before executing`
+            : `tab ${requestedTab} is no longer open (closed or from another backend/profile); call observe() without tab to attach to an active tab`;
           return {
             items: [],
             stderr: listing.stderr,
             exitCode: 1,
-            contextError: `TAB_CONTEXT_MISMATCH: requested ${requestedTab}, current ${currentTab ?? 'none'}; observe the intended tab before executing`
+            contextError: `TAB_CONTEXT_MISMATCH: requested ${requestedTab}, current ${currentTab ?? 'none'}; ${recovery}`
           };
         }
       } catch (error) {
@@ -861,6 +928,7 @@ export class AgentBrowserRunner {
     const sessions = [...this.linuxSessions];
     this.linuxSessions.clear();
     this.externalPinnedReady.clear();
+    this.tabSessions.clear();
     const defaultOwned = [...this.externalDefaultOwned.values()];
     this.externalDefaultOwned.clear();
     this.externalDefaultInspected.clear();
@@ -944,6 +1012,55 @@ export function actionCommand(action) {
   }
 }
 
+const MAX_TAB_BINDINGS = 512;
+
+class TabBindingRegistry {
+  constructor(maxEntries = MAX_TAB_BINDINGS) {
+    this.maxEntries = maxEntries;
+    this.entries = new Map();
+  }
+
+  get(tabId) {
+    if (typeof tabId !== 'string' || tabId.length === 0) return undefined;
+    const binding = this.entries.get(tabId);
+    if (!binding) return undefined;
+    this.entries.delete(tabId);
+    this.entries.set(tabId, binding);
+    return binding;
+  }
+
+  bind(tabId, { target, browserBackend, browserProfile }) {
+    if (typeof tabId !== 'string' || tabId.length === 0 || !target) return;
+    const normalized = {
+      target,
+      browserBackend: browserBackend ?? undefined,
+      browserProfile: browserProfile ?? undefined
+    };
+    this.entries.delete(tabId);
+    this.entries.set(tabId, normalized);
+    while (this.entries.size > this.maxEntries) {
+      const oldest = this.entries.keys().next().value;
+      this.entries.delete(oldest);
+    }
+  }
+
+  bindMany(tabIds, binding) {
+    for (const tabId of tabIds) this.bind(tabId, binding);
+  }
+
+  evict(tabId) {
+    if (typeof tabId === 'string' && tabId.length > 0) this.entries.delete(tabId);
+  }
+
+  clear() {
+    this.entries.clear();
+  }
+}
+
+function formatBinding(binding) {
+  return `browser_target="${binding.target}", browser_backend=${binding.browserBackend ? `"${binding.browserBackend}"` : 'default'}, browser_profile=${binding.browserProfile ? `"${binding.browserProfile}"` : 'none'}`;
+}
+
 export class FastBrowser {
   // defaultTarget is resolved once so an invalid MCP_BROWSER_DEFAULT_TARGET fails at startup.
   constructor({
@@ -958,6 +1075,7 @@ export class FastBrowser {
     this.memoryRoot = memoryRoot;
     this.artifactManifestPath = artifactManifestPath;
     this.operationTails = new Map();
+    this.tabBindings = new TabBindingRegistry();
   }
 
   async withTargetLock(target, operation) {
@@ -976,7 +1094,52 @@ export class FastBrowser {
   }
 
   async close() {
+    this.tabBindings.clear();
     if (typeof this.runner.close === 'function') await this.runner.close();
+  }
+
+  resolveBoundCallSelectors({ browser_target, browser_backend, browser_profile, tab }) {
+    const bound = typeof tab === 'string' && tab.length > 0 ? this.tabBindings.get(tab) : undefined;
+    if (!bound) {
+      return {
+        target: targetName(browser_target, this.defaultTarget),
+        requested: browserSelection(targetName(browser_target, this.defaultTarget), browser_backend, browser_profile)
+      };
+    }
+
+    const conflicts = [];
+    if (browser_target !== undefined) {
+      const explicitTarget = targetName(browser_target, this.defaultTarget);
+      if (explicitTarget !== bound.target) conflicts.push(`browser_target="${explicitTarget}"`);
+    }
+    if (browser_backend !== undefined) {
+      if (!['chrome', 'cloakbrowser'].includes(browser_backend)) {
+        throw fastError('INVALID_ARGUMENT', 'browser_backend must be chrome or cloakbrowser');
+      }
+      if (bound.browserBackend !== undefined && browser_backend !== bound.browserBackend) {
+        conflicts.push(`browser_backend="${browser_backend}"`);
+      }
+    }
+    if (browser_profile !== undefined) {
+      const explicitProfile = browserProfileName(browser_profile);
+      if (explicitProfile !== bound.browserProfile) {
+        conflicts.push(`browser_profile="${explicitProfile}"`);
+      }
+    }
+    if (conflicts.length > 0) {
+      throw fastError(
+        'TAB_BINDING_MISMATCH',
+        `tab ${tab} is bound to ${formatBinding(bound)}, which conflicts with requested ${conflicts.join(', ')}. Omit the conflicting selector to reuse the bound tab, or call observe() without tab on the new target/backend/profile.`
+      );
+    }
+
+    const effectiveTarget = browser_target ?? bound.target;
+    const effectiveBackend = browser_backend ?? bound.browserBackend;
+    const effectiveProfile = browser_profile ?? bound.browserProfile;
+    return {
+      target: targetName(effectiveTarget, this.defaultTarget),
+      requested: browserSelection(targetName(effectiveTarget, this.defaultTarget), effectiveBackend, effectiveProfile)
+    };
   }
 
   async listTabsUnlocked(target, options = {}) {
@@ -1027,11 +1190,18 @@ export class FastBrowser {
     }));
     const origin = snapshotItem.origin ?? tabs.find(item => item.active)?.url ?? null;
     const memory = await resolveBrowserMemory(origin, { root: this.memoryRoot });
+    const resolvedBackend = batch.browserBackend ?? browserBackend ?? (target === 'windows' ? 'chrome' : null);
+    const resolvedProfile = batch.browserProfile ?? browserProfile ?? null;
+    const activeTab = tabs.find(item => item.active)?.tab_id ?? null;
+    this.tabBindings.bindMany(
+      [activeTab, ...tabs.map(item => item.tab_id)].filter(Boolean),
+      { target, browserBackend: resolvedBackend, browserProfile: resolvedProfile }
+    );
     return {
       browser_target: target,
-      browser_backend: batch.browserBackend ?? browserBackend ?? (target === 'windows' ? 'chrome' : null),
-      browser_profile: batch.browserProfile ?? browserProfile ?? null,
-      active_tab: tabs.find(item => item.active)?.tab_id ?? null,
+      browser_backend: resolvedBackend,
+      browser_profile: resolvedProfile,
+      active_tab: activeTab,
       origin,
       snapshot: snapshotItem.snapshot ?? '',
       refs: snapshotItem.refs ?? {},
@@ -1051,12 +1221,23 @@ export class FastBrowser {
   }
 
   async observe({ browser_target, browser_backend, browser_profile, scope = 'interactive', include_urls = true, tab } = {}) {
-    const target = targetName(browser_target, this.defaultTarget);
-    const requested = browserSelection(target, browser_backend, browser_profile);
+    const requestedTab = tab === undefined ? undefined : requiredString(tab, 'tab');
+    const { target, requested } = this.resolveBoundCallSelectors({
+      browser_target,
+      browser_backend,
+      browser_profile,
+      tab: requestedTab
+    });
     const selection = await this.resolvedSelection(target, requested);
-    const prepared = typeof this.runner.prepareObservation === 'function'
-      ? await this.runner.prepareObservation(target, { ...selection, tab })
-      : { ...selection, tab };
+    let prepared;
+    try {
+      prepared = typeof this.runner.prepareObservation === 'function'
+        ? await this.runner.prepareObservation(target, { ...selection, tab: requestedTab })
+        : { ...selection, tab: requestedTab };
+    } catch (error) {
+      if (error?.code === 'BROWSER_FAST_TAB_NOT_FOUND' && requestedTab) this.tabBindings.evict(requestedTab);
+      throw error;
+    }
     const selectedTab = prepared.tab === undefined ? undefined : requiredString(prepared.tab, 'tab');
     const key = this.operationKey(target, { ...prepared, tab: selectedTab });
     return this.withTargetLock(key, () => this.observeUnlocked(target, {
@@ -1070,10 +1251,14 @@ export class FastBrowser {
   }
 
   async execute({ browser_target, browser_backend, browser_profile, actions, stop_on_error = true, final_state = 'interactive', tab } = {}) {
-    const target = targetName(browser_target, this.defaultTarget);
-    const requested = browserSelection(target, browser_backend, browser_profile);
-    const selection = await this.resolvedSelection(target, requested);
     const requestedTab = requiredString(tab, 'tab');
+    const { target, requested } = this.resolveBoundCallSelectors({
+      browser_target,
+      browser_backend,
+      browser_profile,
+      tab: requestedTab
+    });
+    const selection = await this.resolvedSelection(target, requested);
     const sessionSelection = { ...selection, sessionTab: requestedTab };
     if (!Array.isArray(actions) || actions.length === 0) throw fastError('INVALID_ARGUMENT', 'actions must be a non-empty array');
     const preparedActions = [];
@@ -1094,6 +1279,14 @@ export class FastBrowser {
     return this.withTargetLock(this.operationKey(target, { ...selection, tab: requestedTab }), async () => {
       const initial = await this.listTabsUnlocked(target, { tab: requestedTab, ...sessionSelection });
       if (initial.error) {
+        if (/is no longer open/.test(initial.error)) {
+          this.tabBindings.evict(requestedTab);
+          this.runner.releaseTab?.(target, {
+            browserBackend: selection.browserBackend,
+            browserProfile: selection.browserProfile,
+            tab: requestedTab
+          });
+        }
         return {
           browser_target: target,
           outcome: 'failed',
@@ -1171,22 +1364,43 @@ export class FastBrowser {
               transitionError = `new tab ${newTab} ownership could not be verified: ${error instanceof Error ? error.message : String(error)}`;
               break;
             }
-            const selected = await this.runner.batch(target, [['tab', newTab]], { bail: true, ...sessionSelection });
+            const nextSessionSelection = { ...sessionSelection, sessionTab: newTab };
+            const selected = await this.runner.batch(target, [['tab', newTab]], { bail: true, ...nextSessionSelection });
             const selectedItem = selected.items[0];
             if (selected.contextError || selectedItem?.success !== true) {
               transitionError = `click opened tab ${newTab}, but binding it failed: ${selected.contextError || selectedItem?.error || 'tab selection failed'}`;
               break;
             }
+            sessionSelection.sessionTab = newTab;
+            const boundBackend = initial.browserBackend ?? selection.browserBackend ?? (target === 'windows' ? 'chrome' : undefined);
+            const boundProfile = initial.browserProfile ?? selection.browserProfile;
+            this.tabBindings.bind(newTab, { target, browserBackend: boundBackend, browserProfile: boundProfile });
+            this.runner.claimTab?.(target, { browserBackend: boundBackend, browserProfile: boundProfile, tab: newTab });
           }
         }
 
         if (stop_on_error !== false && clickItem?.success !== true) break;
       }
 
+      const resolvedBackend = initial.browserBackend ?? selection.browserBackend ?? (target === 'windows' ? 'chrome' : null);
+      const resolvedProfile = initial.browserProfile ?? selection.browserProfile ?? null;
       const steps = actions.map((action, index) => {
         const item = items[index];
         if (!item) return { index, op: action.op, status: 'not_run' };
-        if (item.success === true) return { index, op: action.op, status: 'completed', result: withoutLifecycle(item.result) };
+        if (item.success === true) {
+          if (action.op === 'tab_new') {
+            const createdTab = item.result?.targetId ?? item.result?.tabId;
+            if (createdTab) {
+              this.tabBindings.bind(createdTab, { target, browserBackend: resolvedBackend, browserProfile: resolvedProfile });
+              this.runner.claimTab?.(target, { browserBackend: resolvedBackend, browserProfile: resolvedProfile, tab: createdTab });
+            }
+          } else if (action.op === 'tab_close') {
+            const closedTab = action.tab ?? requestedTab;
+            this.tabBindings.evict(closedTab);
+            this.runner.releaseTab?.(target, { browserBackend: resolvedBackend, browserProfile: resolvedProfile, tab: closedTab });
+          }
+          return { index, op: action.op, status: 'completed', result: withoutLifecycle(item.result) };
+        }
         if (item.uncertain === true) return { index, op: action.op, status: 'unknown', error: item.error || 'action outcome is uncertain' };
         return { index, op: action.op, status: 'failed', error: item.error || 'browser action failed' };
       });
@@ -1218,8 +1432,8 @@ export class FastBrowser {
 
       return {
         browser_target: target,
-        browser_backend: initial.browserBackend ?? selection.browserBackend ?? (target === 'windows' ? 'chrome' : null),
-        browser_profile: initial.browserProfile ?? selection.browserProfile ?? null,
+        browser_backend: resolvedBackend,
+        browser_profile: resolvedProfile,
         outcome,
         failed_at: failedAt,
         transition_error: transitionError,
@@ -1243,10 +1457,14 @@ export class FastBrowser {
     annotate = false,
     path: outputPath
   } = {}) {
-    const target = targetName(browser_target, this.defaultTarget);
-    const requested = browserSelection(target, browser_backend, browser_profile);
-    const selection = await this.resolvedSelection(target, requested);
     const requestedTab = requiredString(tab, 'tab');
+    const { target, requested } = this.resolveBoundCallSelectors({
+      browser_target,
+      browser_backend,
+      browser_profile,
+      tab: requestedTab
+    });
+    const selection = await this.resolvedSelection(target, requested);
     const sessionSelection = { ...selection, sessionTab: requestedTab };
     const inspectKind = requiredString(kind, 'kind');
 
@@ -1288,7 +1506,17 @@ export class FastBrowser {
 
     return this.withTargetLock(this.operationKey(target, { ...selection, tab: requestedTab }), async () => {
       const batch = await this.runner.batch(target, [command], { bail: true, tab: requestedTab, ...sessionSelection });
-      if (batch.contextError) throw fastError('BROWSER_FAST_INSPECT_FAILED', batch.contextError);
+      if (batch.contextError) {
+        if (/is no longer open/.test(batch.contextError)) {
+          this.tabBindings.evict(requestedTab);
+          this.runner.releaseTab?.(target, {
+            browserBackend: selection.browserBackend,
+            browserProfile: selection.browserProfile,
+            tab: requestedTab
+          });
+        }
+        throw fastError('BROWSER_FAST_INSPECT_FAILED', batch.contextError);
+      }
       const item = batch.items[0];
       if (item?.success !== true) {
         throw fastError('BROWSER_FAST_INSPECT_FAILED', item?.error || `inspect ${inspectKind} failed`);
@@ -1334,10 +1562,11 @@ export function createBrowserFastServer({ browser } = {}) {
   if (!browser || typeof browser.observe !== 'function' || typeof browser.execute !== 'function') {
     throw new TypeError('browser with observe() and execute() is required');
   }
+  const resolvedDefaultTarget = browser.defaultTarget ?? defaultBrowserTarget();
   const mcp = new McpServer(
     { name: 'browser-fast', version: '0.1.0' },
     {
-      instructions: 'Fast resource-local browser interaction. On managed Linux CloakBrowser, an observe without tab allocates an independent tab workspace; reuse the returned active_tab for that task. Observe for stable refs/tabs plus bounded local site memory, execute mechanical sequences locally, and never assume failed or partial batches are safe to replay.'
+      instructions: `Fast resource-local browser interaction. Default target on this host: "${resolvedDefaultTarget}". On managed Linux CloakBrowser, an observe without tab allocates an independent tab workspace; reuse the returned active_tab for that task. Within this session, execute, inspect, and observe({ tab }) automatically inherit browser_target/browser_backend/browser_profile from the observed tab unless conflicting selectors are passed. Observe for stable refs/tabs plus bounded local site memory, execute mechanical sequences locally, and never assume failed or partial batches are safe to replay.`
     }
   );
   mcp.server.registerCapabilities({ tools: {} });
@@ -1349,9 +1578,9 @@ export function createBrowserFastServer({ browser } = {}) {
       inputSchema: {
         type: 'object',
         properties: {
-          browser_target: { type: 'string', enum: ['windows', 'linux'], description: 'Omit for the host default: windows on WSL, linux elsewhere. Use linux for a Linux Chrome or CloakBrowser backend.' },
-          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Select Chrome or CloakBrowser. Omit for the host default; on Linux, set explicitly whenever browser_profile is set.' },
-          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows and Linux Chrome create or reuse an isolated profile by this name; CloakBrowser uses the named profile.' },
+          browser_target: { type: 'string', enum: ['windows', 'linux'], description: `Omit for this host's default (currently "${resolvedDefaultTarget}"). Use "linux" for a Linux Chrome or CloakBrowser backend, or "windows" for Windows Chrome/CloakBrowser.` },
+          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Select Chrome or CloakBrowser. Omit for the host default; on Linux, set explicitly whenever browser_profile is set (chrome auto-creates named profiles; cloakbrowser uses pre-defined profiles).' },
+          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional named persistent profile on Windows or Linux. Omit for the existing shared default. Windows and Linux Chrome create or reuse an isolated profile by this name; CloakBrowser uses the named profile defined in browser-fast.json.' },
           scope: { type: 'string', enum: ['interactive', 'compact', 'full'], default: 'interactive' },
           include_urls: { type: 'boolean', default: true },
           tab: { type: 'string', minLength: 1, description: 'Optional stable tab ID or CDP target ID to continue/select before observing. For managed Linux CloakBrowser, omit it to allocate an independent workspace; reuse the returned active_tab on later observations for the same task.' }
@@ -1366,9 +1595,9 @@ export function createBrowserFastServer({ browser } = {}) {
       inputSchema: {
         type: 'object',
         properties: {
-          browser_target: { type: 'string', enum: ['windows', 'linux'], description: 'Use the same target returned by observe.' },
-          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Use the same backend returned by observe.' },
-          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Use the same named persistent profile returned by observe. Omit only when observe returned null.' },
+          browser_target: { type: 'string', enum: ['windows', 'linux'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
+          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
+          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding. Omit if observe returned null.' },
           tab: { type: 'string', minLength: 1, description: 'Required tab ID from the latest observe result. Execution validates that the pinned Agent Browser session is still on this exact tab and fails closed on mismatch; it does not switch tabs.' },
           actions: { type: 'array', items: ACTION_SCHEMA, minItems: 1, maxItems: 64 },
           stop_on_error: { type: 'boolean', default: true, description: 'Stop at the first failed action. The executor never retries actions automatically.' },
@@ -1385,9 +1614,9 @@ export function createBrowserFastServer({ browser } = {}) {
       inputSchema: {
         type: 'object',
         properties: {
-          browser_target: { type: 'string', enum: ['windows', 'linux'], description: 'Use the same target returned by observe.' },
-          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Use the same backend returned by observe.' },
-          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Use the same named persistent profile returned by observe. Omit only when observe returned null.' },
+          browser_target: { type: 'string', enum: ['windows', 'linux'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
+          browser_backend: { type: 'string', enum: ['chrome', 'cloakbrowser'], description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding.' },
+          browser_profile: { type: 'string', minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9._-]+$', description: 'Optional when tab was returned by observe in this session (inherited automatically); if provided, must match the tab binding. Omit if observe returned null.' },
           tab: { type: 'string', minLength: 1, description: 'Required tab ID from the latest observe result. Validated fail-closed before inspecting.' },
           kind: { type: 'string', enum: ['console', 'errors', 'network', 'eval', 'vitals', 'screenshot'], description: 'Diagnostic operation to run on the pinned tab.' },
           clear: { type: 'boolean', default: false, description: 'Clear buffered console/errors/network records after reading.' },
@@ -1404,6 +1633,9 @@ export function createBrowserFastServer({ browser } = {}) {
   ] }));
   mcp.server.setRequestHandler('tools/call', async request => {
     try {
+      if (typeof browser.callTool === 'function') {
+        return await browser.callTool(request.params.name, request.params.arguments ?? {});
+      }
       if (request.params.name === 'observe') return jsonResult(await browser.observe(request.params.arguments ?? {}));
       if (request.params.name === 'execute') return jsonResult(await browser.execute(request.params.arguments ?? {}));
       if (request.params.name === 'inspect') return jsonResult(await browser.inspect(request.params.arguments ?? {}));
@@ -1415,8 +1647,154 @@ export function createBrowserFastServer({ browser } = {}) {
   return mcp;
 }
 
+// Proxies browser-fast tool calls lazily over the single per-user wh-browser fast daemon
+// socket so Antigravity, Pi, OpenCode, 1MCP, and wh-browser CLI share one CloakBrowser
+// lifecycle, tab-claim table, and TabBindingRegistry without CLOAKBROWSER_PROFILE_IN_USE.
+class SharedDaemonBrowserProxy {
+  constructor({ env = process.env, defaultTarget, cliPath = WH_BROWSER_CLI } = {}) {
+    this.env = env;
+    this.defaultTarget = defaultTarget;
+    this.explicitTargetOverride = typeof process.env.MCP_BROWSER_DEFAULT_TARGET === 'string'
+      && process.env.MCP_BROWSER_DEFAULT_TARGET.length > 0
+      ? defaultTarget
+      : undefined;
+    this.cliPath = cliPath;
+    const uid = typeof process.getuid === 'function' ? process.getuid() : 1000;
+    const runtimeDir = env.XDG_RUNTIME_DIR || `/run/user/${uid}`;
+    this.runDir = path.join(runtimeDir, 'wh-browser');
+    this.socketPath = path.join(this.runDir, 'fast.sock');
+    this.lockDir = path.join(this.runDir, 'fast.start.lock');
+    this.ensuring = null;
+  }
+
+  probe() {
+    return new Promise(resolve => {
+      const c = net.connect(this.socketPath);
+      c.once('connect', () => { c.destroy(); resolve(true); });
+      c.once('error', () => resolve(false));
+    });
+  }
+
+  async acquireStartLock() {
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      try {
+        await fs.mkdir(this.lockDir, { mode: 0o700 });
+        return async () => { await fs.rmdir(this.lockDir).catch(() => {}); };
+      } catch (error) {
+        if (error?.code !== 'EEXIST') throw error;
+        try {
+          const stat = await fs.stat(this.lockDir);
+          if (Date.now() - stat.mtimeMs > 15000) {
+            await fs.rmdir(this.lockDir).catch(() => {});
+            continue;
+          }
+        } catch {}
+        if (await this.probe()) return null;
+        await localDelay(50);
+      }
+    }
+    return async () => {};
+  }
+
+  async ensureDaemon() {
+    if (await this.probe()) return;
+    if (this.ensuring) return this.ensuring;
+    this.ensuring = (async () => {
+      await fs.mkdir(this.runDir, { recursive: true, mode: 0o700 });
+      const release = await this.acquireStartLock();
+      if (release === null) return;
+      try {
+        if (await this.probe()) return;
+        await new Promise((resolve, reject) => {
+          const child = spawn(process.execPath, [this.cliPath, '__daemon', 'fast'], {
+            detached: true,
+            env: this.env,
+            stdio: ['ignore', 'ignore', 'ignore', 'ipc']
+          });
+          child.once('message', () => { child.disconnect(); child.unref(); resolve(); });
+          child.once('error', reject);
+          child.once('exit', code => reject(fastError('BROWSER_FAST_DAEMON_FAILED', `shared browser-fast daemon exited (${code})`)));
+        });
+      } finally {
+        await release();
+      }
+    })().finally(() => {
+      this.ensuring = null;
+    });
+    return this.ensuring;
+  }
+
+  sendOnce(method, params) {
+    return new Promise((resolve, reject) => {
+      let connected = false;
+      let out = '';
+      const socket = net.connect(this.socketPath);
+      socket.setTimeout(SHARED_DAEMON_CALL_TIMEOUT_MS, () => {
+        socket.destroy();
+        reject(fastError('BROWSER_FAST_DAEMON_TIMEOUT', 'shared browser-fast daemon call timed out'));
+      });
+      socket.once('connect', () => {
+        connected = true;
+        socket.write(`${JSON.stringify({ method, params })}\n`);
+      });
+      socket.on('data', chunk => { out += chunk; });
+      socket.once('end', () => {
+        try {
+          resolve(JSON.parse(out));
+        } catch (error) {
+          reject(fastError('BROWSER_FAST_DAEMON_INVALID', 'shared browser-fast daemon returned invalid JSON', error));
+        }
+      });
+      socket.once('error', error => {
+        error.beforeConnect = !connected;
+        reject(error);
+      });
+    });
+  }
+
+  async callTool(name, args = {}) {
+    if (!['observe', 'execute', 'inspect'].includes(name)) {
+      return errorResult(fastError('UNKNOWN_BROWSER_FAST_TOOL', `unknown tool: ${name}`));
+    }
+    const forwardedArgs = this.explicitTargetOverride && args.browser_target === undefined && args.tab === undefined
+      ? { ...args, browser_target: this.explicitTargetOverride }
+      : args;
+    await this.ensureDaemon();
+    let response;
+    try {
+      response = await this.sendOnce('tools/call', { name, arguments: forwardedArgs });
+    } catch (error) {
+      // Retry connect once if the daemon exited between probe() and connect(); never retry after sending.
+      if (error?.beforeConnect && ['ENOENT', 'ECONNREFUSED'].includes(error?.code)) {
+        await this.ensureDaemon();
+        response = await this.sendOnce('tools/call', { name, arguments: forwardedArgs });
+      } else {
+        throw error;
+      }
+    }
+    if (response?.error) {
+      throw fastError('BROWSER_FAST_DAEMON_ERROR', response.error.message || JSON.stringify(response.error));
+    }
+    return response.result;
+  }
+
+  async observe(args) { return (await this.callTool('observe', args))?.structuredContent; }
+  async execute(args) { return (await this.callTool('execute', args))?.structuredContent; }
+  async inspect(args) { return (await this.callTool('inspect', args))?.structuredContent; }
+  async close() {}
+}
+
 export async function runBrowserFastStdio() {
-  const browser = new FastBrowser();
+  const env = loadOwnerBrowserEnv({ env: process.env, allowedKeys: OWNER_BROWSER_FAST_ENV_KEYS });
+  const defaultTarget = defaultBrowserTarget({ env });
+  const useSharedDaemon = process.platform !== 'win32'
+    && env.MCP_BROWSER_FAST_DIRECT !== '1'
+    && env.MCP_BROWSER_FAST_SHARED !== '0'
+    && existsSync(WH_BROWSER_CLI);
+  const browser = useSharedDaemon
+    ? new SharedDaemonBrowserProxy({ env, defaultTarget })
+    : new FastBrowser({ runner: new AgentBrowserRunner({ env }), defaultTarget });
   const transport = new StdioServerTransport();
   let server = null;
   const handle = serveStdio(() => {

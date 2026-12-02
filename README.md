@@ -29,7 +29,7 @@ MCP client (ChatGPT / Claude / Gemini)
                           |-- terminal         broker -> durable tmux PTYs
                           |-- host             Windows host actions (pc_sleep)
                           |-- skill-library    find_skills / read_skill (3 starter packs + private local sync)
-                          |-- browser-fast     Agent Browser 0.43.0 (+ optional CloakBrowser 0.7.2)
+                          |-- browser-fast     Agent Browser 0.45.0 (+ optional CloakBrowser 0.7.3)
                           |-- browser-daily    optional everyday browser via paired browse relay
                           `-- browser-devtools Chrome DevTools MCP diagnostics
 ```

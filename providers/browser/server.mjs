@@ -1,16 +1,22 @@
+import { existsSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { McpServer } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
 import { createStdioErrorReporter } from '../../lib/stdio-diagnostics.mjs';
-import { defaultBrowserTarget, resolveLinuxBrowserBackend } from '../browser-fast/browser-backend-config.mjs';
+import {
+  OWNER_BROWSER_ENV_KEYS,
+  defaultBrowserTarget,
+  loadOwnerBrowserEnv,
+  resolveLinuxBrowserBackend
+} from '../browser-fast/browser-backend-config.mjs';
 import { DEFAULT_CLOAKBROWSER_STATE_ROOT, readCloakBrowserEndpoint } from '../browser-fast/cloakbrowser-runtime.mjs';
 import { ensureWindowsChrome } from './windows-chrome-runtime.mjs';
 
-export const CHROME_DEVTOOLS_MCP_VERSION = '1.8.0';
+export const CHROME_DEVTOOLS_MCP_VERSION = '1.14.0';
 export const BROWSER_TARGET_FIELD = 'browser_target';
 export const BROWSER_BACKEND_FIELD = 'browser_backend';
 export const BROWSER_PROFILE_FIELD = 'browser_profile';
@@ -43,12 +49,46 @@ function pathFormRejection(target, field, value) {
   return null;
 }
 
-const BASE_CHROME_ARGS = [
-  '-y',
-  `chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}`,
+const DIR = path.dirname(fileURLToPath(import.meta.url));
+const LOCAL_CHROME_DEVTOOLS_SHIM = path.join(DIR, 'node_modules', '.bin', 'chrome-devtools-mcp');
+const CHROME_DEVTOOLS_FLAGS = [
   '--no-usage-statistics',
   '--no-performance-crux'
 ];
+const BASE_CHROME_ARGS = [
+  '-y',
+  `chrome-devtools-mcp@${CHROME_DEVTOOLS_MCP_VERSION}`,
+  ...CHROME_DEVTOOLS_FLAGS
+];
+
+function resolveLocalDevtoolsBin() {
+  if (!existsSync(LOCAL_CHROME_DEVTOOLS_SHIM)) return null;
+  try {
+    return realpathSync(LOCAL_CHROME_DEVTOOLS_SHIM);
+  } catch {
+    return LOCAL_CHROME_DEVTOOLS_SHIM;
+  }
+}
+
+function resolveLinuxDevtoolsLaunch(env = process.env) {
+  if (typeof env.MCP_BROWSER_DEVTOOLS_BIN === 'string' && env.MCP_BROWSER_DEVTOOLS_BIN.trim() !== '') {
+    return {
+      command: process.execPath,
+      args: [env.MCP_BROWSER_DEVTOOLS_BIN.trim(), ...CHROME_DEVTOOLS_FLAGS]
+    };
+  }
+  const localBin = env.MCP_BROWSER_DEVTOOLS_USE_NPX === '1' ? null : resolveLocalDevtoolsBin();
+  if (localBin) {
+    return {
+      command: process.execPath,
+      args: [localBin, ...CHROME_DEVTOOLS_FLAGS]
+    };
+  }
+  return {
+    command: 'npx',
+    args: [...BASE_CHROME_ARGS]
+  };
+}
 
 // The upstream server answers tools/list from its own catalog and connects over
 // CDP only when a tool runs. This loopback URL has no listener, so a discovery
@@ -79,10 +119,11 @@ export function childConfig(target, env = process.env, extraArgs = [], { browser
     if (browserUrl !== undefined && userDataDir !== undefined) {
       throw browserError('LINUX_BROWSER_CONFIG_INVALID', 'browserUrl and userDataDir are mutually exclusive');
     }
+    const launch = resolveLinuxDevtoolsLaunch(env);
     return {
-      command: 'npx',
+      command: launch.command,
       args: [
-        ...BASE_CHROME_ARGS,
+        ...launch.args,
         ...(browserUrl === undefined ? [] : ['--browserUrl', browserUrl]),
         ...(userDataDir === undefined ? [] : ['--userDataDir', userDataDir]),
         ...extraArgs
@@ -147,7 +188,7 @@ async function resolveCloakBrowserEndpoint(profileName) {
   return endpoint;
 }
 
-export function addBrowserTarget(tool) {
+export function addBrowserTarget(tool, { defaultTarget } = {}) {
   const inputSchema = tool.inputSchema ?? { type: 'object' };
   if (inputSchema.type !== undefined && inputSchema.type !== 'object') {
     throw browserError('UNSUPPORTED_TOOL_SCHEMA', `${tool.name} does not use an object input schema`);
@@ -168,6 +209,9 @@ export function addBrowserTarget(tool) {
         : property
     ])
   );
+  const targetDescription = defaultTarget
+    ? `Browser locality. Omit for this host's default (currently "${defaultTarget}").`
+    : 'Browser locality. Omit for the host default (configured via MCP_BROWSER_DEFAULT_TARGET / owner gui.env, or windows on WSL / linux elsewhere).';
   return {
     ...tool,
     inputSchema: {
@@ -178,7 +222,7 @@ export function addBrowserTarget(tool) {
         [BROWSER_TARGET_FIELD]: {
           type: 'string',
           enum: ['windows', 'linux'],
-          description: 'Browser locality. Omit for the host default: the persistent Windows MCP Chrome profile on WSL, the configured Linux browser elsewhere.'
+          description: targetDescription
         },
         [BROWSER_BACKEND_FIELD]: {
           type: 'string',
@@ -189,7 +233,7 @@ export function addBrowserTarget(tool) {
           type: 'string',
           minLength: 1,
           maxLength: 64,
-          description: 'Optional named persistent profile. On Linux, browser_backend must be explicit when this field is set.'
+          description: 'Optional named persistent profile. On Linux, browser_backend must be explicit when this field is set (chrome auto-creates named profiles; cloakbrowser uses pre-defined profiles).'
         }
       }
     }
@@ -327,7 +371,10 @@ export class BrowserRouter {
   async linuxRoute(browserBackend, browserProfile) {
     const profile = browserProfileName(browserProfile);
     if (profile !== undefined && browserBackend === undefined) {
-      throw browserError('INVALID_ARGUMENT', 'browser_profile requires an explicit browser_backend for Linux');
+      throw browserError(
+        'INVALID_ARGUMENT',
+        'browser_profile requires an explicit browser_backend for Linux: pass browser_backend: "chrome" (auto-creates named profiles) or browser_backend: "cloakbrowser" (uses profiles defined in ~/.config/mcp-dev-bridge/browser-fast.json)'
+      );
     }
 
     const selected = await this.linuxBackendResolve({ browser: browserBackend, profile });
@@ -383,7 +430,7 @@ export class BrowserRouter {
         }
         const child = await this.child('linux', route);
         const { tools } = await child.listTools();
-        return tools.map(addBrowserTarget);
+        return tools.map(tool => addBrowserTarget(tool, { defaultTarget: this.defaultTarget }));
       })().catch(error => {
         this.toolsPromise = null;
         throw error;
@@ -412,7 +459,7 @@ export class BrowserRouter {
     this.ephemeralChildren.add(child);
     try {
       const { tools } = await child.listTools();
-      return tools.map(addBrowserTarget);
+      return tools.map(tool => addBrowserTarget(tool, { defaultTarget: this.defaultTarget }));
     } finally {
       this.ephemeralChildren.delete(child);
       await child.close().catch(() => {});
@@ -481,10 +528,11 @@ export function createBrowserFacadeServer({ router } = {}) {
   if (!router || typeof router.listTools !== 'function' || typeof router.call !== 'function') {
     throw new TypeError('router with listTools() and call() is required');
   }
+  const resolvedDefaultTarget = router.defaultTarget ?? defaultBrowserTarget();
   const mcp = new McpServer(
     { name: 'browser', version: '0.1.0' },
     {
-      instructions: 'One resource-local DevTools surface. On WSL, tools default to the dedicated persistent Windows MCP Chrome profile; on other hosts they default to the configured Linux browser. Pass browser_target to choose explicitly; browser_backend and browser_profile select the same Linux identity used by browser-fast. Managed CloakBrowser is attached through its live CDP endpoint. Path arguments are OS-temp-only.'
+      instructions: `One resource-local DevTools surface. Default target on this host: "${resolvedDefaultTarget}". Pass browser_target to choose explicitly; browser_backend and browser_profile select the same Linux identity used by browser-fast. Managed CloakBrowser is attached through its live CDP endpoint. Path arguments are OS-temp-only.`
     }
   );
   mcp.server.registerCapabilities({ tools: {} });
@@ -497,7 +545,8 @@ export function createBrowserFacadeServer({ router } = {}) {
 }
 
 export async function runBrowserFacadeStdio() {
-  const router = new BrowserRouter();
+  const env = loadOwnerBrowserEnv({ env: process.env, allowedKeys: OWNER_BROWSER_ENV_KEYS });
+  const router = new BrowserRouter({ env });
   const transport = new StdioServerTransport();
   let server = null;
   const handle = serveStdio(() => {

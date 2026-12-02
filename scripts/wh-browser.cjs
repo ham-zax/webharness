@@ -90,7 +90,8 @@ function buildDaemonEnv(tier) {
   const ownerGuiEnv = wsl ? parseEnvFile(OWNER_GUI_ENV_FILE) : {};
   const configuredEnv = localServerEnv(serverName);
   // Precedence: explicit caller process.env > local-servers.json > owner gui.env > host defaults.
-  return { ...defaults, ...ownerGuiEnv, ...configuredEnv, ...process.env };
+  // The daemon child runs the real provider directly (never recursively proxying back to itself).
+  return { ...defaults, ...ownerGuiEnv, ...configuredEnv, ...process.env, MCP_BROWSER_FAST_DIRECT: "1" };
 }
 
 const RUNTIME_DIR = process.env.XDG_RUNTIME_DIR || `/run/user/${typeof process.getuid === "function" ? process.getuid() : 1000}`;
@@ -100,9 +101,22 @@ const servers = {
   devtools: { dir: "browser" },
 };
 const sock = (tier) => path.join(RUN, `${tier}.sock`);
+const startLock = (tier) => path.join(RUN, `${tier}.start.lock`);
+
+function probeSocket(socketPath) {
+  return new Promise((res) => {
+    const c = net.connect(socketPath);
+    c.once("connect", () => { c.destroy(); res(true); });
+    c.once("error", () => res(false));
+  });
+}
 
 // ---------- daemon: owns one MCP server child, serves newline-JSON requests on a socket
-function daemon(tier) {
+async function daemon(tier) {
+  if (await probeSocket(sock(tier))) {
+    if (process.send) process.send("ready");
+    process.exit(0);
+  }
   const srv = servers[tier];
   const child = spawn(process.execPath, [`${P}/${srv.dir}/server.mjs`], {
     env: buildDaemonEnv(tier), stdio: ["pipe", "pipe", "ignore"]
@@ -132,6 +146,7 @@ function daemon(tier) {
 
   const server = net.createServer((c) => {
     let data = "";
+    c.on("error", () => {});
     c.on("data", async (d) => {
       data += d;
       let idx;
@@ -140,11 +155,19 @@ function daemon(tier) {
         data = data.slice(idx + 1);
         if (!line.trim()) continue;
         touch();
-        const { method, params } = JSON.parse(line);
-        if (method === "shutdown") { c.end("{}\n"); return shutdown(); }
+        let parsed;
+        try {
+          parsed = JSON.parse(line);
+        } catch (err) {
+          if (!c.destroyed) c.end(JSON.stringify({ error: { code: -32700, message: err.message } }) + "\n");
+          return;
+        }
+        const { method, params } = parsed;
+        if (method === "shutdown") { if (!c.destroyed) c.end("{}\n"); return shutdown(); }
+        if (method === "ping") { if (!c.destroyed) c.end('{"ok":true}\n'); touch(); continue; }
         await ready;
         const r = await req(method, params);
-        c.end(JSON.stringify(r) + "\n");
+        if (!c.destroyed) c.end(JSON.stringify(r) + "\n");
         touch();
       }
     });
@@ -164,18 +187,45 @@ function call(tier, method, params) {
     c.on("error", reject);
   });
 }
-const alive = (tier) => new Promise((res) => {
-  const c = net.connect(sock(tier)); c.on("connect", () => { c.destroy(); res(true); }); c.on("error", () => res(false));
-});
+const alive = (tier) => probeSocket(sock(tier));
+async function acquireStartLock(tier) {
+  const lockDir = startLock(tier);
+  const deadline = Date.now() + 15000;
+  while (Date.now() < deadline) {
+    try {
+      fs.mkdirSync(lockDir, { mode: 0o700 });
+      return () => { try { fs.rmdirSync(lockDir); } catch {} };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      try {
+        const stat = fs.statSync(lockDir);
+        if (Date.now() - stat.mtimeMs > 15000) {
+          fs.rmdirSync(lockDir);
+          continue;
+        }
+      } catch {}
+      if (await alive(tier)) return null;
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+  return () => {};
+}
 async function ensure(tier) {
   if (await alive(tier)) return;
   fs.mkdirSync(RUN, { recursive: true, mode: 0o700 });
-  await new Promise((res, rej) => {
-    const d = spawn(process.execPath, [__filename, "__daemon", tier],
-      { detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
-    d.once("message", () => { d.disconnect(); d.unref(); res(); });
-    d.once("exit", (code) => rej(new Error(`daemon for ${tier} exited (${code})`)));
-  });
+  const release = await acquireStartLock(tier);
+  if (release === null) return;
+  try {
+    if (await alive(tier)) return;
+    await new Promise((res, rej) => {
+      const d = spawn(process.execPath, [__filename, "__daemon", tier],
+        { detached: true, stdio: ["ignore", "ignore", "ignore", "ipc"] });
+      d.once("message", () => { d.disconnect(); d.unref(); res(); });
+      d.once("exit", (code) => rej(new Error(`daemon for ${tier} exited (${code})`)));
+    });
+  } finally {
+    release();
+  }
 }
 
 // ---------- profile + proxy config helpers
@@ -404,7 +454,21 @@ function browseBin() {
   return null;
 }
 
-function runBrowse(args, input) {
+function dailyHint(cmd, parsedArgs, stdout, stderr, status) {
+  const combined = `${stdout || ""}\n${stderr || ""}`;
+  if (cmd === "snapshot" && /^\s*\(the page has nothing to show\)\s*$/m.test(stdout || "")) {
+    return '[hint] snapshot auto-scopes to <main> in compact mode; on SPAs without semantic <main> markup, retry with {"within":"body"} or {"mode":"aria"}.';
+  }
+  if (cmd === "eval" && parsedArgs?.world !== "main" && /(?:^|[\s"':])ReferenceError\b/.test(combined)) {
+    return '[hint] daily eval runs in an isolated world by default (DOM only, no page window.* globals like grecaptcha). Retry with "world":"main" in the JSON payload.';
+  }
+  if (cmd === "execute" && status !== 0 && /\bTypeError\b/.test(combined)) {
+    return '[hint] daily execute takes an async function body with injected globals (page, browse, snapshot, ref, state) — do not wrap code in `async ({browse}) => ...`.';
+  }
+  return null;
+}
+
+function runBrowse(args, input, hintContext = null) {
   const bin = browseBin();
   if (!bin) {
     console.error("browse is not installed. Run: curl -fsSL https://opencode.ai/browse/install | bash");
@@ -413,7 +477,12 @@ function runBrowse(args, input) {
   const r = spawnSync(bin, args, { encoding: "utf8", input, maxBuffer: 64 * 1024 * 1024 });
   if (r.stdout) process.stdout.write(r.stdout);
   if (r.stderr) process.stderr.write(r.stderr);
-  return r.status ?? 1;
+  const status = r.status ?? 1;
+  if (hintContext) {
+    const hint = dailyHint(hintContext.cmd, hintContext.parsedArgs, r.stdout, r.stderr, status);
+    if (hint) process.stderr.write(`${hint}\n`);
+  }
+  return status;
 }
 
 function runMainTier(cmd, arg) {
@@ -422,11 +491,12 @@ function runMainTier(cmd, arg) {
   // The relay stops itself after 30 minutes idle; never kill it, other agents share it.
   if (cmd === "stop") return 0;
   const raw = arg === "-" ? fs.readFileSync(0, "utf8") : arg || "{}";
-  try { JSON.parse(raw); } catch (e) {
+  let parsedArgs;
+  try { parsedArgs = JSON.parse(raw); } catch (e) {
     console.error(`invalid JSON arguments: ${e.message}`);
     return 2;
   }
-  return runBrowse([cmd, "--json", raw]);
+  return runBrowse([cmd, "--json", raw], undefined, { cmd, parsedArgs });
 }
 
 async function main() {

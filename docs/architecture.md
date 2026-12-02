@@ -13,7 +13,7 @@ MCP client (ChatGPT / Claude / Gemini)
                     |-- terminal         Unix socket -> broker -> tmux PTYs
                     |-- host             Windows host actions (pc_sleep)
                     |-- skill-library    local BM25 + policy-checked Markdown
-                    |-- browser-fast     Agent Browser 0.43.0 (+ CloakBrowser 0.7.2)
+                    |-- browser-fast     Agent Browser 0.45.0 (+ CloakBrowser 0.7.3)
                     |-- browser-daily    optional stdio proxy to paired browse relay
                     `-- browser-devtools Chrome DevTools MCP facade
 ```
@@ -52,7 +52,7 @@ Dev wait -> private broker observation -> independent wait cursor
 ### Browser (`browser-fast`, `browser-devtools`, `browser-daily`)
 
 - **`browser-devtools`:** Full Chrome DevTools MCP catalog plus `browser_target`, `browser_backend`, `browser_profile` routing.
-- **`browser-fast`:** Compact `observe`/`execute`/`inspect` over Agent Browser `0.43.0` (Windows and Linux) and managed CloakBrowser `0.7.2` (Linux humanized input, coalesced per-profile startup, concurrent tabs, serialized same-tab execution). Loads bounded read-only exact-host/platform browser memory (`~/.config/mcp-dev-bridge/browser-memory/`) and allowlisted file uploads (`browser-artifacts.json`). Learning (`propose`/`promote`) stays Dev-only.
+- **`browser-fast`:** Compact `observe`/`execute`/`inspect` over Agent Browser `0.45.0` (Windows and Linux) and managed CloakBrowser `0.7.3` (Linux humanized input, coalesced per-profile startup, shared per-user daemon across harnesses, concurrent tabs, serialized same-tab execution). Loads bounded read-only exact-host/platform browser memory (`~/.config/mcp-dev-bridge/browser-memory/`) and allowlisted file uploads (`browser-artifacts.json`). Learning (`propose`/`promote`) stays Dev-only.
 - **`browser-daily`:** Optional transparent stdio proxy to `browse mcp` (`opencode.ai/browse`), driving the user's already-open browser without owning any browser process.
 - **Windows vs. Linux isolation:** Windows automation uses `%LOCALAPPDATA%\mcp-dev-bridge\chrome-profile` (or `chrome-profiles\<name>`) on ephemeral loopback `DevToolsActivePort` via a one-shot Node helper so daemon startup cannot hold WSL interop pipes open. Everyday Chrome is never copied or launched.
 

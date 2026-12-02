@@ -12,6 +12,7 @@
   "dependencies": {
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/server": "2.4.0",
+    "chrome-devtools-mcp": "1.14.0",
     "zod": "4.4.3"
   }
 }

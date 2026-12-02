@@ -7,7 +7,13 @@ import path from 'node:path';
 import test from 'node:test';
 import { Client, InMemoryTransport } from '@modelcontextprotocol/client';
 import { resolveBrowserMemory } from '../browser-memory.mjs';
-import { defaultBrowserTarget, resolveLinuxBrowserBackend } from '../browser-backend-config.mjs';
+import {
+  OWNER_BROWSER_ENV_KEYS,
+  OWNER_BROWSER_FAST_ENV_KEYS,
+  defaultBrowserTarget,
+  loadOwnerBrowserEnv,
+  resolveLinuxBrowserBackend
+} from '../browser-backend-config.mjs';
 import { ManagedCloakBrowserRuntime, readCloakBrowserEndpoint } from '../cloakbrowser-runtime.mjs';
 import { ensureWindowsChrome } from '../../browser/windows-chrome-runtime.mjs';
 import { readTargetInfo } from '../target-info.mjs';
@@ -1417,4 +1423,318 @@ test('browser-fast inspect runs compact diagnostics on the pinned tab', async t 
 
   await assert.rejects(browser.inspect({ tab: 'TAB-1', kind: 'unknown' }), /unsupported inspect kind/);
   await assert.rejects(browser.inspect({ tab: 'TAB-1', kind: 'eval' }), /expression must be a non-empty string/);
+});
+
+test('loadOwnerBrowserEnv loads whitelisted gui.env keys without overriding explicit env', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'browser-owner-env-'));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
+  const ownerDir = path.join(root, '.config', 'mcp-dev-bridge', 'owner');
+  await fs.mkdir(ownerDir, { recursive: true });
+  await fs.writeFile(path.join(ownerDir, 'gui.env'), [
+    '# owner defaults',
+    'GALLIUM_DRIVER=d3d12',
+    'MCP_BROWSER_DEFAULT_TARGET="linux"',
+    'AGENT_BROWSER_PROFILE=Default',
+    'AGENT_BROWSER_EXECUTABLE_PATH=/usr/bin/google-chrome',
+    'UNALLOWED_SECRET=ignore-me'
+  ].join('\n'));
+
+  const fastEnv = loadOwnerBrowserEnv({
+    env: { HOME: root, GALLIUM_DRIVER: 'llvmpipe' },
+    allowedKeys: OWNER_BROWSER_FAST_ENV_KEYS
+  });
+  assert.equal(fastEnv.MCP_BROWSER_DEFAULT_TARGET, 'linux');
+  assert.equal(fastEnv.GALLIUM_DRIVER, 'llvmpipe');
+  assert.equal(fastEnv.AGENT_BROWSER_PROFILE, 'Default');
+  assert.equal(fastEnv.AGENT_BROWSER_EXECUTABLE_PATH, '/usr/bin/google-chrome');
+  assert.equal(fastEnv.UNALLOWED_SECRET, undefined);
+
+  const devtoolsEnv = loadOwnerBrowserEnv({
+    env: { HOME: root },
+    allowedKeys: OWNER_BROWSER_ENV_KEYS
+  });
+  assert.equal(devtoolsEnv.MCP_BROWSER_DEFAULT_TARGET, 'linux');
+  assert.equal(devtoolsEnv.GALLIUM_DRIVER, 'd3d12');
+  assert.equal(devtoolsEnv.AGENT_BROWSER_PROFILE, undefined);
+
+  const missingEnv = loadOwnerBrowserEnv({
+    env: { HOME: path.join(root, 'empty-home') },
+    allowedKeys: OWNER_BROWSER_FAST_ENV_KEYS
+  });
+  assert.equal(missingEnv.MCP_BROWSER_DEFAULT_TARGET, undefined);
+});
+
+test('undefined CloakBrowser profile error lists defined profiles and remediation options', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'cloak-undefined-profile-'));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
+  const configFile = path.join(root, 'browser-fast.json');
+  await fs.writeFile(configFile, JSON.stringify({
+    version: 2,
+    linux: { browser: 'cloakbrowser', profile: 'x-main' },
+    cloakbrowser: {
+      profiles: {
+        'x-main': { headless: false },
+        'aistudio-carbon': { headless: false }
+      }
+    }
+  }));
+
+  await assert.rejects(
+    resolveLinuxBrowserBackend({ configFile, browser: 'cloakbrowser', profile: 'au-signup' }),
+    error => {
+      assert.equal(error.code, 'BROWSER_FAST_CONFIG_INVALID');
+      assert.match(error.message, /cloakbrowser profile is not defined: au-signup/);
+      assert.match(error.message, /x-main, aistudio-carbon/);
+      assert.match(error.message, /wh-browser profile add au-signup/);
+      assert.match(error.message, /browser_backend: "chrome"/);
+      return true;
+    }
+  );
+});
+
+test('Windows Agent Browser runtime finds agent-browser.exe under npm-installed package bin', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'browser-fast-win-npm-'));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
+  const helperSource = path.join(root, 'windows-runner-source.cjs');
+  await fs.writeFile(helperSource, 'helper');
+  let npmCalls = 0;
+  const runtimeDir = path.join(root, 'mcp-dev-bridge', 'agent-browser', AGENT_BROWSER_VERSION);
+  const binDir = path.join(runtimeDir, 'node_modules', '@agent-browser', 'cli-win32-x64-msvc', 'bin');
+
+  const runner = new AgentBrowserRunner({
+    windowsSource: path.join(root, 'nonexistent.exe'),
+    windowsRunnerSource: helperSource,
+    processRunner: async (cmd, args) => {
+      assert.equal(cmd, '/mnt/c/Windows/System32/cmd.exe');
+      assert.equal(args.includes(`@agent-browser/cli-win32-x64-msvc@${AGENT_BROWSER_VERSION}`), true);
+      npmCalls += 1;
+      await fs.mkdir(binDir, { recursive: true });
+      await fs.writeFile(path.join(binDir, 'agent-browser.exe'), 'win32-exe-043');
+      return { code: 0, stdout: '', stderr: '' };
+    }
+  });
+
+  const resolved = await runner.windowsAgentRuntime({
+    localAppData: root,
+    windowsLocalAppData: 'C:\\Users\\Hamza\\AppData\\Local',
+    nodeExecutable: '/mnt/c/Program Files/nodejs/node.exe'
+  });
+  assert.equal(npmCalls, 1);
+  assert.equal(await fs.readFile(resolved.executable, 'utf8'), 'win32-exe-043');
+});
+
+test('TAB_CONTEXT_MISMATCH distinguishes still-open unfocused tabs from closed tabs', async () => {
+  const runner = new AgentBrowserRunner({
+    linuxBackendResolve: async () => ({ browser: 'chrome', session: 'mcp-browser-fast-linux' }),
+    processRunner: async () => ({
+      code: 0,
+      stdout: JSON.stringify([{
+        success: true,
+        result: {
+          tabs: [
+            { active: true, targetId: 'TAB-ACTIVE', url: 'https://example.test/a' },
+            { active: false, targetId: 'TAB-BG', url: 'https://example.test/b' }
+          ]
+        }
+      }]),
+      stderr: ''
+    })
+  });
+
+  const unfocused = await runner.batch('linux', [['click', '@e1']], { tab: 'TAB-BG' });
+  assert.match(unfocused.contextError, /TAB_CONTEXT_MISMATCH/);
+  assert.match(unfocused.contextError, /still open but not active/);
+  assert.match(unfocused.contextError, /observe\(\{ tab: "TAB-BG" \}\)/);
+
+  const closed = await runner.batch('linux', [['click', '@e1']], { tab: 'TAB-GONE' });
+  assert.match(closed.contextError, /TAB_CONTEXT_MISMATCH/);
+  assert.match(closed.contextError, /no longer open/);
+  assert.match(closed.contextError, /observe\(\) without tab/);
+});
+
+test('FastBrowser binds observed tabs across execute, inspect, observe, tab_new, tab_close, and rejects conflicting selectors', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'browser-fast-tab-binding-'));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
+  const seen = [];
+  const runner = {
+    async resolveSelection(target, sel) {
+      return {
+        browserBackend: sel.browserBackend ?? (target === 'windows' ? 'chrome' : 'cloakbrowser'),
+        browserProfile: sel.browserProfile ?? (target === 'linux' && (sel.browserBackend ?? 'cloakbrowser') === 'cloakbrowser' ? 'x-main' : undefined)
+      };
+    },
+    async batch(target, commands, opts) {
+      seen.push({ target, commands, opts });
+      const items = commands.map(cmd => {
+        if (cmd[0] === 'tab' && cmd[1] === 'list') {
+          return {
+            success: true,
+            result: {
+              tabs: [
+                { active: true, targetId: opts.sessionTab ?? 'CHROME-TAB-1', url: 'https://example.test/1' },
+                { active: false, targetId: 'CHROME-TAB-2', url: 'https://example.test/2' }
+              ]
+            }
+          };
+        }
+        if (cmd[0] === 'tab' && cmd[1] === 'new') {
+          return { success: true, result: { targetId: 'CHROME-TAB-3' } };
+        }
+        if (cmd[0] === 'snapshot') {
+          return { success: true, result: { origin: 'https://example.test/1', snapshot: '- button "Go" [ref=e1]', refs: {} } };
+        }
+        return { success: true, result: { ok: true } };
+      });
+      return {
+        exitCode: 0,
+        browserBackend: opts.browserBackend,
+        browserProfile: opts.browserProfile ?? null,
+        items
+      };
+    }
+  };
+
+  // Deliberately default to windows so inherited linux/chrome bindings are proven to override defaultTarget.
+  const browser = new FastBrowser({ runner, memoryRoot: root, defaultTarget: 'windows' });
+  const obs = await browser.observe({ browser_target: 'linux', browser_backend: 'chrome' });
+  assert.equal(obs.active_tab, 'CHROME-TAB-1');
+  assert.equal(obs.browser_target, 'linux');
+  assert.equal(obs.browser_backend, 'chrome');
+
+  // Execute omitting browser_target and browser_backend inherits linux/chrome.
+  const execRes = await browser.execute({
+    tab: 'CHROME-TAB-1',
+    actions: [{ op: 'tab_new', url: 'https://example.test/3' }],
+    final_state: 'none'
+  });
+  assert.equal(execRes.outcome, 'completed');
+  assert.equal(execRes.browser_target, 'linux');
+  assert.equal(execRes.browser_backend, 'chrome');
+  assert.equal(seen.at(-1).target, 'linux');
+  assert.equal(seen.at(-1).opts.browserBackend, 'chrome');
+
+  // Newly created tab from tab_new (even with final_state: none) is also bound.
+  const inspectNew = await browser.inspect({ tab: 'CHROME-TAB-3', kind: 'eval', expression: '1+1' });
+  assert.equal(inspectNew.browser_target, 'linux');
+  assert.equal(inspectNew.browser_backend, 'chrome');
+
+  // Secondary tab seen in observe.tabs[] is also bound with partial selector support.
+  const inspectOther = await browser.inspect({ tab: 'CHROME-TAB-2', browser_target: 'linux', kind: 'console' });
+  assert.equal(inspectOther.browser_target, 'linux');
+  assert.equal(inspectOther.browser_backend, 'chrome');
+
+  // Conflicting backend or target fails fast without dispatching to runner.
+  const callsBeforeConflict = seen.length;
+  await assert.rejects(
+    browser.execute({ tab: 'CHROME-TAB-1', browser_backend: 'cloakbrowser', actions: [{ op: 'reload' }], final_state: 'none' }),
+    error => error.code === 'TAB_BINDING_MISMATCH' && /browser_backend="cloakbrowser"/.test(error.message)
+  );
+  await assert.rejects(
+    browser.inspect({ tab: 'CHROME-TAB-1', browser_target: 'windows', kind: 'console' }),
+    error => error.code === 'TAB_BINDING_MISMATCH' && /browser_target="windows"/.test(error.message)
+  );
+  assert.equal(seen.length, callsBeforeConflict);
+
+  // Closing a tab evicts its binding.
+  await browser.execute({ tab: 'CHROME-TAB-3', actions: [{ op: 'tab_close', tab: 'CHROME-TAB-3' }], final_state: 'none' });
+  assert.equal(browser.tabBindings.get('CHROME-TAB-3'), undefined);
+});
+
+test('createBrowserFastServer advertises resolved defaultTarget in observe schema', async t => {
+  const browser = {
+    defaultTarget: 'linux',
+    async observe() { return { snapshot: '', refs: {}, tabs: [] }; },
+    async execute() { return { outcome: 'completed', steps: [] }; },
+    async inspect() { return { kind: 'console', result: [] }; }
+  };
+  const server = createBrowserFastServer({ browser });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'browser-fast-default-schema-test', version: '1.0.0' });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const { tools } = await client.listTools();
+  assert.match(tools[0].inputSchema.properties.browser_target.description, /currently "linux"/);
+  assert.match(tools[1].inputSchema.properties.browser_target.description, /inherited automatically/i);
+});
+
+test('prepareObservation rejects dead tab without polluting claims and reuses idle chrome://newtab/ blank tabs', async () => {
+  let clock = 0;
+  const targets = [{ targetId: 'TARGET-NEWTAB', url: 'chrome://newtab/' }];
+  const { runner, created } = idleAllocationRunner({ targets, now: () => clock });
+
+  const first = await runner.prepareObservation('linux');
+  assert.equal(first.tab, 'TARGET-NEWTAB');
+  clock = 11 * 60 * 1000;
+  const second = await runner.prepareObservation('linux');
+  assert.equal(second.tab, 'TARGET-NEWTAB');
+  assert.equal(created(), 0);
+
+  await assert.rejects(
+    runner.prepareObservation('linux', { tab: 'TARGET-DEAD' }),
+    error => error.code === 'BROWSER_FAST_TAB_NOT_FOUND' && /no longer open/.test(error.message)
+  );
+  assert.equal(runner.cloakbrowserClaims.get('x-main')?.has('TARGET-DEAD'), false);
+});
+
+test('execute claims click-followed popups on their own sessionTab and releases closed tabs', async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'browser-fast-popup-claim-'));
+  t.after(async () => { await fs.rm(root, { recursive: true, force: true }); });
+  const claimed = [];
+  const released = [];
+  const batchOpts = [];
+  let clicked = false;
+  const runner = {
+    async resolveSelection(_target, sel) {
+      return { browserBackend: sel.browserBackend ?? 'cloakbrowser', browserProfile: sel.browserProfile ?? 'x-main' };
+    },
+    claimTab(target, info) { claimed.push({ target, ...info }); },
+    releaseTab(target, info) { released.push({ target, ...info }); },
+    async tabOpener(_target, tab) { return tab === 'POPUP-1' ? 'OPENER-1' : undefined; },
+    async batch(_target, commands, opts) {
+      batchOpts.push({ commands, sessionTab: opts.sessionTab });
+      if (commands.length === 1 && commands[0][0] === 'tab' && commands[0][1] === 'list') {
+        const tabs = clicked
+          ? [{ active: opts.sessionTab !== 'POPUP-1', targetId: 'OPENER-1' }, { active: opts.sessionTab === 'POPUP-1', targetId: 'POPUP-1' }]
+          : [{ active: true, targetId: 'OPENER-1' }];
+        return { exitCode: 0, browserBackend: 'cloakbrowser', browserProfile: 'x-main', items: [{ success: true, result: { tabs } }] };
+      }
+      if (commands.length === 1 && commands[0][0] === 'click') {
+        clicked = true;
+        return { exitCode: 0, browserBackend: 'cloakbrowser', browserProfile: 'x-main', items: [{ success: true, result: { clicked: '@e1' } }] };
+      }
+      if (commands.length === 1 && commands[0][0] === 'tab' && commands[0][1] === 'POPUP-1') {
+        return { exitCode: 0, browserBackend: 'cloakbrowser', browserProfile: 'x-main', items: [{ success: true, result: { targetId: 'POPUP-1' } }] };
+      }
+      return {
+        exitCode: 0,
+        browserBackend: 'cloakbrowser',
+        browserProfile: 'x-main',
+        items: commands.map(() => ({ success: true, result: {} }))
+      };
+    }
+  };
+
+  const browser = new FastBrowser({ runner, memoryRoot: root, defaultTarget: 'linux' });
+  const res = await browser.execute({
+    tab: 'OPENER-1',
+    actions: [{ op: 'click', target: 'e1' }, { op: 'press', key: 'Enter' }],
+    final_state: 'none'
+  });
+  assert.equal(res.outcome, 'completed');
+  assert.deepEqual(claimed, [{ target: 'linux', browserBackend: 'cloakbrowser', browserProfile: 'x-main', tab: 'POPUP-1' }]);
+  const selectPopupCall = batchOpts.find(c => c.commands[0]?.[0] === 'tab' && c.commands[0]?.[1] === 'POPUP-1');
+  const pressCall = batchOpts.find(c => c.commands[0]?.[0] === 'press');
+  assert.equal(selectPopupCall.sessionTab, 'POPUP-1');
+  assert.equal(pressCall.sessionTab, 'POPUP-1');
+
+  await browser.execute({
+    tab: 'POPUP-1',
+    actions: [{ op: 'tab_close', tab: 'POPUP-1' }],
+    final_state: 'none'
+  });
+  assert.deepEqual(released, [{ target: 'linux', browserBackend: 'cloakbrowser', browserProfile: 'x-main', tab: 'POPUP-1' }]);
 });

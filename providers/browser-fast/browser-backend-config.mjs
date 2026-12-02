@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -9,9 +9,69 @@ export const DEFAULT_BROWSER_FAST_CONFIG_FILE = path.join(
   'mcp-dev-bridge',
   'browser-fast.json'
 );
+export const OWNER_BROWSER_ENV_KEYS = new Set(['GALLIUM_DRIVER', 'MCP_BROWSER_DEFAULT_TARGET']);
+export const OWNER_BROWSER_FAST_ENV_KEYS = new Set([
+  'GALLIUM_DRIVER',
+  'AGENT_BROWSER_PROFILE',
+  'AGENT_BROWSER_EXECUTABLE_PATH',
+  'MCP_BROWSER_DEFAULT_TARGET'
+]);
+const OWNER_ENV_MAX_BYTES = 64 * 1024;
 const MAX_CONFIG_BYTES = 16 * 1024;
 const MAX_PROFILE_NAME_LENGTH = 64;
 const PROFILE_NAME = /^[A-Za-z0-9._-]+$/;
+
+function parseOwnerEnvLines(text) {
+  const out = {};
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim();
+    let val = line.slice(eq + 1).trim();
+    if ((val.startsWith("'") && val.endsWith("'")) || (val.startsWith('"') && val.endsWith('"'))) {
+      val = val.slice(1, -1);
+    }
+    if (key && val !== '') out[key] = val;
+  }
+  return out;
+}
+
+// Loads whitelisted owner browser defaults from ~/.config/mcp-dev-bridge/owner/gui.env
+// (or MCP_OWNER_ENV_FILE) as a fallback beneath explicit process.env values.
+export function loadOwnerBrowserEnv({
+  env = process.env,
+  file,
+  allowedKeys = OWNER_BROWSER_FAST_ENV_KEYS
+} = {}) {
+  const merged = { ...env };
+  const candidate = file
+    ?? (typeof env.MCP_OWNER_ENV_FILE === 'string' && env.MCP_OWNER_ENV_FILE.trim() !== ''
+      ? env.MCP_OWNER_ENV_FILE.trim()
+      : path.join(env.HOME || os.homedir(), '.config', 'mcp-dev-bridge', 'owner', 'gui.env'));
+  if (!path.isAbsolute(candidate)) return merged;
+  let stat;
+  try {
+    stat = lstatSync(candidate);
+  } catch {
+    return merged;
+  }
+  if (!stat.isFile() || stat.size > OWNER_ENV_MAX_BYTES) return merged;
+  if (typeof process.getuid === 'function' && stat.uid !== process.getuid()) return merged;
+  let text;
+  try {
+    text = readFileSync(candidate, 'utf8');
+  } catch {
+    return merged;
+  }
+  const parsed = parseOwnerEnvLines(text);
+  for (const [key, value] of Object.entries(parsed)) {
+    if (!allowedKeys.has(key)) continue;
+    if (merged[key] === undefined || merged[key] === '') merged[key] = value;
+  }
+  return merged;
+}
 
 // browser_target used when a call omits it: windows only on WSL hosts, where Windows Chrome
 // is reachable through interop. MCP_BROWSER_DEFAULT_TARGET overrides the detection.
@@ -137,7 +197,14 @@ function resolveManagedCloakBrowser(config, requestedProfile) {
   if (!isRecord(config.cloakbrowser.profiles)) throw configError('BROWSER_FAST_CONFIG_INVALID', 'browser-fast config cloakbrowser.profiles must be an object');
 
   const raw = config.cloakbrowser.profiles[profileName];
-  if (!isRecord(raw)) throw configError('BROWSER_FAST_CONFIG_INVALID', `cloakbrowser profile is not defined: ${profileName}`);
+  if (!isRecord(raw)) {
+    const defined = Object.keys(config.cloakbrowser.profiles).filter(key => isRecord(config.cloakbrowser.profiles[key]));
+    const definedHint = defined.length > 0 ? `Defined profiles: ${defined.join(', ')}. ` : '';
+    throw configError(
+      'BROWSER_FAST_CONFIG_INVALID',
+      `cloakbrowser profile is not defined: ${profileName}. ${definedHint}Create it with \`wh-browser profile add ${profileName}\`, or use browser_backend: "chrome" (which auto-creates named profiles).`
+    );
+  }
   rejectUnknownKeys(
     raw,
     new Set(['fingerprint', 'platform', 'headless', 'humanize', 'humanPreset', 'timezone', 'locale', 'extensions', 'proxy', 'geoip']),

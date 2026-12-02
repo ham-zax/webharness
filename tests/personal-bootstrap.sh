@@ -142,6 +142,10 @@ test_prepare_without_startup_consent() {
   cmp -s "$ROOT/config/connector-policy.example.yaml" "$home/.config/mcp-dev-bridge/connector-policy.yaml" || return 1
   [ -L "$home/.local/bin/wsl-term" ] || return 1
   [ "$(readlink "$home/.local/bin/wsl-term")" = "$ROOT/bin/wsl-term" ] || return 1
+  [ -L "$home/.local/bin/wh-browser" ] || return 1
+  [ "$(readlink "$home/.local/bin/wh-browser")" = "$ROOT/scripts/wh-browser.cjs" ] || return 1
+  [ -L "$home/.local/bin/agent-browser" ] || return 1
+  [ "$(readlink "$home/.local/bin/agent-browser")" = "$ROOT/providers/browser-fast/agent-browser-cli.mjs" ] || return 1
   [ ! -e "$systemd_dir/mcp-dev-bridge.service" ] || return 1
   [ ! -e "$systemd_dir/wsl-agent-tmux.service" ] || return 1
   [ ! -e "$systemd_dir/wsl-agent-terminal-broker.service" ] || return 1
