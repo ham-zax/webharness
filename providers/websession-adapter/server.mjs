@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { OperationCore } from './core.mjs';
-import { compactInstructions, webSessionInstructions, decodeToolName, parseToolName, toolListSnapshot, enhancedSnapshot, parseWait, prefersPlainText, parseBearerToken, parseCapabilityToken, parseClientNonce, parseRequest, parseUniversalRequest, renderBridgeError, renderChunk, renderOperation, toolSignature, upstreamUnavailable } from './protocol.mjs';
+import { compactInstructions, extractExtensionHints, webSessionInstructions, decodeToolName, parseToolName, toolListSnapshot, enhancedSnapshot, parseWait, prefersPlainText, parseBearerToken, parseCapabilityToken, parseClientNonce, parseRequest, parseUniversalRequest, renderBridgeError, renderChunk, renderOperation, toolSignature, upstreamUnavailable } from './protocol.mjs';
 
 const host = process.env.WEBSESSION_ADAPTER_HOST || '127.0.0.1';
 const port = Number.parseInt(process.env.WEBSESSION_ADAPTER_PORT || '3051', 10);
@@ -202,9 +202,11 @@ async function handleUniversalGet(req, res, parts) {
       'call_headers: Authorization: Bearer <capability>; Content-Type: application/json; Idempotency-Key: <fresh nonce>',
       'idempotency_key: Generate in your runtime (Python: uuid.uuid4().hex or secrets.token_urlsafe(16)); must match ^[A-Za-z0-9._-]{1,64}$. Do not rely on uuidgen or /proc/sys/kernel/random/uuid in a sandbox. Prefer the served Python client.',
       'operation_results: Poll the returned status_url verbatim (optional wait query only); do not reconstruct tokens or operation IDs. For completed with chunk_count > 1, fetch chunk_base_url + numbers 1 through chunk_count and join content in order. A not_found response does not justify resubmitting the call; never automatically retry unknown_outcome.',
-      'batch: Discover local_tool_batch in the authenticated tool catalog when available; it batches independent Local calls, not Dev file writes.',
+      'batch: Discover local_tool_batch (same Local server/tool) or local_fallback_dispatch(calls:[...]) (mixed Dev/Local parallel or sequential batches) in the authenticated tool catalog when available.',
       'multi_file_edit: Discover dev_edit in the authenticated tool catalog; it supports edits to multiple existing files in one call.',
       `raw_url: ${base}/v1/raw?path=<absolute-tmp-file-path> (Bearer capability required; maximum 10 MiB)`,
+      `push_health_url: ${base}/v1/push/health (direct loopback or dedicated push key from push-key.txt, not capability bearer)`,
+      `push_wait_url: ${base}/v1/push/wait/<watch_id>?wait=<0..25> (direct loopback or dedicated push key from push-key.txt, not capability bearer)`,
       `client_url: ${base}/v1/client.sh`,
       `client_python_url: ${base}/v1/client.py`,
       `pair_url: ${base}/v1/pair`,
@@ -388,16 +390,18 @@ async function handleHeaderDiscovery(req, res, parts) {
   }
   const text = prefersPlainText(req.headers.accept);
   if (parts[1] === 'instructions') {
-    const instructions = webSessionInstructions(access.instructions) || '';
+    const instructions = webSessionInstructions(access.instructions, access.tools) || '';
     if (text) sendPlainBody(res, instructions);
     else sendJson(res, 200, { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'ready', instructions });
   } else if (parts[1] === 'signatures') {
     const signatures = access.tools.map(toolSignature);
+    const toolHints = extractExtensionHints(access.tools);
     if (text) sendPlainBody(res, signatures.map(line => `${line}\n`).join(''));
     else sendJson(res, 200, {
       protocol: 'WEBSESSION-MCP-BRIDGE/1',
       state: 'ready',
       signatures,
+      ...(toolHints ? { tool_hints: toolHints } : {}),
       ...(access.principal.defaultCwd ? { default_cwd: access.principal.defaultCwd } : {}),
     });
   } else if (parts.length === 2) {
@@ -843,10 +847,12 @@ async function handlePair(req, res, url) {
     try {
       const access = await operationCore.permittedTools(redeemed.token, { signal: AbortSignal.timeout(10_000) });
       if (!access) throw new Error('capability is no longer active');
+      const toolHints = extractExtensionHints(access.tools);
       discovery = {
         discovery_state: 'ready',
-        instructions: webSessionInstructions(access.instructions),
+        instructions: webSessionInstructions(access.instructions, access.tools),
         signatures: access.tools.map(toolSignature),
+        ...(toolHints ? { tool_hints: toolHints } : {}),
         tool_count: access.tools.length,
       };
     } catch {

@@ -170,4 +170,86 @@ test('authenticated discovery compacts 1MCP guidance and exposes the capability 
 
   const about = await (await fetch(`${base}/v1/about`)).text();
   assert.match(about, new RegExp(`pair_url: http://127\\.0\\.0\\.1:${port}/v1/pair`));
+  assert.match(about, /local_fallback_dispatch\(calls:\[\.\.\.\]\)/);
+  assert.match(about, new RegExp(`push_health_url: http://127\\.0\\.0\\.1:${port}/v1/push/health`));
+  assert.match(about, new RegExp(`push_wait_url: http://127\\.0\\.0\\.1:${port}/v1/push/wait/<watch_id>`));
+  assert.match(httpGuidance, /just queue-status <id>/);
+  assert.match(httpGuidance, /pueue log --json --lines 0 <id>/);
+  assert.match(httpGuidance, /dev_push_watch/);
+  assert.match(httpGuidance, /push-key\.txt, not the capability bearer/);
+});
+
+test('HTTP discovery surfaces extension hints across tools, signatures, instructions, and pair?discover=1', async t => {
+  const stateDir = await mkdtemp(join(tmpdir(), 'websession-ext-hints-'));
+  t.after(() => rm(stateDir, { recursive: true, force: true }));
+  const satoriHint = '[For unfamiliar behavior, prefer satori/search_codebase.]';
+  const upstream = createServer(async (req, res) => {
+    if (req.method !== 'POST') { res.writeHead(200).end(); return; }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const message = JSON.parse(body);
+    if (message.id === undefined) { res.writeHead(202).end(); return; }
+    const result = message.method === 'initialize'
+      ? { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'hints-fixture', version: '1' } }
+      : {
+        tools: [
+          {
+            name: 'dev_search',
+            description: `Search text across files with ripgrep. Second sentence. ${satoriHint}`,
+            inputSchema: { type: 'object', required: ['pattern'], properties: { pattern: { type: 'string' } } },
+            _meta: { 'webharness/extension-hints': [satoriHint] },
+          },
+          {
+            name: 'dev_read',
+            description: 'Read a file.',
+            inputSchema: { type: 'object', properties: { path: { type: 'string' } } },
+          },
+        ],
+      };
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => { upstream.closeAllConnections(); upstream.close(); });
+  const reservation = createServer();
+  reservation.listen(0, '127.0.0.1');
+  await once(reservation, 'listening');
+  const port = reservation.address().port;
+  await new Promise(resolve => reservation.close(resolve));
+  const store = new AdapterStore(stateDir);
+  const pairing = store.issuePairingCode();
+  store.close();
+  const child = spawn(process.execPath, [new URL('../server.mjs', import.meta.url).pathname], {
+    env: { ...process.env, WEBSESSION_ADAPTER_STATE_DIR: stateDir,
+      WEBSESSION_ADAPTER_HOST: '127.0.0.1', WEBSESSION_ADAPTER_PORT: String(port),
+      WEBSESSION_ADAPTER_MCP_URL: `http://127.0.0.1:${upstream.address().port}/mcp` },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(async () => { if (child.exitCode === null) { const ended = once(child, 'exit'); child.kill(); await ended; } });
+  child.stderr.resume();
+  await once(child.stdout, 'data', { signal: AbortSignal.timeout(10000) });
+
+  const base = `http://127.0.0.1:${port}`;
+  const paired = await (await fetch(`${base}/v1/pair?discover=1`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code: pairing.code }),
+  })).json();
+  assert.equal(paired.discovery_state, 'ready');
+  assert.deepEqual(paired.tool_hints, { dev_search: [satoriHint] });
+  assert.match(paired.signatures[0], /dev_search\(pattern: string\).*For unfamiliar behavior, prefer satori\/search_codebase/);
+  assert.match(paired.instructions, /Extension tool hints:\n- dev_search: \[For unfamiliar behavior, prefer satori\/search_codebase\.\]/);
+
+  const auth = { authorization: `Bearer ${paired.capability}` };
+  const sigs = await (await fetch(`${base}/v1/signatures`, { headers: auth })).json();
+  assert.deepEqual(sigs.tool_hints, { dev_search: [satoriHint] });
+  assert.ok(sigs.signatures[0].includes(satoriHint));
+
+  const toolsSnap = await (await fetch(`${base}/v1/tools`, { headers: auth })).json();
+  assert.deepEqual(toolsSnap.tool_hints, { dev_search: [satoriHint] });
+  assert.ok(toolsSnap.instructions.includes(satoriHint));
+
+  const instrSnap = await (await fetch(`${base}/v1/instructions`, { headers: auth })).json();
+  assert.ok(instrSnap.instructions.includes(satoriHint));
 });

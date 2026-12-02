@@ -60,7 +60,7 @@ export const HTTP_INSTRUCTIONS = [
   BATCH_CONTRACT,
   CWD_CONTRACT,
   'Execution efficiency: cache pairing signatures locally instead of re-fetching schemas; group related independent reads/searches into one /v1/batch (or dev_read targets); never use dev_run_script for parallel reads, searches, or git history that native dev_read(targets=[...]), dev_search, and dev_review_changes already do natively; replace inline tools.bash pipelines inside dev_run_script with justfile recipes called via dev_exec(argv=["just", ...]); use a sequential batch/pipe (wait=30+) for ordered edit -> targeted tests -> final review. Avoid a separate model round-trip for every inspection, poll, or Git check.',
-  'Queue finite jobs of long or uncertain duration via Pueue (just queue or pueue add --escape --print-task-id -- <argv...>). Pass literal arguments separately and wait on the returned ID with dev/wait pueue_task. Start persistent dev servers with terminal/terminal_open and check readiness with dev/wait http_ready. Use detach:true + dev/wait only when pueued is unavailable.',
+  'Queue finite jobs of long or uncertain duration via Pueue (just queue or pueue add --escape --print-task-id -- <argv...>). Pass literal arguments separately and wait on the returned ID with dev/wait pueue_task. For an immediate Pueue status check, use just queue-status <id> in the WebHarness checkout or pueue log --json --lines 0 <id> elsewhere. For push-based resume, dev_push_watch snapshots already-queued Pueue/Claive IDs and GET /v1/push/health or GET /v1/push/wait/<watch_id> polls watch state (direct loopback or the dedicated push key in push-key.txt, not the capability bearer). Start persistent dev servers with terminal/terminal_open and check readiness with dev/wait http_ready. Use detach:true + dev/wait only when pueued is unavailable.',
   'Quiet output: keep builds and test logs in /tmp files, and print a short status plus failures (normally <=25 lines), not raw schemas, full diffs, or all passing-test output. Use the client output cap and --save when full output is necessary.',
   'Localized bugs: when the report includes a concrete file, line, and reproduction, inspect that scope and verify the fix with targeted tests before expanding investigation. Do not skip validation.',
   'Deployment: when changing a running adapter or daemon, determine whether its process must restart or reload, then perform a harmless live readiness check before claiming deployment success.',
@@ -72,20 +72,59 @@ const HTTP_INSTRUCTIONS_WITHOUT_ACCELERATORS = HOST_CLI_ACCELERATORS_LINE
   ? HTTP_INSTRUCTIONS.slice(0, -(HOST_CLI_ACCELERATORS_LINE.length + 1))
   : HTTP_INSTRUCTIONS;
 
-export function webSessionInstructions(instructions) {
+export const EXTENSION_HINTS_META = 'webharness/extension-hints';
+
+export function toolExtensionHints(tool) {
+  const raw = tool?._meta?.[EXTENSION_HINTS_META];
+  if (!Array.isArray(raw)) return [];
+  const hints = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (trimmed && !hints.includes(trimmed)) hints.push(trimmed);
+  }
+  return hints;
+}
+
+export function extractExtensionHints(tools) {
+  if (!Array.isArray(tools)) return null;
+  const result = {};
+  for (const tool of tools) {
+    if (typeof tool?.name !== 'string' || !tool.name) continue;
+    const hints = toolExtensionHints(tool);
+    if (hints.length > 0) result[tool.name] = hints;
+  }
+  return Object.keys(result).length > 0 ? result : null;
+}
+
+export function formatExtensionHintsInstruction(toolHints) {
+  if (!toolHints || typeof toolHints !== 'object') return '';
+  const lines = Object.entries(toolHints)
+    .filter(([, hints]) => Array.isArray(hints) && hints.length > 0)
+    .map(([name, hints]) => `- ${name}: ${hints.join(' ')}`);
+  return lines.length > 0 ? `Extension tool hints:\n${lines.join('\n')}` : '';
+}
+
+export function webSessionInstructions(instructions, tools = undefined) {
   const compacted = compactInstructions(instructions);
+  const hintsBlock = formatExtensionHintsInstruction(extractExtensionHints(tools));
+  let base;
   if (typeof compacted === 'string' && compacted) {
     const httpPart = HOST_CLI_ACCELERATORS_LINE && compacted.includes('Host CLI accelerators available:')
       ? HTTP_INSTRUCTIONS_WITHOUT_ACCELERATORS
       : HTTP_INSTRUCTIONS;
-    return `${compacted}\n\n${httpPart}`;
+    base = `${compacted}\n\n${httpPart}`;
+  } else {
+    base = HTTP_INSTRUCTIONS;
   }
-  return HTTP_INSTRUCTIONS;
+  return hintsBlock ? `${base}\n\n${hintsBlock}` : base;
 }
 
 export function toolListSnapshot(tools, instructions = undefined, defaultCwd = undefined) {
   const value = { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'ready', tool_count: tools.length, tools: tools.map(tool => tool.name) };
-  value.instructions = webSessionInstructions(instructions);
+  value.instructions = webSessionInstructions(instructions, tools);
+  const toolHints = extractExtensionHints(tools);
+  if (toolHints) value.tool_hints = toolHints;
   if (defaultCwd) value.default_cwd = defaultCwd;
   return value;
 }
@@ -126,7 +165,9 @@ export function toolSignature(tool) {
   const description = typeof tool?.description === 'string' ? tool.description.replace(/\s+/g, ' ').trim() : '';
   const sentence = description.match(/^.*?[.;](?= |$)/)?.[0] || description;
   const summary = sentence.length > 120 ? `${sentence.slice(0, 117)}...` : sentence;
-  return `${tool.name}(${parameters.join(', ')})${summary ? `  ${summary}` : ''}`;
+  const hints = toolExtensionHints(tool).filter(hint => !summary.includes(hint));
+  const hintSuffix = hints.length > 0 ? `  ${hints.join(' ')}` : '';
+  return `${tool.name}(${parameters.join(', ')})${summary ? `  ${summary}` : ''}${hintSuffix}`;
 }
 
 export function decodeToolName(segment) {

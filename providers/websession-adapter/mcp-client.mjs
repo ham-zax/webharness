@@ -2,6 +2,11 @@ import { Client, ProtocolError, SdkHttpError, StreamableHTTPClientTransport } fr
 import { PersistentOAuthProvider } from './oauth.mjs';
 
 const TOOL_LIST_TTL_MS = 60_000;
+const RPC_BUDGET_META = 'webharness/rpc-budget-ms';
+
+function validRpcBudgetMs(value) {
+  return Number.isSafeInteger(value) && value >= 5_000 && value <= 300_000 ? value : undefined;
+}
 
 function isRequestTimeout(error) {
   if (error?.code === 'REQUEST_TIMEOUT' || error?.code === -32001) return true;
@@ -34,13 +39,15 @@ function makeProvider({ stateDir, callbackUrl }) {
   });
 }
 
-export async function connectMcp({ mcpUrl, stateDir, callbackUrl, signal, onToolsChanged }) {
+export async function connectMcp({ mcpUrl, stateDir, callbackUrl, rpcBudgetMs, signal, onToolsChanged }) {
   const provider = makeProvider({ stateDir, callbackUrl });
+  const budgetMs = validRpcBudgetMs(rpcBudgetMs);
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
     authProvider: provider,
     requestInit: {
       headers: {
         'user-agent': 'websession-adapter/1',
+        ...(budgetMs !== undefined ? { 'x-webharness-rpc-budget-ms': String(budgetMs) } : {}),
       },
     },
   });
@@ -86,8 +93,9 @@ export async function listMcpTools(options) {
   }
 }
 
-function poolKey({ mcpUrl, stateDir }) {
-  return `${mcpUrl}\0${stateDir}`;
+function poolKey({ mcpUrl, stateDir, rpcBudgetMs }) {
+  const budgetMs = validRpcBudgetMs(rpcBudgetMs);
+  return `${mcpUrl}\0${stateDir}\0${budgetMs ?? ''}`;
 }
 
 function poolEntry(options) {
@@ -251,8 +259,13 @@ export async function callMcpTool(options, name, args, hooks = {}) {
     try {
       if (hooks.onBeforeDispatch) await hooks.onBeforeDispatch();
       invoked = true;
+      const budgetMs = validRpcBudgetMs(options.rpcBudgetMs);
       return await connection.client.callTool(
-        { name, arguments: args },
+        {
+          name,
+          arguments: args,
+          ...(budgetMs !== undefined ? { _meta: { [RPC_BUDGET_META]: budgetMs } } : {}),
+        },
         { timeout: options.timeoutMs ?? 120_000, ...(options.signal ? { signal: options.signal } : {}) },
       );
     } catch (error) {

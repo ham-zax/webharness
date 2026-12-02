@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
-import { OperationCore, renderToolResult } from '../core.mjs';
+import { OperationCore, applyDefaultCwd, deriveAdapterRpcBudgetMs, renderToolResult } from '../core.mjs';
 import { webSessionInstructions, compactInstructions, decodeToolName, parseRequest, parseUniversalRequest, toolListSnapshot } from '../protocol.mjs';
 import { callMcpTool, listMcpTools } from '../mcp-client.mjs';
 import { AdapterStore, requestHash } from '../store.mjs';
@@ -2459,4 +2459,367 @@ test('sequential pipelines stop on unsuccessful Dev command exits while preservi
   assert.equal(r4.results[0].state, 'completed');
   assert.equal(r4.results[1].state, 'completed');
   assert.equal(r4.results[1].result, 'ok:9-runs');
+});
+
+test('sequential /v1/batch enforces dev_wait outcomes, promotion deferral regardless of stop_on_error, and restart persistence', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-seq-wait-promo-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const executed = [];
+  const tools = [
+    { name: 'dev_wait', description: 'Wait.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+    { name: 'dev_exec', description: 'Exec.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+    { name: 'dev_edit', description: 'Edit.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+    { name: 'local_fallback_dispatch', description: 'Dispatch.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+  ];
+  const { server } = startToolFixture(t, tools, async (name, args) => {
+    executed.push(`${name}:${args.step ?? args.name ?? 'nested'}`);
+    if (name === 'dev_wait') {
+      if (args.mode === 'pending') {
+        return {
+          content: [{ type: 'text', text: 'pending build deadline=2026-12-01T00:00:00Z resume_required=true' }],
+          _meta: { 'webharness/wait-outcome': { status: 'pending' } },
+        };
+      }
+      if (args.mode === 'timeout') {
+        return {
+          content: [{ type: 'text', text: 'timeout build' }],
+          _meta: { 'webharness/wait-outcome': { status: 'timeout' } },
+        };
+      }
+      if (args.mode === 'cancelled') {
+        return {
+          content: [{ type: 'text', text: 'cancelled build' }],
+          _meta: { 'webharness/wait-outcome': { status: 'cancelled' } },
+        };
+      }
+      if (args.mode === 'pueue-failed') {
+        return {
+          content: [{ type: 'text', text: 'matched build pueue_task=4 result=Failed(2)\n--- tail ---\nerror' }],
+          _meta: { 'webharness/wait-outcome': { status: 'matched', pueueResult: 'Failed(2)' } },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: 'matched build pueue_task=4 result=Success\n--- tail ---\nok' }],
+        _meta: { 'webharness/wait-outcome': { status: 'matched', pueueResult: 'Success' } },
+      };
+    }
+    if (name === 'dev_exec' && args.mode === 'promoted') {
+      return {
+        content: [{
+          type: 'text',
+          text: [
+            '[still running after 5.0s · promoted to job job-1 (pid 4242, hard cap 120s)]',
+            'log: /tmp/job-1.log',
+            'exit: /tmp/job-1.exit',
+            'Next: wait {"name":"job-1"}',
+          ].join('\n'),
+        }],
+        _meta: { 'webharness/command-outcome': 'promoted' },
+      };
+    }
+    if (name === 'local_fallback_dispatch' && Array.isArray(args.calls)) {
+      return {
+        content: [{ type: 'text', text: 'call 0 [dev/wait]: fulfilled\nmatched build pueue_task=9 result=Failed(1)' }],
+        structuredContent: {
+          results: [{
+            index: 0,
+            server: 'dev',
+            tool: 'wait',
+            status: 'fulfilled',
+            result: {
+              content: [{ type: 'text', text: 'matched build pueue_task=9 result=Failed(1)' }],
+              _meta: { 'webharness/wait-outcome': { status: 'matched', pueueResult: 'Failed(1)' } },
+            },
+          }],
+        },
+      };
+    }
+    return { content: [{ type: 'text', text: `ok:${args.step}` }] };
+  });
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  const store = new AdapterStore(stateDir);
+  const issued = store.issueMainCapability(300);
+  store.close();
+  const port = await reservePort();
+  await startAdapterServer(t, stateDir, port, { WEBSESSION_ADAPTER_MCP_URL: `http://127.0.0.1:${server.address().port}/mcp` });
+  const base = `http://127.0.0.1:${port}`;
+  const postBatch = (key, body) => fetch(`${base}/v1/batch?wait=5`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${issued.token}`, 'content-type': 'application/json', 'idempotency-key': key },
+    body: JSON.stringify({ version: 1, sequential: true, ...body }),
+  }).then(r => r.json());
+
+  for (const mode of ['pending', 'timeout', 'cancelled', 'pueue-failed']) {
+    const res = await postBatch(`wait-${mode}`, {
+      calls: [
+        { tool: 'dev_wait', arguments: { name: 'build', mode, step: mode } },
+        { tool: 'dev_edit', arguments: { step: `after-${mode}` } },
+      ],
+    });
+    assert.equal(res.results[0].state, 'completed', mode);
+    assert.equal(res.results[1].state, 'rejected', mode);
+    assert.equal(res.results[1].error, 'skipped_after_prior_failure', mode);
+    assert.equal(executed.includes(`dev_edit:after-${mode}`), false, mode);
+  }
+
+  // Matched Pueue Success allows the next step to run.
+  const okWait = await postBatch('wait-success', {
+    calls: [
+      { tool: 'dev_wait', arguments: { name: 'build', mode: 'success', step: 'ok' } },
+      { tool: 'dev_edit', arguments: { step: 'after-success' } },
+    ],
+  });
+  assert.equal(okWait.results[1].state, 'completed');
+  assert.equal(okWait.results[1].result, 'ok:after-success');
+
+  // Nested local_fallback_dispatch wait failure stops subsequent outer steps.
+  const nestedFail = await postBatch('nested-wait-fail', {
+    calls: [
+      { tool: 'local_fallback_dispatch', arguments: { calls: [{ server: 'dev', tool: 'wait', arguments: { name: 'build' } }] } },
+      { tool: 'dev_edit', arguments: { step: 'after-nested-fail' } },
+    ],
+  });
+  assert.equal(nestedFail.results[0].state, 'completed');
+  assert.equal(nestedFail.results[1].state, 'rejected');
+  assert.equal(nestedFail.results[1].error, 'skipped_after_prior_failure');
+  assert.equal(executed.includes('dev_edit:after-nested-fail'), false);
+
+  // Promoted command defers subsequent steps for BOTH stop_on_error: true and stop_on_error: false.
+  for (const stopOnError of [true, false]) {
+    const promo = await postBatch(`promo-${stopOnError}`, {
+      stop_on_error: stopOnError,
+      calls: [
+        { tool: 'dev_exec', arguments: { mode: 'promoted', step: `p-${stopOnError}` } },
+        { tool: 'dev_edit', arguments: { step: `after-promo-${stopOnError}` } },
+      ],
+    });
+    assert.equal(promo.results[0].state, 'completed');
+    assert.equal(promo.results[1].state, 'rejected');
+    assert.equal(promo.results[1].error, 'deferred_after_promotion');
+    assert.equal(executed.includes(`dev_edit:after-promo-${stopOnError}`), false);
+  }
+
+  // Restart recovery honors persisted step_outcome even when text is innocuous and stop_on_error is false.
+  const restartDir = mkdtempSync(join(tmpdir(), 'websession-seq-outcome-restart-'));
+  t.after(() => rmSync(restartDir, { recursive: true, force: true }));
+  const restartStore = new AdapterStore(restartDir);
+  const restartCap = restartStore.issueMainCapability(300);
+  const s0 = restartStore.submitOperation(
+    restartCap.id,
+    'b.0',
+    JSON.stringify({ version: 1, tool: 'dev_exec', arguments: { step: '0' } }),
+    requestHash('s0'),
+    { tool: 'dev_exec', batchId: 'seq.restart', batchIndex: 0, stopOnError: 0 },
+  ).operation;
+  restartStore.claimQueued(s0.id);
+  restartStore.completeOperation(s0.id, 'innocuous text without footer', 'promoted');
+  const s1 = restartStore.submitOperation(
+    restartCap.id,
+    'b.1',
+    JSON.stringify({ version: 1, tool: 'dev_edit', arguments: { step: 'should-defer' } }),
+    requestHash('s1'),
+    { tool: 'dev_edit', batchId: 'seq.restart', batchIndex: 1, stopOnError: 0 },
+  ).operation;
+  restartStore.close();
+
+  const restartCore = new OperationCore({
+    stateDir: restartDir,
+    mcpUrl: `http://127.0.0.1:${server.address().port}/mcp`,
+    callbackUrl: 'http://127.0.0.1:9/cb',
+    toolTimeoutMs: 15_000,
+  });
+  try {
+    restartCore.start();
+    const afterRestart = await restartCore.waitForOperation(s1.id, 5_000);
+    assert.equal(afterRestart.state, 'rejected');
+    assert.equal(afterRestart.error_text, 'deferred_after_promotion');
+    assert.equal(executed.includes('dev_edit:should-defer'), false);
+  } finally {
+    await restartCore.close();
+  }
+});
+
+test('adapter derives rpcBudgetMs from toolTimeoutMs, promotes slow commands instead of unknown_outcome, and defers sequential follow-up', async t => {
+  assert.equal(deriveAdapterRpcBudgetMs(120_000), 115_000);
+  assert.equal(deriveAdapterRpcBudgetMs(8_000), 6_000);
+  assert.equal(deriveAdapterRpcBudgetMs(6_000), 5_000);
+  assert.equal(deriveAdapterRpcBudgetMs(5_000), undefined);
+  assert.equal(deriveAdapterRpcBudgetMs(600_000), 300_000);
+
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-budget-promote-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  const { runExec } = await import('../../pi-dev/shell.mjs');
+  const { renderBashText } = await import('../../pi-dev/render.mjs');
+  const observedHeaders = [];
+  const observedMeta = [];
+  const executed = [];
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'POST') { res.writeHead(200).end(); return; }
+    let body = '';
+    for await (const chunk of req) body += chunk;
+    const message = JSON.parse(body);
+    if (message.id === undefined) { res.writeHead(202).end(); return; }
+    let result;
+    if (message.method === 'initialize') {
+      result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'budget-fixture', version: '1' } };
+    } else if (message.method === 'tools/list') {
+      result = {
+        tools: [
+          { name: 'dev_exec', description: 'Exec.', inputSchema: { type: 'object' } },
+          { name: 'dev_read', description: 'Read.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+        ],
+      };
+    } else if (message.method === 'tools/call') {
+      observedHeaders.push(req.headers['x-webharness-rpc-budget-ms']);
+      observedMeta.push(message.params._meta?.['webharness/rpc-budget-ms']);
+      executed.push(message.params.name);
+      if (message.params.name === 'dev_exec') {
+        const rpcBudgetMs = Number(req.headers['x-webharness-rpc-budget-ms']);
+        const execResult = await runExec({
+          pathMode: 'user',
+          defaultCwd: stateDir,
+          argv: [process.execPath, '-e', 'setTimeout(() => console.log("done"), 4500)'],
+          timeout_seconds: 20,
+          rpcBudgetMs,
+          maxOutputBytes: 65536,
+          stateDir,
+        });
+        result = {
+          content: [{ type: 'text', text: renderBashText(execResult) }],
+          _meta: { 'webharness/command-outcome': execResult.promoted ? 'promoted' : 'succeeded' },
+        };
+      } else {
+        result = { content: [{ type: 'text', text: 'read-ok' }] };
+      }
+    } else {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ jsonrpc: '2.0', id: message.id, result }));
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  const core = new OperationCore({
+    stateDir,
+    mcpUrl: `http://127.0.0.1:${server.address().port}/mcp`,
+    callbackUrl: 'http://127.0.0.1:9/cb',
+    toolTimeoutMs: 7_000, // derives 5000ms budget -> 2s soft timeout -> promotes before 4.5s sleep finishes
+  });
+  try {
+    const cap = core.store.issueMainCapability(300);
+    const { submissions } = core.submitBatch(
+      cap.token,
+      'budget-seq',
+      [
+        parseRequest({ version: 1, tool: 'dev_exec', arguments: { argv: ['node'], timeout_seconds: 20 } }),
+        parseRequest({ version: 1, tool: 'dev_read', arguments: { path: '/tmp/never' } }),
+      ],
+      null,
+      { sequential: true, stopOnError: false },
+    );
+    const first = await core.waitForOperation(submissions[0].operation.id, 10_000);
+    const second = await core.waitForOperation(submissions[1].operation.id, 10_000);
+    assert.equal(observedHeaders[0], '5000');
+    assert.equal(observedMeta[0], 5000);
+    assert.equal(first.state, 'completed', 'slow command must auto-promote rather than hitting unknown_outcome');
+    assert.equal(first.step_outcome, 'promoted');
+    assert.match(first.result_text, /promoted to job /);
+    assert.equal(second.state, 'rejected');
+    assert.equal(second.error_text, 'deferred_after_promotion');
+    assert.deepEqual(executed, ['dev_exec']);
+  } finally {
+    await core.close();
+  }
+});
+
+test('applyDefaultCwd resolves relative dev_wait and dev_import_file paths (companion_log_path for file_exists only)', () => {
+  const cwd = '/home/tester/proj';
+  assert.deepEqual(
+    applyDefaultCwd('dev_import_file', { file: { file_id: 'f1', download_url: 'https://x' }, path: 'assets/a.bin' }, cwd),
+    { file: { file_id: 'f1', download_url: 'https://x' }, path: '/home/tester/proj/assets/a.bin' },
+  );
+  assert.deepEqual(
+    applyDefaultCwd('dev_wait', {
+      name: 'job1',
+      condition: { kind: 'file_exists', path: 'out/job.exit', companion_log_path: 'out/job.log' },
+    }, cwd),
+    {
+      name: 'job1',
+      condition: { kind: 'file_exists', path: '/home/tester/proj/out/job.exit', companion_log_path: '/home/tester/proj/out/job.log' },
+    },
+  );
+  assert.deepEqual(
+    applyDefaultCwd('dev_wait', {
+      name: 'watch1',
+      condition: { kind: 'file_changed', path: 'src/a.mjs', companion_log_path: 'ignored.log' },
+    }, cwd),
+    {
+      name: 'watch1',
+      condition: { kind: 'file_changed', path: '/home/tester/proj/src/a.mjs', companion_log_path: 'ignored.log' },
+    },
+  );
+  assert.deepEqual(
+    applyDefaultCwd('local_fallback_dispatch', {
+      server: 'dev',
+      tool: 'wait',
+      arguments: { name: 'job2', condition: { kind: 'file_exists', path: 'done.flag', companion_log_path: '/tmp/abs.log' } },
+    }, cwd),
+    {
+      server: 'dev',
+      tool: 'wait',
+      arguments: { name: 'job2', condition: { kind: 'file_exists', path: '/home/tester/proj/done.flag', companion_log_path: '/tmp/abs.log' } },
+    },
+  );
+});
+
+test('dev_push_watch runs concurrently behind a blocked mutation on cold start before discovery', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-push-lane-'));
+  t.after(() => rmSync(stateDir, { recursive: true, force: true }));
+  let enteredMut;
+  const mutEntered = new Promise(resolve => { enteredMut = resolve; });
+  let releaseMut;
+  const mutGate = new Promise(resolve => { releaseMut = resolve; });
+  const tools = [
+    { name: 'dev_bash', description: 'Bash.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false } },
+    { name: 'dev_push_watch', description: 'Push watch.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+  ];
+  const { server } = startToolFixture(t, tools, async name => {
+    if (name === 'dev_bash') {
+      enteredMut();
+      await mutGate;
+      return { content: [{ type: 'text', text: 'bash-done' }] };
+    }
+    return { content: [{ type: 'text', text: '[[AUTO_WAIT_PUSH: wsl/w1]]' }] };
+  });
+  await once(server, 'listening');
+  t.after(() => { server.closeAllConnections(); server.close(); });
+
+  const core = new OperationCore({
+    stateDir,
+    mcpUrl: `http://127.0.0.1:${server.address().port}/mcp`,
+    callbackUrl: 'http://127.0.0.1:9/cb',
+    toolTimeoutMs: 15_000,
+  });
+  try {
+    const cap = core.store.issueMainCapability(300);
+    // Deliberately skip core.permittedTools() to exercise cold-start lane classification.
+    const mut = core.submit(cap.token, 'mut-1', parseRequest({ version: 1, tool: 'dev_bash', arguments: { command: 'sleep 1' } }), 'json-post-v1');
+    await mutEntered;
+    const watch = core.submit(cap.token, 'watch-1', parseRequest({ version: 1, tool: 'dev_push_watch', arguments: { pueue: [1] } }), 'json-post-v1');
+    const watchDone = await core.waitForOperation(watch.operation.id, 5_000);
+    assert.equal(watchDone.state, 'completed', 'dev_push_watch must not block behind running mutation before discovery');
+    assert.equal(core.store.getOperation(mut.operation.id).state, 'running');
+    releaseMut();
+    const mutDone = await core.waitForOperation(mut.operation.id, 5_000);
+    assert.equal(mutDone.state, 'completed');
+  } finally {
+    releaseMut?.();
+    await core.close();
+  }
 });

@@ -128,6 +128,7 @@ export class AdapterStore {
         batch_id TEXT,
         batch_index INTEGER,
         stop_on_error INTEGER,
+        step_outcome TEXT,
         UNIQUE(principal_id, client_nonce),
         FOREIGN KEY(principal_id) REFERENCES capabilities(id)
       );
@@ -179,6 +180,7 @@ export class AdapterStore {
       ['batch_id', 'TEXT'],
       ['batch_index', 'INTEGER'],
       ['stop_on_error', 'INTEGER'],
+      ['step_outcome', 'TEXT'],
     ];
     for (const [name, definition] of migrations) {
       if (!operationColumns.includes(name)) this.db.exec(`ALTER TABLE operations ADD COLUMN ${name} ${definition}`);
@@ -587,7 +589,7 @@ export class AdapterStore {
     return result.changes === 1;
   }
 
-  completeOperation(id, resultText) {
+  completeOperation(id, resultText, stepOutcome = null) {
     const now = Date.now();
     const chunks = splitUtf8(resultText);
     this.db.exec('BEGIN IMMEDIATE');
@@ -599,8 +601,8 @@ export class AdapterStore {
         VALUES (?, ?, ?, ?)
       `);
       chunks.forEach((content, index) => insertChunk.run(id, index + 1, content, sha256(content)));
-      this.db.prepare("UPDATE operations SET state = 'completed', result_text = ?, error_text = NULL, updated_ms = ? WHERE id = ? AND state = 'running'")
-        .run(chunks.length === 1 ? resultText : null, now, id);
+      this.db.prepare("UPDATE operations SET state = 'completed', result_text = ?, error_text = NULL, step_outcome = ?, updated_ms = ? WHERE id = ? AND state = 'running'")
+        .run(chunks.length === 1 ? resultText : null, stepOutcome, now, id);
       this.db.exec('COMMIT');
     } catch (error) {
       this.db.exec('ROLLBACK');

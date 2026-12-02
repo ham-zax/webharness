@@ -162,6 +162,33 @@ process.stdin.once('end', () => { void handle.close(); });
       ]);
     }
 
+    // Loopback websession-adapter carries its derived timeout budget through wake-proxy + patched 1MCP.
+    {
+      const wsClient = new Client({ name: 'websession-adapter', version: '0.1.0' }, { versionNegotiation: { mode: 'auto' } });
+      const wsTransport = new StreamableHTTPClientTransport(new URL(gateway + '/mcp'), {
+        requestInit: {
+          headers: {
+            'user-agent': 'websession-adapter/1',
+            'x-webharness-request-id': id,
+            'x-webharness-rpc-budget-ms': '115000',
+          },
+        },
+      });
+      try {
+        await wsClient.connect(wsTransport);
+        const res = await wsClient.callTool({
+          name: 'dev_echo',
+          arguments: args,
+          _meta: { [budgetKey]: 115_000 },
+        });
+        assert.equal(res.isError, undefined, JSON.stringify(res));
+        const echo = JSON.parse(res.content[0].text);
+        assert.equal(echo.meta?.[budgetKey], 115_000, 'websession-adapter budget must flow through wake-proxy + 1MCP');
+      } finally {
+        await wsClient.close();
+      }
+    }
+
     // Real 1MCP persisted-session teardown across cold sleep:
     // create a persisted session, wait for idle sleep, verify unauthenticated DELETE stays asleep
     // with a Bearer challenge, then verify authenticated DELETE wakes 1MCP and retires the session.

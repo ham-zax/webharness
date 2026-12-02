@@ -6,8 +6,11 @@ import { callMcpTool, closeMcpPools, findMcpTool, listMcpTools } from './mcp-cli
 import { explainSchemaViolation, looksLikeSchemaValidationError } from '../../lib/schema-hint.mjs';
 import {
   ROUTED_LOCAL_TOOLS,
+  classifySequentialRouteResult,
   hasUnsuccessfulDevCommandFooter,
   isKnownReadOnlyRoute,
+  isPromotedDevCommandResult,
+  isUnsuccessfulDevWaitResult,
   resolveBatchEntryRoute,
   unwrapLocalRoute,
 } from '../../lib/local-route-policy.mjs';
@@ -21,7 +24,7 @@ const DEFAULT_CWD_TOOLS = new Set(['dev_bash', 'dev_exec', 'dev_review_changes',
 // unconditionally; _isConcurrentOperation inspects its routed {server, tool} instead.
 const SERIALIZED_TOOLS = new Set(['local_fallback_dispatch']);
 const OPTIONAL_PATH_CWD_TOOLS = new Set(['dev_list_directory', 'dev_search']);
-const RELATIVE_PATH_TOOLS = new Set(['dev_read', 'dev_write', 'dev_list_directory', 'dev_search']);
+const RELATIVE_PATH_TOOLS = new Set(['dev_read', 'dev_write', 'dev_list_directory', 'dev_search', 'dev_import_file']);
 const TARGET_PATH_TOOLS = new Set(['dev_read', 'dev_edit']);
 
 function normalizeDevInnerTool(tool) {
@@ -114,6 +117,21 @@ export function applyDefaultCwd(tool, rawArguments, defaultCwd) {
     });
     if (changed) clone().targets = nextTargets;
   }
+  if (tool === 'dev_wait' && rawArguments.condition && typeof rawArguments.condition === 'object' && !Array.isArray(rawArguments.condition)) {
+    const cond = rawArguments.condition;
+    if (cond.kind === 'file_exists' || cond.kind === 'file_changed') {
+      let nextCond = cond;
+      if (typeof cond.path === 'string') {
+        const resolved = resolveAgainstDefaultCwd(cond.path, defaultCwd);
+        if (resolved !== cond.path) nextCond = { ...nextCond, path: resolved };
+      }
+      if (cond.kind === 'file_exists' && typeof cond.companion_log_path === 'string') {
+        const resolvedLog = resolveAgainstDefaultCwd(cond.companion_log_path, defaultCwd);
+        if (resolvedLog !== cond.companion_log_path) nextCond = { ...nextCond, companion_log_path: resolvedLog };
+      }
+      if (nextCond !== cond) clone().condition = nextCond;
+    }
+  }
   return updated;
 }
 
@@ -145,12 +163,12 @@ export function renderToolResult(result) {
   return text;
 }
 
-function isDevCommandOperation(operation) {
-  if (operation.tool === 'dev_exec' || operation.tool === 'dev_bash') return true;
-  const route = parseOperationRoute(operation);
-  if (!route || route.server !== 'dev') return false;
-  const baseTool = normalizeDevInnerTool(route.tool);
-  return baseTool === 'exec' || baseTool === 'bash';
+export function deriveAdapterRpcBudgetMs(toolTimeoutMs) {
+  if (!Number.isSafeInteger(toolTimeoutMs) || toolTimeoutMs <= 0) return undefined;
+  const margin = Math.min(5_000, Math.max(2_000, Math.floor(toolTimeoutMs * 0.1)));
+  const raw = toolTimeoutMs - margin;
+  if (raw < 5_000) return toolTimeoutMs >= 6_000 ? 5_000 : undefined;
+  return Math.min(300_000, raw);
 }
 
 function normalizeTargetPath(rawPath) {
@@ -184,36 +202,136 @@ function extractSingleFileScopedPaths(baseTool, args) {
 
 const BATCH_CALL_HEADER = /^call (\d+)(?: \([^\n]+\))?(?: \[([^\]\n]+)\])?: (?:fulfilled(?: \(downstream isError\))?|rejected [A-Z0-9_]+:.*)$/;
 
-function isHeaderSectionDevCommand(callIndex, routeTag, route) {
+function isDevWaitRoute(server, tool) {
+  return server === 'dev' && normalizeDevInnerTool(tool) === 'wait';
+}
+
+function resolveOperationSingleRoute(operation) {
+  if (!operation) return null;
+  if (operation.tool.startsWith('dev_')) {
+    return { server: 'dev', tool: normalizeDevInnerTool(operation.tool) };
+  }
+  const route = parseOperationRoute(operation);
+  if (!route || Array.isArray(route.calls)) return null;
+  return { server: route.server, tool: normalizeDevInnerTool(route.tool) ?? route.tool };
+}
+
+function classifyNestedBatchEntries(results, parsedServer, parsedTool, route) {
+  let sawFailed = false;
+  for (let i = 0; i < results.length; i += 1) {
+    const entry = results[i];
+    if (entry?.status === 'rejected') {
+      if (entry?.error?.code === 'DEFERRED_AFTER_PROMOTION') return 'promoted';
+      sawFailed = true;
+      continue;
+    }
+    if (entry?.result?.isError === true) {
+      sawFailed = true;
+      continue;
+    }
+    if (entry?.status === 'fulfilled') {
+      const idx = Number.isInteger(entry.index) ? entry.index : i;
+      const reqEntry = route?.calls?.[idx] ? resolveBatchEntryRoute(route, route.calls[idx]) : null;
+      const entryServer = entry.server ?? parsedServer ?? reqEntry?.server ?? route?.server;
+      const entryTool = entry.tool ?? parsedTool ?? reqEntry?.tool ?? route?.tool;
+      const outcome = classifySequentialRouteResult(entryServer, entryTool, entry.result);
+      if (outcome === 'promoted') return 'promoted';
+      if (outcome === 'failed') sawFailed = true;
+    }
+  }
+  return sawFailed ? 'failed' : 'succeeded';
+}
+
+function resolveHeaderSectionRoute(callIndex, routeTag, route) {
   if (routeTag) {
     const slash = routeTag.indexOf('/');
     if (slash > 0) {
-      return isDevCommandRoute(routeTag.slice(0, slash), routeTag.slice(slash + 1));
+      return { server: routeTag.slice(0, slash), tool: routeTag.slice(slash + 1) };
     }
   }
   if (route?.calls && Number.isInteger(callIndex) && callIndex >= 0 && callIndex < route.calls.length) {
     const resolved = resolveBatchEntryRoute(route, route.calls[callIndex]);
-    if (resolved) return isDevCommandRoute(resolved.server, resolved.tool);
+    if (resolved) return { server: resolved.server, tool: resolved.tool };
   }
-  return Boolean(route && isDevCommandRoute(route.server, route.tool));
+  return route ? { server: route.server, tool: route.tool } : null;
 }
 
-function hasUnsuccessfulDevCommandInBatchText(text, route) {
-  if (typeof text !== 'string' || text.length === 0) return false;
+function classifyBatchTextOutcome(text, route) {
+  if (typeof text !== 'string' || text.length === 0) return 'succeeded';
   const lines = text.split('\n');
   let section = [];
-  let checkCurrent = false;
+  let sectionRoute = null;
+  let sawFailed = false;
+  const flushSection = () => {
+    if (!sectionRoute || section.length === 0) return null;
+    const body = section.join('\n');
+    if (isDevCommandRoute(sectionRoute.server, sectionRoute.tool)) {
+      if (isPromotedDevCommandResult(body)) return 'promoted';
+      if (hasUnsuccessfulCommandFooter(body)) sawFailed = true;
+    } else if (isDevWaitRoute(sectionRoute.server, sectionRoute.tool)) {
+      if (isUnsuccessfulDevWaitResult(body)) sawFailed = true;
+    }
+    return null;
+  };
   for (const line of lines) {
     const match = BATCH_CALL_HEADER.exec(line);
     if (match) {
-      if (checkCurrent && section.length > 0 && hasUnsuccessfulCommandFooter(section.join('\n'))) return true;
+      if (flushSection() === 'promoted') return 'promoted';
       section = [];
-      checkCurrent = isHeaderSectionDevCommand(Number.parseInt(match[1], 10), match[2], route);
-    } else if (checkCurrent) {
+      sectionRoute = null;
+      if (/^call \d+(?: \([^\n]+\))?(?: \[[^\]\n]+\])?: rejected DEFERRED_AFTER_PROMOTION:/.test(line)) {
+        return 'promoted';
+      }
+      if (/^call \d+(?: \([^\n]+\))?(?: \[[^\]\n]+\])?: (?:rejected [A-Z0-9_]+:|fulfilled \(downstream isError\)$)/.test(line)) {
+        sawFailed = true;
+      } else {
+        sectionRoute = resolveHeaderSectionRoute(Number.parseInt(match[1], 10), match[2], route);
+      }
+    } else if (sectionRoute) {
       section.push(line);
     }
   }
-  return checkCurrent && section.length > 0 && hasUnsuccessfulCommandFooter(section.join('\n'));
+  if (flushSection() === 'promoted') return 'promoted';
+  return sawFailed ? 'failed' : 'succeeded';
+}
+
+function classifyMcpStepResult(operation, result) {
+  if (result?.isError === true) return 'failed';
+  const route = parseOperationRoute(operation);
+  const isLocalBatch = operation.tool === 'local_tool_batch'
+    || (operation.tool === 'local_fallback_dispatch' && Array.isArray(route?.calls));
+  if (isLocalBatch) {
+    const structuredResults = result?.structuredContent?.results;
+    if (Array.isArray(structuredResults)) {
+      return classifyNestedBatchEntries(
+        structuredResults,
+        result.structuredContent?.server,
+        result.structuredContent?.tool,
+        route,
+      );
+    }
+    const text = Array.isArray(result?.content)
+      ? result.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n')
+      : '';
+    try {
+      const parsed = JSON.parse(text);
+      const results = parsed?.structuredContent?.results ?? parsed?.results;
+      if (Array.isArray(results)) {
+        return classifyNestedBatchEntries(
+          results,
+          parsed?.structuredContent?.server ?? parsed?.server,
+          parsed?.structuredContent?.tool ?? parsed?.tool,
+          route,
+        );
+      }
+    } catch {
+      // Rendered text batch output.
+    }
+    return classifyBatchTextOutcome(text, route);
+  }
+  const single = resolveOperationSingleRoute(operation);
+  if (!single) return 'succeeded';
+  return classifySequentialRouteResult(single.server, single.tool, result);
 }
 
 export function hasUnsuccessfulCommandFooter(text) {
@@ -226,6 +344,7 @@ export class OperationCore {
     this.mcpUrl = mcpUrl;
     this.callbackUrl = callbackUrl;
     this.toolTimeoutMs = toolTimeoutMs;
+    this.rpcBudgetMs = deriveAdapterRpcBudgetMs(toolTimeoutMs);
     this._active = new Map();
     this._tails = new Map();
     this._fileActive = new Map();
@@ -236,6 +355,7 @@ export class OperationCore {
       'dev_list_directory',
       'dev_search',
       'dev_review_changes',
+      'dev_push_watch',
       // dev_wait is non-readOnly in pi-dev (arming/cancel writes durable wait state),
       // but stays concurrent here so waits never deadlock behind a running dev_bash/dev_exec.
       'dev_wait',
@@ -440,53 +560,48 @@ export class OperationCore {
   }
 
   _isUnsuccessfulStep(operation) {
-    if (!operation || operation.state !== 'completed') return true;
+    return this._classifyOperationOutcome(operation) === 'failed';
+  }
+
+  _classifyOperationOutcome(operation) {
+    if (!operation || operation.state !== 'completed') return 'failed';
+    if (operation.step_outcome === 'promoted' || operation.step_outcome === 'failed' || operation.step_outcome === 'succeeded') {
+      return operation.step_outcome;
+    }
     const route = parseOperationRoute(operation);
     const isLocalBatch = operation.tool === 'local_tool_batch'
       || (operation.tool === 'local_fallback_dispatch' && Array.isArray(route?.calls));
-    if (!isLocalBatch && isDevCommandOperation(operation)) {
-      const tail = operation.result_text ?? this.store.getOperationTailText(operation.id) ?? '';
-      if (hasUnsuccessfulCommandFooter(tail)) return true;
-    }
     if (isLocalBatch) {
       const full = operation.result_text ?? this.store.getOperationResult(operation.id) ?? '';
       try {
         const parsed = JSON.parse(full);
         const results = parsed?.structuredContent?.results ?? parsed?.results;
-        const parsedServer = parsed?.structuredContent?.server ?? parsed?.server;
-        const parsedTool = parsed?.structuredContent?.tool ?? parsed?.tool;
         if (Array.isArray(results)) {
-          for (let i = 0; i < results.length; i += 1) {
-            const entry = results[i];
-            if (entry?.status === 'rejected' || entry?.result?.isError === true) return true;
-            if (entry?.status === 'fulfilled') {
-              const idx = Number.isInteger(entry.index) ? entry.index : i;
-              const reqEntry = route?.calls?.[idx] ? resolveBatchEntryRoute(route, route.calls[idx]) : null;
-              const entryServer = entry.server ?? parsedServer ?? reqEntry?.server ?? route?.server;
-              const entryTool = entry.tool ?? parsedTool ?? reqEntry?.tool ?? route?.tool;
-              if (isDevCommandRoute(entryServer, entryTool)) {
-                const content = Array.isArray(entry?.result?.content) ? entry.result.content : [];
-                const entryText = content
-                  .filter(block => block?.type === 'text' && typeof block.text === 'string')
-                  .map(block => block.text)
-                  .join('\n');
-                if (hasUnsuccessfulCommandFooter(entryText)) return true;
-              }
-            }
-          }
+          return classifyNestedBatchEntries(
+            results,
+            parsed?.structuredContent?.server ?? parsed?.server,
+            parsed?.structuredContent?.tool ?? parsed?.tool,
+            route,
+          );
         }
       } catch {
-        // Text-only batch results render as "call <index>[ (<id>)][ [<server>/<tool>]]: rejected <CODE>: ..."
-        // or "call <index>[ (<id>)][ [<server>/<tool>]]: fulfilled (downstream isError)".
-        if (/^call \d+(?: \([^\n]+\))?(?: \[[^\]\n]+\])?: (?:rejected [A-Z0-9_]+:|fulfilled \(downstream isError\)$)/m.test(full)) {
-          return true;
-        }
-        if (hasUnsuccessfulDevCommandInBatchText(full, route)) {
-          return true;
-        }
+        return classifyBatchTextOutcome(full, route);
       }
+      return 'succeeded';
     }
-    return false;
+    const single = resolveOperationSingleRoute(operation);
+    if (!single) return 'succeeded';
+    if (isDevCommandRoute(single.server, single.tool)) {
+      const tail = operation.result_text ?? this.store.getOperationTailText(operation.id) ?? '';
+      if (isPromotedDevCommandResult(tail)) return 'promoted';
+      if (hasUnsuccessfulCommandFooter(tail)) return 'failed';
+      return 'succeeded';
+    }
+    if (isDevWaitRoute(single.server, single.tool)) {
+      const text = operation.result_text ?? this.store.getOperationResult(operation.id) ?? '';
+      return isUnsuccessfulDevWaitResult(text) ? 'failed' : 'succeeded';
+    }
+    return 'succeeded';
   }
 
   _scheduleSequentialBatch(principalId, batchId) {
@@ -520,22 +635,27 @@ export class OperationCore {
     this._enqueueLanes([...laneKeys], async () => {
       try {
         let failedPrior = false;
+        let promotedPrior = false;
         for (const op of this.store.getBatchOperations(principalId, batchId)) {
           const id = op.id;
           const done = resolvers.get(id);
           if (!done) {
-            if (stopOnError && this._isUnsuccessfulStep(op)) failedPrior = true;
+            const priorOutcome = this._classifyOperationOutcome(op);
+            if (priorOutcome === 'promoted') promotedPrior = true;
+            else if (stopOnError && priorOutcome === 'failed') failedPrior = true;
             continue;
           }
           try {
-            if (failedPrior) {
+            if (promotedPrior) {
+              this.store.rejectOperation(id, 'deferred_after_promotion');
+            } else if (failedPrior) {
               this.store.rejectOperation(id, 'skipped_after_prior_failure');
             } else {
               await this._run(id);
-              if (stopOnError) {
-                const after = this.store.getOperation(id);
-                if (this._isUnsuccessfulStep(after)) failedPrior = true;
-              }
+              const after = this.store.getOperation(id);
+              const stepOutcome = this._classifyOperationOutcome(after);
+              if (stepOutcome === 'promoted') promotedPrior = true;
+              else if (stopOnError && stepOutcome === 'failed') failedPrior = true;
             }
           } finally {
             resolvers.delete(id);
@@ -880,7 +1000,13 @@ export class OperationCore {
     let result;
     try {
       result = await callMcpTool(
-        { mcpUrl: this.mcpUrl, stateDir: this.store.stateDir, callbackUrl: this.callbackUrl, timeoutMs: this.toolTimeoutMs },
+        {
+          mcpUrl: this.mcpUrl,
+          stateDir: this.store.stateDir,
+          callbackUrl: this.callbackUrl,
+          timeoutMs: this.toolTimeoutMs,
+          rpcBudgetMs: this.rpcBudgetMs,
+        },
         operation.tool,
         requestArguments,
         {
@@ -906,6 +1032,7 @@ export class OperationCore {
       return;
     }
 
+    const stepOutcome = classifyMcpStepResult(operation, result);
     let resultText;
     try {
       resultText = renderToolResult(result);
@@ -913,7 +1040,7 @@ export class OperationCore {
       this.store.failOperation(operationId, await this._describeToolFailure(error, operation.tool, requestArguments));
       return;
     }
-    this.store.completeOperation(operationId, resultText);
+    this.store.completeOperation(operationId, resultText, stepOutcome);
   }
 
   // 1MCP rejects an argument object that fails the tool's input schema with the bare

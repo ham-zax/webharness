@@ -17,11 +17,11 @@ Usage:
   client.py import-session [BASE] [--cwd DIR]  # session JSON on stdin
   client.py about | tools [--names] | sigs | instructions | schema TOOL
   client.py pwd | cd DIR | cd --clear | ls [PATH] [--limit N] [--depth 1..4] [--all]
-  client.py read PATH [OFFSET] [LIMIT] [--outline] | read --targets [JSON|@FILE|-]
+  client.py read PATH [OFFSET] [LIMIT] [--outline] [--tail N] | read --targets [JSON|@FILE|-]
   client.py rg PATTERN [PATH] [-g GLOB]... [-m MAX] [--all]
   client.py edit [JSON|@FILE|-]
-  client.py write PATH [--overwrite] [--mkdir] [--mode OCTAL]
-  client.py review [PATH...]
+  client.py write PATH [--overwrite] [--mkdir] [--mode OCTAL] [--encoding utf8|base64] [--expected-bytes N] [--expected-sha256 HEX]
+  client.py review [PATH...] [--rev REV]
   client.py batch [--seq] [--continue] [JSON|@FILE|-] | pipe [--continue] [JSON|@FILE|-]
   client.py llist [SERVER] [QUERY] [--limit N] | lschema SERVER[/TOOL] [TOOL]
   client.py lcall SERVER[/TOOL] [TOOL] [JSON|@FILE|-] | lbatch SERVER[/TOOL] [TOOL] [JSON|@FILE|-] [--concurrency N]
@@ -54,7 +54,7 @@ USER_AGENT = "websession-client/1.0"
 TERMINAL_STATES = ("completed", "tool_failed", "unknown_outcome", "rejected", "expired")
 CWD_INJECT_TOOLS = ("dev_bash", "dev_exec", "dev_review_changes", "dev_file_ops", "dev_run_script")
 OPTIONAL_PATH_CWD_TOOLS = ("dev_list_directory", "dev_search")
-PATH_RESOLVE_TOOLS = ("dev_read", "dev_list_directory", "dev_search", "dev_write")
+PATH_RESOLVE_TOOLS = ("dev_read", "dev_list_directory", "dev_search", "dev_write", "dev_import_file")
 SAVE_OUTPUT_PATH = None
 SAVE_PREVIEW_BYTES = 512
 USAGE = (
@@ -250,6 +250,11 @@ def write_private_bytes(target_path, data):
 DEV_CMD_FAILURE_RE = re.compile(
     r"^\[(?:exit (?!0(?:\]| · ))-?\d+|timed out after [0-9.]+s|cancelled|terminated)(?: · [0-9.]+s)?\]$"
 )
+DEV_WAIT_FAILURE_RE = re.compile(r"^(?:pending|timeout|failed|cancelled)\s")
+DEV_WAIT_PUEUE_MATCH_RE = re.compile(r"^matched\s+\S+\s+pueue_task=\d+\s+result=(\S+)")
+BATCH_CALL_HEADER_RE = re.compile(
+    r"^call (\d+)(?: \([^\n]+\))?(?: \[([^\]\n]+)\])?: (fulfilled(?: \(downstream isError\))?|rejected [A-Z0-9_]+:.*)$"
+)
 
 
 def bound_output(text, limit):
@@ -294,11 +299,29 @@ def render_output(text, limit):
     return bound_output(text, limit)
 
 
+def _normalize_dev_tool(tool_name):
+    if not isinstance(tool_name, str) or not tool_name:
+        return None
+    return tool_name[4:] if tool_name.startswith("dev_") else tool_name
+
+
 def is_dev_command_call(tool_name, item_args):
     if tool_name in ("dev_exec", "dev_bash"):
         return True
-    if tool_name == "local_fallback_dispatch" and isinstance(item_args, dict):
-        return item_args.get("server") == "dev" and item_args.get("tool") in ("exec", "bash", "dev_exec", "dev_bash")
+    if tool_name in ("local_fallback_dispatch", "local_tool_call") and isinstance(item_args, dict):
+        if "calls" in item_args:
+            return False
+        return item_args.get("server") == "dev" and _normalize_dev_tool(item_args.get("tool")) in ("exec", "bash")
+    return False
+
+
+def is_dev_wait_call(tool_name, item_args):
+    if tool_name == "dev_wait":
+        return True
+    if tool_name in ("local_fallback_dispatch", "local_tool_call") and isinstance(item_args, dict):
+        if "calls" in item_args:
+            return False
+        return item_args.get("server") == "dev" and _normalize_dev_tool(item_args.get("tool")) == "wait"
     return False
 
 
@@ -309,6 +332,146 @@ def command_failure_footer(text):
     clean = clean[:-1] if clean.endswith("\r") else clean
     last_line = clean.rsplit("\n", 1)[-1]
     return last_line if DEV_CMD_FAILURE_RE.match(last_line) else None
+
+
+def wait_failure_header(text):
+    if not text:
+        return None
+    first_line = text.splitlines()[0] if text.splitlines() else ""
+    if DEV_WAIT_FAILURE_RE.match(first_line):
+        return first_line
+    matched = DEV_WAIT_PUEUE_MATCH_RE.match(first_line)
+    if matched and matched.group(1) != "Success":
+        return first_line
+    return None
+
+
+def _entry_text_content(entry_result):
+    if not isinstance(entry_result, dict):
+        return ""
+    content = entry_result.get("content")
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        block["text"] for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str)
+    )
+
+
+def _check_nested_route_failure(server, tool, text, is_error=False, meta=None):
+    if is_error:
+        return "downstream isError"
+    normalized = _normalize_dev_tool(tool) if server == "dev" else tool
+    if server == "dev" and normalized in ("exec", "bash"):
+        if isinstance(meta, dict):
+            outcome = meta.get("webharness/command-outcome")
+            if outcome == "failed":
+                return command_failure_footer(text) or "command failed"
+            if outcome in ("promoted", "succeeded"):
+                return None
+        return command_failure_footer(text)
+    if server == "dev" and normalized == "wait":
+        if isinstance(meta, dict):
+            wait_meta = meta.get("webharness/wait-outcome")
+            if isinstance(wait_meta, dict):
+                status = wait_meta.get("status")
+                pueue_result = wait_meta.get("pueueResult")
+                if status is not None and status != "matched":
+                    return wait_failure_header(text) or ("wait %s" % status)
+                if pueue_result is not None:
+                    return None if pueue_result == "Success" else (wait_failure_header(text) or ("pueue result=%s" % pueue_result))
+                if status == "matched":
+                    return None
+        return wait_failure_header(text)
+    return None
+
+
+def nested_batch_failure_reason(tool_name, item_args, raw_text, unwrapped_text):
+    is_local_batch = (
+        tool_name == "local_tool_batch"
+        or (tool_name == "local_fallback_dispatch" and isinstance(item_args, dict) and isinstance(item_args.get("calls"), list))
+    )
+    if not is_local_batch:
+        return None
+    req_calls = item_args.get("calls") if isinstance(item_args, dict) and isinstance(item_args.get("calls"), list) else []
+    default_server = item_args.get("server") if isinstance(item_args, dict) else None
+    default_tool = item_args.get("tool") if isinstance(item_args, dict) else None
+    for candidate in (raw_text, unwrapped_text):
+        if not candidate or not candidate.startswith("{"):
+            continue
+        try:
+            parsed = json.loads(candidate)
+        except ValueError:
+            continue
+        if not isinstance(parsed, dict):
+            continue
+        sc = parsed.get("structuredContent") if isinstance(parsed.get("structuredContent"), dict) else parsed
+        results = sc.get("results")
+        if not isinstance(results, list):
+            continue
+        parsed_server = sc.get("server")
+        parsed_tool = sc.get("tool")
+        for idx, entry in enumerate(results):
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("status") == "rejected":
+                err = entry.get("error")
+                code = err.get("code") if isinstance(err, dict) else None
+                msg = err.get("message") if isinstance(err, dict) else None
+                return "%s: %s" % (code, msg) if code and msg else (code or msg or "nested call rejected")
+            entry_res = entry.get("result")
+            if isinstance(entry_res, dict) and entry_res.get("isError") is True:
+                return "nested call %d downstream isError" % idx
+            if entry.get("status") == "fulfilled":
+                call_idx = entry.get("index") if isinstance(entry.get("index"), int) else idx
+                req_entry = req_calls[call_idx] if 0 <= call_idx < len(req_calls) and isinstance(req_calls[call_idx], dict) else {}
+                srv = entry.get("server") or parsed_server or req_entry.get("server") or default_server
+                tl = entry.get("tool") or parsed_tool or req_entry.get("tool") or default_tool
+                reason = _check_nested_route_failure(
+                    srv,
+                    tl,
+                    _entry_text_content(entry_res),
+                    is_error=False,
+                    meta=entry_res.get("_meta") if isinstance(entry_res, dict) else None,
+                )
+                if reason:
+                    return reason
+        return None
+
+    # Rendered text fallback ("call 0 [dev/wait]: fulfilled\n...")
+    lines = (unwrapped_text or "").split("\n")
+    section_lines = []
+    section_route = None
+
+    def check_section():
+        if not section_route or not section_lines:
+            return None
+        return _check_nested_route_failure(section_route[0], section_route[1], "\n".join(section_lines))
+
+    for line in lines:
+        m = BATCH_CALL_HEADER_RE.match(line)
+        if m:
+            prior_reason = check_section()
+            if prior_reason:
+                return prior_reason
+            section_lines = []
+            section_route = None
+            status_part = m.group(3)
+            if status_part.startswith("rejected ") or status_part == "fulfilled (downstream isError)":
+                return line
+            route_tag = m.group(2)
+            call_idx = int(m.group(1))
+            if route_tag and "/" in route_tag:
+                srv, tl = route_tag.split("/", 1)
+                section_route = (srv, tl)
+            elif 0 <= call_idx < len(req_calls) and isinstance(req_calls[call_idx], dict):
+                req_entry = req_calls[call_idx]
+                section_route = (req_entry.get("server") or default_server, req_entry.get("tool") or default_tool)
+            elif default_server and default_tool:
+                section_route = (default_server, default_tool)
+        elif section_route:
+            section_lines.append(line)
+    return check_section()
 
 
 def unwrap_mcp_text(text):
@@ -627,14 +790,38 @@ def resolve_operation(data, deadline):
 
 
 def apply_client_cwd(tool, arguments, cwd):
-    if not cwd or tool not in CWD_INJECT_TOOLS:
+    if not cwd or not isinstance(arguments, dict):
         return arguments
-    if "cwd" not in arguments:
-        return {**arguments, "cwd": cwd}
-    if isinstance(arguments.get("cwd"), str):
-        resolved = resolve_remote_path(arguments["cwd"], cwd)
-        if resolved != arguments["cwd"]:
-            return {**arguments, "cwd": resolved}
+    if tool in CWD_INJECT_TOOLS:
+        if "cwd" not in arguments:
+            return {**arguments, "cwd": cwd}
+        if isinstance(arguments.get("cwd"), str):
+            resolved = resolve_remote_path(arguments["cwd"], cwd)
+            if resolved != arguments["cwd"]:
+                return {**arguments, "cwd": resolved}
+        return arguments
+    if tool == "dev_import_file" and isinstance(arguments.get("path"), str):
+        resolved = resolve_remote_path(arguments["path"], cwd)
+        if resolved != arguments["path"]:
+            return {**arguments, "path": resolved}
+        return arguments
+    if tool == "dev_wait" and isinstance(arguments.get("condition"), dict):
+        cond = arguments["condition"]
+        if cond.get("kind") in ("file_exists", "file_changed"):
+            next_cond = dict(cond)
+            changed = False
+            if isinstance(cond.get("path"), str):
+                resolved = resolve_remote_path(cond["path"], cwd)
+                if resolved != cond["path"]:
+                    next_cond["path"] = resolved
+                    changed = True
+            if cond.get("kind") == "file_exists" and isinstance(cond.get("companion_log_path"), str):
+                resolved_log = resolve_remote_path(cond["companion_log_path"], cwd)
+                if resolved_log != cond["companion_log_path"]:
+                    next_cond["companion_log_path"] = resolved_log
+                    changed = True
+            if changed:
+                return {**arguments, "condition": next_cond}
     return arguments
 
 
@@ -738,6 +925,8 @@ def cmd_connect(args, compact=False):
             "signatures": sigs if isinstance(sigs, list) else [],
             "instructions": guidance if isinstance(guidance, str) else "",
         }
+        if isinstance(sig_data, dict) and isinstance(sig_data.get("tool_hints"), dict):
+            metadata["tool_hints"] = sig_data["tool_hints"]
         write_private_bytes(metadata_path, (json.dumps(metadata, ensure_ascii=False) + "\n").encode("utf-8"))
         print("CONNECTED")
         print("base: %s" % target_base)
@@ -944,16 +1133,29 @@ def cmd_read(args):
         return
 
     outline = False
+    tail_lines = None
     positional = []
-    for item in args:
+    index = 0
+    read_usage = "usage: client.py read PATH [OFFSET] [LIMIT] [--outline] [--tail N]"
+    while index < len(args):
+        item = args[index]
         if item == "--outline":
             outline = True
+            index += 1
+        elif item == "--tail":
+            if index + 1 >= len(args):
+                fail(read_usage)
+            tail_lines = parse_positive_int(args[index + 1], "--tail")
+            index += 2
         elif item.startswith("-"):
-            fail("usage: client.py read PATH [OFFSET] [LIMIT] [--outline]")
+            fail(read_usage)
         else:
             positional.append(item)
+            index += 1
     if not positional or len(positional) > 3:
-        fail("usage: client.py read PATH [OFFSET] [LIMIT] [--outline]")
+        fail(read_usage)
+    if tail_lines is not None and (outline or len(positional) > 1):
+        fail("--tail cannot be combined with OFFSET, LIMIT, or --outline")
     payload = {"path": resolve_remote_path(positional[0])}
     if len(positional) >= 2:
         payload["offset"] = parse_positive_int(positional[1], "offset")
@@ -961,6 +1163,8 @@ def cmd_read(args):
         payload["limit"] = parse_positive_int(positional[2], "limit")
     if outline:
         payload["mode"] = "outline"
+    if tail_lines is not None:
+        payload["tail"] = tail_lines
     print(render_output(unwrap_mcp_text(call("dev_read", payload)), limit))
 
 
@@ -1068,8 +1272,12 @@ def cmd_write(args):
     overwrite = False
     mkdir_parents = False
     mode_val = None
+    encoding_val = None
+    expected_bytes = None
+    expected_sha256 = None
     positional = []
     index = 0
+    write_usage = "usage: client.py write PATH [--overwrite] [--mkdir] [--mode OCTAL] [--encoding utf8|base64] [--expected-bytes N] [--expected-sha256 HEX]"
     while index < len(args):
         token = args[index]
         if token == "--overwrite":
@@ -1080,16 +1288,31 @@ def cmd_write(args):
             index += 1
         elif token == "--mode":
             if index + 1 >= len(args):
-                fail("usage: client.py write PATH [--overwrite] [--mkdir] [--mode OCTAL]")
+                fail(write_usage)
             mode_val = args[index + 1]
             index += 2
+        elif token == "--encoding":
+            if index + 1 >= len(args) or args[index + 1] not in ("utf8", "base64"):
+                fail(write_usage)
+            encoding_val = args[index + 1]
+            index += 2
+        elif token == "--expected-bytes":
+            if index + 1 >= len(args) or re.fullmatch(r"[0-9]+", args[index + 1]) is None:
+                fail(write_usage)
+            expected_bytes = int(args[index + 1])
+            index += 2
+        elif token == "--expected-sha256":
+            if index + 1 >= len(args) or not args[index + 1]:
+                fail(write_usage)
+            expected_sha256 = args[index + 1]
+            index += 2
         elif token.startswith("-"):
-            fail("usage: client.py write PATH [--overwrite] [--mkdir] [--mode OCTAL]")
+            fail(write_usage)
         else:
             positional.append(token)
             index += 1
     if len(positional) != 1:
-        fail("usage: client.py write PATH [--overwrite] [--mkdir] [--mode OCTAL]")
+        fail(write_usage)
     content = sys.stdin.read()
     payload = {"path": resolve_remote_path(positional[0]), "content": content}
     if overwrite:
@@ -1098,6 +1321,12 @@ def cmd_write(args):
         payload["mkdir_parents"] = True
     if mode_val is not None:
         payload["mode"] = mode_val
+    if encoding_val is not None:
+        payload["encoding"] = encoding_val
+    if expected_bytes is not None:
+        payload["expected_bytes"] = expected_bytes
+    if expected_sha256 is not None:
+        payload["expected_sha256"] = expected_sha256
     print(render_output(unwrap_mcp_text(call("dev_write", payload)), limit))
 
 
@@ -1107,8 +1336,26 @@ def cmd_review(args):
     cwd = sticky_cwd()
     if cwd:
         payload["cwd"] = cwd
-    if args:
-        payload["paths"] = list(args)
+    rev = None
+    paths = []
+    index = 0
+    review_usage = "usage: client.py review [PATH...] [--rev REV]"
+    while index < len(args):
+        token = args[index]
+        if token == "--rev":
+            if index + 1 >= len(args) or not args[index + 1]:
+                fail(review_usage)
+            rev = args[index + 1]
+            index += 2
+        elif token.startswith("-"):
+            fail(review_usage)
+        else:
+            paths.append(token)
+            index += 1
+    if paths:
+        payload["paths"] = paths
+    if rev is not None:
+        payload["rev"] = rev
     print(render_output(unwrap_mcp_text(call("dev_review_changes", payload)), limit))
 
 
@@ -1150,6 +1397,8 @@ def resolve_batch_item(snap, deadline):
             return "error", "%s; do not retry; check whether the tool ran" % msg, 2
         if data.get("state") == "rejected" and msg == "skipped_after_prior_failure":
             return "skipped", msg, 1
+        if data.get("state") == "rejected" and msg == "deferred_after_promotion":
+            return "deferred", msg, 1
         return "error", "%s; do not retry a mutating tool without checking its effects" % msg, 1
     count = int(data.get("chunk_count", 1))
     if count == 1:
@@ -1229,18 +1478,31 @@ def cmd_batch(args, default_sequential=False):
         if status == "ok":
             unwrapped = unwrap_mcp_text(payload_text)
             full_outputs.append("=== [%d/%d] %s ===\n%s" % (index, total, tool_name, unwrapped))
-            if sequential and is_dev_command_call(tool_name, item_args):
-                cmd_footer = command_failure_footer(unwrapped)
-                if cmd_footer is not None:
+            if sequential:
+                step_failure = None
+                if is_dev_command_call(tool_name, item_args):
+                    step_failure = command_failure_footer(unwrapped)
+                elif is_dev_wait_call(tool_name, item_args):
+                    step_failure = wait_failure_header(unwrapped)
+                else:
+                    step_failure = nested_batch_failure_reason(tool_name, item_args, payload_text, unwrapped)
+                if step_failure is not None:
                     if exit_code == 0:
                         exit_code = 1
                     if first_error is None:
-                        first_error = "batch[%d] (%s): %s" % (index - 1, tool_name, cmd_footer)
+                        first_error = "batch[%d] (%s): %s" % (index - 1, tool_name, step_failure)
         elif status == "skipped":
             skipped_line = "=== [%d/%d] %s [SKIPPED] ===" % (index, total, tool_name)
             full_outputs.append(skipped_line)
             if exit_code == 0:
                 exit_code = 1
+        elif status == "deferred":
+            deferred_line = "=== [%d/%d] %s [DEFERRED] ===" % (index, total, tool_name)
+            full_outputs.append(deferred_line)
+            if exit_code == 0:
+                exit_code = 1
+            if first_error is None:
+                first_error = "batch[%d] (%s): %s" % (index - 1, tool_name, payload_text)
         else:
             failed_section = "=== [%d/%d] %s [FAILED] ===\n%s" % (index, total, tool_name, payload_text)
             full_outputs.append(failed_section)

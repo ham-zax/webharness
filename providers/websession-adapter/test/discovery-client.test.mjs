@@ -1343,3 +1343,148 @@ test('Python batch limits the combined stdout of many successful items, preservi
   assert.ok(Buffer.byteLength(saved) > 10000);
   rmSync(matched[1]);
 });
+
+test('Python client pipe exits non-zero on dev_wait, nested fallback batch failures, and deferred_after_promotion; CLI supports --tail, --rev, --encoding, and tool_hints', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'wh-py-parity-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sessionFile = join(dir, 'session.json');
+  const calls = [];
+  const { base } = await pythonFixture(t, (entry, fixtureBase) => {
+    if (entry.method === 'POST' && entry.path === '/v1/pair') {
+      return {
+        protocol: 'WEBSESSION-MCP-BRIDGE/1',
+        state: 'ready',
+        discovery_state: 'ready',
+        capability,
+        expires_at: '2099-01-01T00:00:00.000Z',
+        signatures: ['dev_search(pattern: string)  Search text.  [Prefer satori/search_codebase.]'],
+        tool_hints: { dev_search: ['[Prefer satori/search_codebase.]'] },
+        instructions: 'HTTP guidance',
+      };
+    }
+    if (entry.method === 'POST' && entry.path === '/v1/calls') {
+      const parsed = JSON.parse(entry.body);
+      calls.push(parsed);
+      return completed(`ok:${parsed.tool}`, fixtureBase);
+    }
+    if (entry.method === 'POST' && entry.path === '/v1/batch') {
+      const parsed = JSON.parse(entry.body);
+      const firstArgs = parsed.calls[0]?.arguments ?? {};
+      if (firstArgs.case === 'wait-failed') {
+        return {
+          protocol: 'WEBSESSION-MCP-BRIDGE/1',
+          state: 'ready',
+          results: [completed('matched build pueue_task=4 result=Failed(2)\n--- tail ---\nboom', fixtureBase)],
+        };
+      }
+      if (firstArgs.case === 'wait-pending') {
+        return {
+          protocol: 'WEBSESSION-MCP-BRIDGE/1',
+          state: 'ready',
+          results: [completed('pending build deadline=2026-12-01T00:00:00Z', fixtureBase)],
+        };
+      }
+      if (firstArgs.case === 'wait-success') {
+        return {
+          protocol: 'WEBSESSION-MCP-BRIDGE/1',
+          state: 'ready',
+          results: [completed('matched build pueue_task=4 result=Success\n--- tail ---\nok', fixtureBase)],
+        };
+      }
+      if (firstArgs.case === 'nested-wait-failed') {
+        return {
+          protocol: 'WEBSESSION-MCP-BRIDGE/1',
+          state: 'ready',
+          results: [completed('call 0 [dev/wait]: fulfilled\nmatched build pueue_task=7 result=Failed(1)', fixtureBase)],
+        };
+      }
+      if (firstArgs.case === 'promoted-deferred') {
+        return {
+          protocol: 'WEBSESSION-MCP-BRIDGE/1',
+          state: 'ready',
+          results: [
+            completed('[still running after 5.0s · promoted to job j1 (pid 1, hard cap 120s)]\nlog: /tmp/j1.log\nexit: /tmp/j1.exit\nNext: wait {}', fixtureBase),
+            { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'rejected', operation_id: 'op-def', status_url: `${fixtureBase}/v1/operations/t/op-def`, error: 'deferred_after_promotion' },
+          ],
+        };
+      }
+      return {
+        protocol: 'WEBSESSION-MCP-BRIDGE/1',
+        state: 'ready',
+        results: parsed.calls.map(c => completed(`ok:${c.tool}`, fixtureBase)),
+      };
+    }
+    return undefined;
+  });
+
+  const env = { WH_SESSION_FILE: sessionFile, WS_BASE: '', WS_CAP: '' };
+
+  // pair saves tool_hints into metadata.json.
+  const paired = await runPythonInput(['pair', 'cedar-4821-k9xm12345678', '--base', base, '--cd', '/workspace/app'], env);
+  assert.equal(paired.status, 0, paired.stderr);
+  const metadata = JSON.parse(readFileSync(join(dir, 'metadata.json'), 'utf8'));
+  assert.deepEqual(metadata.tool_hints, { dev_search: ['[Prefer satori/search_codebase.]'] });
+
+  // Direct dev_wait failure & pending exit 1; Success exits 0.
+  const waitFail = await runPythonInput(['pipe'], env, JSON.stringify([{ tool: 'dev_wait', arguments: { case: 'wait-failed', name: 'build' } }]));
+  assert.equal(waitFail.status, 1);
+  assert.match(waitFail.stderr, /result=Failed\(2\)/);
+
+  const waitPending = await runPythonInput(['pipe'], env, JSON.stringify([{ tool: 'dev_wait', arguments: { case: 'wait-pending', name: 'build' } }]));
+  assert.equal(waitPending.status, 1);
+  assert.match(waitPending.stderr, /pending build/);
+
+  const waitOk = await runPythonInput(['pipe'], env, JSON.stringify([{ tool: 'dev_wait', arguments: { case: 'wait-success', name: 'build' } }]));
+  assert.equal(waitOk.status, 0, waitOk.stderr);
+
+  // Nested local_fallback_dispatch batch wait failure exits 1.
+  const nestedWaitFail = await runPythonInput(['pipe'], env, JSON.stringify([{
+    tool: 'local_fallback_dispatch',
+    arguments: { case: 'nested-wait-failed', calls: [{ server: 'dev', tool: 'wait', arguments: { name: 'build' } }] },
+  }]));
+  assert.equal(nestedWaitFail.status, 1);
+  assert.match(nestedWaitFail.stderr, /result=Failed\(1\)/);
+
+  // Promoted command with deferred follow-up renders [DEFERRED] and exits 1.
+  const deferredRun = await runPythonInput(['pipe'], env, JSON.stringify([
+    { tool: 'dev_exec', arguments: { case: 'promoted-deferred', argv: ['sleep', '10'] } },
+    { tool: 'dev_read', arguments: { path: 'a.js' } },
+  ]));
+  assert.equal(deferredRun.status, 1);
+  assert.match(deferredRun.stdout, /=== \[2\/2\] dev_read \[DEFERRED\] ===/);
+
+  // New CLI convenience flags: read --tail, review --rev, write --encoding/--expected-bytes/--expected-sha256.
+  const tailRun = await runPythonInput(['read', 'app.log', '--tail', '25'], env);
+  assert.equal(tailRun.status, 0, tailRun.stderr);
+  assert.deepEqual(calls.at(-1).arguments, { path: '/workspace/app/app.log', tail: 25 });
+
+  const badTailRun = await runPythonInput(['read', 'app.log', '1', '10', '--tail', '5'], env);
+  assert.equal(badTailRun.status, 1);
+
+  const revRun = await runPythonInput(['review', '--rev', 'HEAD~2..HEAD', 'src'], env);
+  assert.equal(revRun.status, 0, revRun.stderr);
+  assert.deepEqual(calls.at(-1).arguments, { cwd: '/workspace/app', paths: ['src'], rev: 'HEAD~2..HEAD' });
+
+  const writeBin = await runPythonInput(
+    ['write', 'out.bin', '--overwrite', '--encoding', 'base64', '--expected-bytes', '3', '--expected-sha256', 'a'.repeat(64)],
+    env,
+    'YWJj',
+  );
+  assert.equal(writeBin.status, 0, writeBin.stderr);
+  assert.deepEqual(calls.at(-1).arguments, {
+    path: '/workspace/app/out.bin',
+    content: 'YWJj',
+    overwrite: true,
+    encoding: 'base64',
+    expected_bytes: 3,
+    expected_sha256: 'a'.repeat(64),
+  });
+
+  // Sticky cwd resolves relative dev_wait and dev_import_file paths in client.py call.
+  const waitCwd = await runPythonInput(['call', 'dev_wait', '{"name":"w","condition":{"kind":"file_exists","path":"out/a.exit","companion_log_path":"out/a.log"}}'], env);
+  assert.equal(waitCwd.status, 0, waitCwd.stderr);
+  assert.deepEqual(calls.at(-1).arguments, {
+    name: 'w',
+    condition: { kind: 'file_exists', path: '/workspace/app/out/a.exit', companion_log_path: '/workspace/app/out/a.log' },
+  });
+});
