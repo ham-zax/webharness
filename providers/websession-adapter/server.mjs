@@ -5,6 +5,8 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { OperationCore } from './core.mjs';
 import { compactInstructions, extractExtensionHints, webSessionInstructions, decodeToolName, parseToolName, toolListSnapshot, enhancedSnapshot, parseWait, prefersPlainText, parseBearerToken, parseCapabilityToken, parseClientNonce, parseRequest, parseUniversalRequest, renderBridgeError, renderChunk, renderOperation, toolSignature, upstreamUnavailable } from './protocol.mjs';
+import { isValidWatchId, resolveClaiveStateDir, resolvePushHostId, resolvePushWatchDir } from '../pi-dev/push-watch.mjs';
+import { PushHub } from './push-hub.mjs';
 
 const host = process.env.WEBSESSION_ADAPTER_HOST || '127.0.0.1';
 const port = Number.parseInt(process.env.WEBSESSION_ADAPTER_PORT || '3051', 10);
@@ -18,6 +20,10 @@ const mcpUrl = process.env.WEBSESSION_ADAPTER_MCP_URL || '';
 const oauthCallbackUrl = process.env.WEBSESSION_ADAPTER_OAUTH_CALLBACK_URL || 'http://127.0.0.1:3052/callback';
 const maxJsonBodyBytes = Number.parseInt(process.env.WEBSESSION_ADAPTER_MAX_JSON_BODY_BYTES || String(1024 * 1024), 10);
 const toolTimeoutMs = Number.parseInt(process.env.WEBSESSION_ADAPTER_TOOL_TIMEOUT_MS || '120000', 10);
+const pushHostId = resolvePushHostId(process.env);
+const pushSocketPath = process.env.WEBSESSION_ADAPTER_PUSH_SOCKET || join(stateDir, 'push-callback.sock');
+const pushWatchDir = resolvePushWatchDir(process.env);
+const claiveStateDir = resolveClaiveStateDir(process.env);
 const clientScript = readFileSync(new URL('./client.sh', import.meta.url));
 const clientPython = readFileSync(new URL('./client.py', import.meta.url));
 const masterAccessTtlSeconds = 6 * 60 * 60;
@@ -35,6 +41,14 @@ mkdirSync(stateDir, { recursive: true, mode: 0o700 });
 chmodSync(stateDir, 0o700);
 const operationCore = new OperationCore({ stateDir, mcpUrl, callbackUrl: oauthCallbackUrl, toolTimeoutMs });
 operationCore.start();
+operationCore.store.getOrCreatePushKey();
+const pushHub = new PushHub({
+  hostId: pushHostId,
+  socketPath: pushSocketPath,
+  watchDir: pushWatchDir,
+  claiveStateDir,
+});
+pushHub.start();
 
 let evidenceModeVerified = false;
 
@@ -1020,6 +1034,113 @@ async function handleHttpProbe(req, res, url, noncePart) {
   ].join('\n'));
 }
 
+function isDirectLoopback(req) {
+  const addr = req.socket?.remoteAddress || '';
+  const local = addr === '127.0.0.1' || addr === '::1' || addr === '::ffff:127.0.0.1';
+  if (!local) return false;
+  if (req.headers['cf-ray'] || req.headers['cf-connecting-ip'] || req.headers['x-forwarded-for'] || req.headers['x-forwarded-host']) {
+    return false;
+  }
+  return true;
+}
+
+function pushAuthMode(req) {
+  if (isDirectLoopback(req)) return 'loopback';
+  const authorization = req.headers.authorization || '';
+  if (typeof authorization === 'string' && authorization.startsWith('Bearer ')) {
+    const token = authorization.slice('Bearer '.length).trim();
+    if (operationCore.store.pushKeyMatches(token)) return 'key';
+  }
+  return null;
+}
+
+function handlePushHealth(req, res) {
+  const authMode = pushAuthMode(req);
+  if (!authMode) {
+    sendJson(res, 401, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'authorization_required' });
+    return;
+  }
+  sendJson(res, 200, {
+    protocol: 'WEBHARNESS-PUSH/1',
+    state: 'ready',
+    host: pushHostId,
+    auth_mode: authMode,
+    sources: ['pueue', 'claive'],
+  });
+}
+
+async function handlePushWait(req, res, watchId, url) {
+  const authMode = pushAuthMode(req);
+  if (!authMode) {
+    sendJson(res, 401, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'authorization_required' });
+    return;
+  }
+  if (!isValidWatchId(watchId)) {
+    sendJson(res, 400, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'invalid_watch' });
+    return;
+  }
+  const rawWaitValues = url.searchParams.getAll('wait');
+  let waitSeconds = 25;
+  if (rawWaitValues.length > 1) {
+    sendJson(res, 400, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'invalid_wait' });
+    return;
+  }
+  if (rawWaitValues.length === 1) {
+    const rawWait = rawWaitValues[0];
+    if (!/^[0-9]+$/.test(rawWait) || Number(rawWait) > 25) {
+      sendJson(res, 400, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'invalid_wait' });
+      return;
+    }
+    waitSeconds = Number(rawWait);
+  }
+
+  const controller = new AbortController();
+  const onClose = () => controller.abort();
+  res.once('close', onClose);
+  try {
+    const outcome = await pushHub.waitForWatch(watchId, {
+      waitSeconds,
+      signal: controller.signal,
+      isAuthorized: () => Boolean(pushAuthMode(req)),
+    });
+    if (res.destroyed || res.writableEnded || outcome.state === 'aborted') return;
+    if (outcome.state === 'unauthorized') {
+      sendJson(res, 401, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'authorization_required' });
+      return;
+    }
+    if (outcome.state === 'not_found') {
+      sendJson(res, 404, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'watch_not_found', host: pushHostId });
+      return;
+    }
+    if (outcome.state === 'host_mismatch') {
+      sendJson(res, 400, {
+        protocol: 'WEBHARNESS-PUSH/1',
+        state: 'rejected',
+        code: 'host_mismatch',
+        expected_host: outcome.expectedHost,
+        watch_host: outcome.watchHost,
+      });
+      return;
+    }
+    if (outcome.state === 'expired') {
+      sendJson(res, 410, { protocol: 'WEBHARNESS-PUSH/1', state: 'rejected', code: 'watch_expired', host: pushHostId });
+      return;
+    }
+    if (outcome.state === 'source_unavailable' || outcome.state === 'closed') {
+      sendJson(res, 503, {
+        protocol: 'WEBHARNESS-PUSH/1',
+        state: 'rejected',
+        code: 'source_unavailable',
+        host: pushHostId,
+      });
+      return;
+    }
+    sendJson(res, 200, { protocol: 'WEBHARNESS-PUSH/1', ...outcome });
+  } finally {
+    res.off('close', onClose);
+  }
+}
+
 const server = createServer((req, res) => {
   const requestAt = new Date().toISOString();
   let url;
@@ -1080,6 +1201,16 @@ const server = createServer((req, res) => {
 
   if ((req.method === 'GET' || req.method === 'POST') && url.pathname === '/v1/cwd') {
     handleCwd(req, res).catch(error => sendFailure(res, error));
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/v1/push/health') {
+    handlePushHealth(req, res);
+    return;
+  }
+
+  if (req.method === 'GET' && parts[0] === 'v1' && parts[1] === 'push' && parts[2] === 'wait' && parts.length === 4) {
+    handlePushWait(req, res, parts[3], url).catch(error => sendFailure(res, error));
     return;
   }
 
@@ -1226,6 +1357,7 @@ server.listen(port, host, () => {
 });
 
 function shutdown() {
+  pushHub.close();
   server.close(() => {
     operationCore.close();
     process.exit(0);

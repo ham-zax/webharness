@@ -30,6 +30,7 @@ test-fast:
           providers/websession-adapter/test/schema-hint.test.mjs \
           providers/websession-adapter/test/protocol-store.test.mjs \
           providers/websession-adapter/test/instructions.test.mjs \
+          providers/websession-adapter/test/push-hub.test.mjs \
         ); \
       fi; \
       set +e; \

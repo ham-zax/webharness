@@ -385,10 +385,10 @@ test('personal user mode exposes file_ops alongside edit with user-path descript
   const { env } = await userFixture();
   await withClient(env, async client => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'file_ops', 'import_file', 'list_directory', 'read', 'review_changes', 'run_script', 'search', 'wait', 'write']);
-    const readOnly = new Set(['read', 'list_directory', 'search', 'review_changes']);
+    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'file_ops', 'import_file', 'list_directory', 'push_watch', 'read', 'review_changes', 'run_script', 'search', 'wait', 'write']);
+    const readOnly = new Set(['read', 'list_directory', 'search', 'review_changes', 'push_watch']);
     const nonDestructive = new Set([...readOnly, 'import_file', 'wait']);
-    const external = new Set(['bash', 'exec', 'import_file', 'run_script', 'wait']);
+    const external = new Set(['bash', 'exec', 'import_file', 'push_watch', 'run_script', 'wait']);
     for (const tool of listed.tools) {
       assert.deepEqual(tool.annotations, {
         readOnlyHint: readOnly.has(tool.name),

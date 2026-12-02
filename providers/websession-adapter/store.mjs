@@ -1,5 +1,5 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto';
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
@@ -17,6 +17,7 @@ const PAIRING_CODE_RE = /^[a-z]{4,7}-[0-9]{4}-[a-z0-9]{12}$/;
 const PAIRING_TTL_MIN_SECONDS = 30;
 const PAIRING_TTL_MAX_SECONDS = 3600;
 const PAIRING_STALE_MS = 86_400_000;
+const PUSH_KEY_FILE = 'push-key.txt';
 const PAIRING_WORDS = [
   'amber', 'birch', 'cedar', 'coral', 'delta', 'ember', 'fjord', 'frost',
   'grove', 'haven', 'ivory', 'jasper', 'maple', 'misty', 'noble', 'ocean',
@@ -209,6 +210,46 @@ export class AdapterStore {
 
   issueMainCapability(ttlSeconds = 86400, options = {}) {
     return this.issueCapability('main', ttlSeconds, 86400, options);
+  }
+
+  _pushKeyPath() {
+    return join(this.stateDir, PUSH_KEY_FILE);
+  }
+
+  getPushKey() {
+    try {
+      const value = readFileSync(this._pushKeyPath(), 'utf8').trim();
+      return value || null;
+    } catch (error) {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    }
+  }
+
+  getOrCreatePushKey() {
+    const existing = this.getPushKey();
+    if (existing) return existing;
+    return this.rotatePushKey();
+  }
+
+  rotatePushKey() {
+    const key = randomBytes(24).toString('base64url');
+    const filePath = this._pushKeyPath();
+    const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
+    writeFileSync(tmpPath, `${key}\n`, { mode: 0o600 });
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, filePath);
+    chmodSync(filePath, 0o600);
+    return key;
+  }
+
+  pushKeyMatches(token) {
+    if (typeof token !== 'string' || token.length < 16 || token.length > 128) return false;
+    const expected = this.getPushKey();
+    if (!expected) return false;
+    const actualBuf = Buffer.from(token, 'utf8');
+    const expectedBuf = Buffer.from(expected, 'utf8');
+    return actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf);
   }
 
   /**

@@ -15,7 +15,7 @@ export const SCRIPT_SLOT_WAIT_MS = 60_000;
 // tools that cannot work inside a script: run_script would recurse, wait would hold the
 // connector window on a durable condition, and import_file needs a ChatGPT-native file
 // value a script cannot construct.
-export const SCRIPT_EXCLUDED_TOOLS = new Set(['run_script', 'wait', 'import_file']);
+export const SCRIPT_EXCLUDED_TOOLS = new Set(['run_script', 'wait', 'push_watch', 'import_file']);
 
 // Read-only calls may overlap; everything else serializes. Mirrors the WebSession
 // adapter's rule so a script cannot mutate while another mutation runs.

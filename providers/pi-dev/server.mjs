@@ -52,6 +52,7 @@ import {
 } from './script-limits.mjs';
 import { WaitEngine } from './wait-engine.mjs';
 import { LocalWaitSources } from './wait-local.mjs';
+import { createPushWatchSnapshot, renderPushWatchText, resolvePushHostId } from './push-watch.mjs';
 import { waitInputSchema } from './wait-schema.mjs';
 import { WaitStore } from './wait-state.mjs';
 import { TerminalWaitSource } from './wait-terminal.mjs';
@@ -70,7 +71,7 @@ const FILE_ACCESS_INSTRUCTIONS = [
 ].join('\n');
 
 // Token-cost rules for every client: each tool result stays in context and is re-billed on every later turn.
-const PUEUE_ROUTING = 'Queue finite jobs of long or uncertain duration (builds, tests, installs) with just queue <argv...> or pueue add --escape --print-task-id -- <argv...>. For shell syntax, pass bash, -lc, and the script as separate arguments. Capture the task ID and use dev/wait with pueue_task and task_id.';
+const PUEUE_ROUTING = 'Queue finite jobs of long or uncertain duration (builds, tests, installs) with just queue <argv...> or pueue add --escape --print-task-id -- <argv...>. For shell syntax, pass bash, -lc, and the script as separate arguments. Capture the task ID and use dev/wait with pueue_task and task_id (or if the current prompt tag advertises push for this host, call dev/push_watch with queued pueue IDs and/or claive worker IDs/aliases and end the turn with its short [[AUTO_WAIT_PUSH: <host>/<id>]] marker).';
 const TERMINAL_ROUTING = 'For interactive or human-watched work, use terminal/terminal_open, then dev/wait and terminal/terminal_read. Start persistent dev servers with terminal/terminal_open and check readiness with dev/wait using http_ready.';
 const DETACH_FALLBACK = 'Use detach=true only as a fallback when pueued is unavailable. It survives RPC disconnect. A bridge restart ends the job.';
 
@@ -248,7 +249,7 @@ const executionHandlers = new Map();
 const executionToolConfigs = new Map();
 const toolRegistrations = [];
 const shutdownController = new AbortController();
-const READ_ONLY_TOOLS = new Set(['read', 'list_directory', 'search', 'review_changes', 'wait']);
+const READ_ONLY_TOOLS = new Set(['read', 'list_directory', 'search', 'review_changes', 'wait', 'push_watch']);
 function registerTool(name, config, handler) {
   const mutating = !READ_ONLY_TOOLS.has(name);
   if (executionWorker) {
@@ -267,7 +268,7 @@ function registerTool(name, config, handler) {
       mutating,
       rpcBudgetMs: parseRpcBudgetMs(ctx.mcpReq._meta?.[RPC_BUDGET_META]),
     }, context => {
-      if (name === 'wait') {
+      if (name === 'wait' || name === 'push_watch') {
         const maxHoldSeconds = context.rpcBudgetMs !== undefined
           ? Math.max(1, Math.min(45, Math.floor(context.rpcBudgetMs / 1000) - 5))
           : undefined;
@@ -546,6 +547,28 @@ if (pathMode === 'user') {
       ...(result.status === 'failed' ? { isError: true } : {}),
       content: [{ type: 'text', text: renderWaitResult(result) }],
       _meta: { [WAIT_OUTCOME_META]: { status: result.status, ...(pueueResult === undefined ? {} : { pueueResult }) } },
+    };
+  }));
+
+  registerTool('push_watch', {
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+    description: 'Snapshot already-queued local Pueue task IDs and/or Claive worker IDs/aliases on this host and return a short [[AUTO_WAIT_PUSH: <host>/<id>]] marker for push-based Autopilot resume. Use when the current prompt tag advertises push for this host; otherwise use dev/wait. Read-only: never queues jobs and wakes immediately on batch completion or Claive needs_parent.',
+    inputSchema: z.object({
+      pueue: z.array(z.number().int().min(0)).min(1).max(32).optional().describe('Already-queued Pueue task IDs on this host'),
+      claive: z.array(z.string().min(1).max(64)).min(1).max(32).optional().describe('Already-started Claive worker IDs, prefixes, or @aliases on this host'),
+      ttl_seconds: z.number().int().min(60).max(86400).optional().describe('Watch lifetime in seconds (default 3600, max 86400)'),
+    }),
+  }, async (args, extra) => invokeWait(async () => {
+    const snapshot = await createPushWatchSnapshot({
+      pueue: args.pueue,
+      claive: args.claive,
+      ttlSeconds: args.ttl_seconds,
+      hostId: resolvePushHostId(process.env),
+      signal: extra.signal,
+    });
+    return {
+      content: [{ type: 'text', text: renderPushWatchText(snapshot) }],
+      structuredContent: snapshot,
     };
   }));
 

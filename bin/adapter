@@ -129,6 +129,16 @@ adapter_server_env() {
   if [[ ${WEBSESSION_ADAPTER_MAX_JSON_BODY_BYTES+x} ]]; then
     ADAPTER_SERVER_ENV+=("WEBSESSION_ADAPTER_MAX_JSON_BODY_BYTES=$WEBSESSION_ADAPTER_MAX_JSON_BODY_BYTES")
   fi
+  if [ -n "${MCP_BRIDGE_PROFILE:-}" ]; then
+    ADAPTER_SERVER_ENV+=("MCP_BRIDGE_PROFILE=$MCP_BRIDGE_PROFILE")
+  fi
+  if [ -n "${MCP_PUSH_HOST_ID:-}" ]; then
+    ADAPTER_SERVER_ENV+=("MCP_PUSH_HOST_ID=$MCP_PUSH_HOST_ID")
+  fi
+  ADAPTER_SERVER_ENV+=("MCP_PUSH_WATCH_DIR=${MCP_PUSH_WATCH_DIR:-$BRIDGE_STATE_DIR/push-watches}")
+  if [ -n "${WEBSESSION_ADAPTER_PUSH_SOCKET:-}" ]; then
+    ADAPTER_SERVER_ENV+=("WEBSESSION_ADAPTER_PUSH_SOCKET=$WEBSESSION_ADAPTER_PUSH_SOCKET")
+  fi
 }
 
 adapter_run() {
@@ -335,6 +345,42 @@ adapter_issue_capability() {
   WEBSESSION_ADAPTER_STATE_DIR="$ADAPTER_STATE_DIR" node "$ADAPTER_OPERATOR" issue "$ttl" ${cwd:+"$cwd"}
 }
 
+adapter_push_key() {
+  local rotate_flag=""
+  if [ "${1:-}" = "--rotate" ]; then
+    rotate_flag="--rotate"
+  elif [ -n "${1:-}" ]; then
+    echo "usage: bin/adapter push-key [--rotate]" >&2
+    exit 2
+  fi
+  [ -f "$ADAPTER_OPERATOR" ] || {
+    echo "adapter operator helper is missing: $ADAPTER_OPERATOR" >&2
+    exit 1
+  }
+  install -d -m 700 "$ADAPTER_STATE_DIR"
+  local host_id="${MCP_PUSH_HOST_ID:-}"
+  if [ -z "$host_id" ]; then
+    if [ "${MCP_BRIDGE_PROFILE:-}" = "server" ]; then
+      host_id="arm"
+    elif [ "${MCP_BRIDGE_PROFILE:-}" = "personal" ]; then
+      host_id="wsl"
+    elif [ "$(uname -m)" = "aarch64" ]; then
+      host_id="arm"
+    else
+      host_id="wsl"
+    fi
+  fi
+  local base
+  base="$(adapter_public_base 2>/dev/null || printf 'http://%s:%s\n' "$ADAPTER_HOST" "$ADAPTER_PORT")"
+  echo "host: $host_id"
+  echo "base: $base"
+  if [ "$host_id" = "wsl" ]; then
+    echo "local_url: http://$ADAPTER_HOST:$ADAPTER_PORT (no key required on localhost)"
+  fi
+  umask 077
+  WEBSESSION_ADAPTER_STATE_DIR="$ADAPTER_STATE_DIR" node "$ADAPTER_OPERATOR" push-key ${rotate_flag:+"$rotate_flag"}
+}
+
 adapter_issue_permanent_capability() {
   local cwd=""
   while [ "$#" -gt 0 ]; do
@@ -515,13 +561,14 @@ case "$ACTION" in
   identity-status) adapter_identity status ;;
   identity-revoke) adapter_identity revoke ;;
   issue-cap) adapter_issue_capability "${@:2}" ;;
+  push-key) adapter_push_key "${@:2}" ;;
   issue-permanent) adapter_issue_permanent_capability "${@:2}" ;;
   set-master-bearer) adapter_set_master_bearer "${@:2}" ;;
   master-status) adapter_master_operator master-status ;;
   revoke-master) adapter_master_operator revoke-master ;;
   revoke-cap) adapter_revoke_capability "$@" ;;
   *)
-    echo "usage: bin/adapter start|stop|status|run|connect [--cwd <dir>|--here] [--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds] [--cwd <dir>|--here]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>" >&2
+    echo "usage: bin/adapter start|stop|status|run|connect [--cwd <dir>|--here] [--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds] [--cwd <dir>|--here]|push-key [--rotate]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>" >&2
     exit 2
     ;;
 esac
