@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -2863,7 +2863,10 @@ test('AdapterStore.pruneExpired deletes aged terminal operations, cascaded chunk
       tool: 'dev_read', policyClass: 'automatic', sourceProfile: 'json-post-v1',
     }).operation;
     store.claimQueued(oldOp.id);
-    store.completeOperation(oldOp.id, 'x'.repeat(20_000));
+    store.completeOperation(oldOp.id, 'x'.repeat(120_000));
+    store.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    const sizeBeforePrune = statSync(join(stateDir, 'operations.sqlite')).size;
+    assert.ok(sizeBeforePrune >= 100 * 1024, `expected DB >= 100 KiB before prune, got ${sizeBeforePrune}`);
 
     const recentOp = store.submitOperation(activeCap.id, 'recent-1', '{"tool":"dev_read"}', 'h-recent', {
       tool: 'dev_read', policyClass: 'automatic', sourceProfile: 'json-post-v1',
@@ -2892,6 +2895,9 @@ test('AdapterStore.pruneExpired deletes aged terminal operations, cascaded chunk
     assert.equal(res.operationsDeleted, 2);
     assert.equal(res.capabilitiesDeleted, 1);
     assert.equal(res.vacuumed, true);
+    assert.equal(store.db.prepare('PRAGMA freelist_count').get().freelist_count, 0);
+    // In WAL mode, checkpointing after VACUUM truncates the main file rather than leaving freed pages on disk.
+    assert.ok(statSync(join(stateDir, 'operations.sqlite')).size < 64 * 1024);
 
     assert.equal(store.getOperation(oldOp.id), undefined);
     assert.equal(store.getOperation(expiredConfirmOp.id), undefined);
