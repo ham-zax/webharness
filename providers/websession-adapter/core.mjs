@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { posix } from 'node:path';
-import { requestHash, AdapterStore } from './store.mjs';
+import { requestHash, AdapterStore, DEFAULT_OPERATION_RETENTION_DAYS } from './store.mjs';
 import { callMcpTool, closeMcpPools, findMcpTool, listMcpTools } from './mcp-client.mjs';
 import { explainSchemaViolation, looksLikeSchemaValidationError } from '../../lib/schema-hint.mjs';
 import {
@@ -366,6 +366,25 @@ export class OperationCore {
 
   start() {
     this.store.recoverOperations();
+    const rawDays = process.env.WEBSESSION_ADAPTER_RETENTION_DAYS;
+    const retentionDays = rawDays === undefined || rawDays === ''
+      ? DEFAULT_OPERATION_RETENTION_DAYS
+      : Number(rawDays);
+    if (Number.isFinite(retentionDays) && retentionDays > 0) {
+      const runPrune = () => {
+        try {
+          const stats = this.store.pruneExpired({ retentionDays, vacuum: 'auto' });
+          if (stats.operationsDeleted > 0 || stats.capabilitiesDeleted > 0 || stats.vacuumed) {
+            console.log(`operations.sqlite pruned: ops=${stats.operationsDeleted} caps=${stats.capabilitiesDeleted} pairings=${stats.pairingCodesDeleted} vacuumed=${stats.vacuumed}`);
+          }
+        } catch (error) {
+          console.error(`operations.sqlite prune warning: ${error instanceof Error ? error.message : String(error)}`);
+        }
+      };
+      runPrune();
+      this._pruneTimer = setInterval(runPrune, 24 * 60 * 60 * 1000);
+      this._pruneTimer.unref?.();
+    }
     if (!this.mcpUrl) return;
     for (const item of this.store.recoverableScheduleItems()) {
       if (item.kind === 'sequential_batch') {
@@ -377,6 +396,10 @@ export class OperationCore {
   }
 
   close() {
+    if (this._pruneTimer) {
+      clearInterval(this._pruneTimer);
+      this._pruneTimer = null;
+    }
     this.store.close();
     return closeMcpPools();
   }

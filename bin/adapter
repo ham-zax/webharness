@@ -116,6 +116,7 @@ adapter_server_env() {
   local mcp_url
   mcp_url="$(adapter_mcp_url 2>/dev/null || true)"
   ADAPTER_SERVER_ENV=(
+    "BRIDGE_STATE_DIR=$BRIDGE_STATE_DIR"
     "WEBSESSION_ADAPTER_HOST=$ADAPTER_HOST"
     "WEBSESSION_ADAPTER_PORT=$ADAPTER_PORT"
     "WEBSESSION_ADAPTER_STATE_DIR=$ADAPTER_STATE_DIR"
@@ -571,8 +572,12 @@ case "$ACTION" in
   master-status) adapter_master_operator master-status ;;
   revoke-master) adapter_master_operator revoke-master ;;
   revoke-cap) adapter_revoke_capability "$@" ;;
+  prune)
+    install -d -m 700 "$ADAPTER_STATE_DIR"
+    WEBSESSION_ADAPTER_STATE_DIR="$ADAPTER_STATE_DIR" node "$ADAPTER_OPERATOR" prune "${2:-}"
+    ;;
   *)
-    echo "usage: bin/adapter start|stop|status|run|connect [--cwd <dir>|--here] [--permanent|--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds|permanent] [--cwd <dir>|--here]|push-key [--rotate]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>" >&2
+    echo "usage: bin/adapter start|stop|status|run|connect [--cwd <dir>|--here] [--permanent|--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds|permanent] [--cwd <dir>|--here]|push-key [--rotate]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>|prune [retention-days]" >&2
     exit 2
     ;;
 esac

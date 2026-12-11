@@ -20,8 +20,14 @@ const port = Number.parseInt(process.env.WEBSESSION_ADAPTER_PORT || '3051', 10);
 const stateBase = process.env.XDG_STATE_HOME || join(process.env.HOME || homedir(), '.local', 'state');
 const bridgeStateDir = process.env.BRIDGE_STATE_DIR || join(stateBase, 'mcp-dev-bridge');
 const stateDir = process.env.WEBSESSION_ADAPTER_STATE_DIR || join(bridgeStateDir, 'websession-adapter');
+const tempMetaLogFile = process.env.WEBSESSION_ADAPTER_TEMP_META_LOG
+  || (process.env.BRIDGE_STATE_DIR
+    ? join(bridgeStateDir, 'logs', 'temp-websession-meta.jsonl')
+    : process.env.WEBSESSION_ADAPTER_STATE_DIR
+      ? join(stateDir, 'logs', 'temp-websession-meta.jsonl')
+      : join(bridgeStateDir, 'logs', 'temp-websession-meta.jsonl'));
 const tempMetaLog = createTempMetaLogger({
-  file: join(bridgeStateDir, 'logs', 'temp-websession-meta.jsonl'),
+  file: tempMetaLogFile,
 });
 const evidencePath = join(stateDir, 'probe.jsonl');
 const rotatedEvidencePath = `${evidencePath}.1`;

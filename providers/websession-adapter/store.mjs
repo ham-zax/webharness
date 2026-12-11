@@ -18,7 +18,9 @@ const PAIRING_TTL_MIN_SECONDS = 30;
 const PAIRING_TTL_MAX_SECONDS = 3600;
 export const DEFAULT_CAPABILITY_TTL_SECONDS = 30 * 86400;
 export const MAX_CAPABILITY_TTL_SECONDS = 365 * 86400;
+export const DEFAULT_OPERATION_RETENTION_DAYS = 14;
 const PAIRING_STALE_MS = 86_400_000;
+const AUTO_VACUUM_FREELIST_THRESHOLD = 128;
 const PUSH_KEY_FILE = 'push-key.txt';
 const PAIRING_WORDS = [
   'amber', 'birch', 'cedar', 'coral', 'delta', 'ember', 'fjord', 'frost',
@@ -722,6 +724,75 @@ export class AdapterStore {
       sortRowid: row.sort_rowid,
     }));
     return [...singles, ...batches].sort((a, b) => (a.sortMs - b.sortMs) || (a.sortRowid - b.sortRowid));
+  }
+
+  /**
+   * Prunes aged terminal operations (cascading operation_chunks), stale pairing
+   * codes, and unreferenced expired/revoked capabilities. Optionally checkpoints
+   * WAL and runs VACUUM to reclaim freed pages.
+   */
+  pruneExpired({
+    retentionDays = DEFAULT_OPERATION_RETENTION_DAYS,
+    now = Date.now(),
+    vacuum = false,
+  } = {}) {
+    if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+      return { operationsDeleted: 0, capabilitiesDeleted: 0, pairingCodesDeleted: 0, vacuumed: false };
+    }
+    const cutoffMs = Math.floor(now - retentionDays * 86_400_000);
+    const activeMasterId = this._masterPrincipalId();
+    let operationsDeleted = 0;
+    let capabilitiesDeleted = 0;
+    let pairingCodesDeleted = 0;
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this._clearExpiredPairingTokens(now);
+      pairingCodesDeleted = this.db.prepare(
+        'DELETE FROM pairing_codes WHERE expires_ms <= ?'
+      ).run(now - PAIRING_STALE_MS).changes;
+
+      operationsDeleted = this.db.prepare(`
+        DELETE FROM operations
+        WHERE (state IN ('completed', 'tool_failed', 'rejected', 'unknown_outcome') AND updated_ms <= ?)
+           OR (state = 'confirmation_required' AND confirmation_expires_ms IS NOT NULL AND confirmation_expires_ms <= ?)
+      `).run(cutoffMs, cutoffMs).changes;
+
+      const deadCapFilter = `
+        non_expiring = 0
+        AND (? IS NULL OR id <> ?)
+        AND ((revoked_ms IS NOT NULL AND revoked_ms <= ?) OR (expires_ms > 0 AND expires_ms <= ?))
+        AND NOT EXISTS (SELECT 1 FROM operations o WHERE o.principal_id = capabilities.id)
+      `;
+      this.db.prepare(`
+        DELETE FROM turn_fences
+        WHERE principal_id IN (SELECT id FROM capabilities WHERE ${deadCapFilter})
+      `).run(activeMasterId, activeMasterId, cutoffMs, cutoffMs);
+
+      capabilitiesDeleted = this.db.prepare(`
+        DELETE FROM capabilities WHERE ${deadCapFilter}
+      `).run(activeMasterId, activeMasterId, cutoffMs, cutoffMs).changes;
+
+      this.db.exec('COMMIT');
+    } catch (error) {
+      try { this.db.exec('ROLLBACK'); } catch {}
+      throw error;
+    }
+
+    let vacuumed = false;
+    const shouldVacuum = vacuum === true || (
+      vacuum === 'auto' && (
+        operationsDeleted > 0
+        || (this.db.prepare('PRAGMA freelist_count').get()?.freelist_count ?? 0) >= AUTO_VACUUM_FREELIST_THRESHOLD
+      )
+    );
+    if (shouldVacuum) {
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+      this.db.exec('VACUUM');
+      vacuumed = true;
+    }
+
+    return { operationsDeleted, capabilitiesDeleted, pairingCodesDeleted, vacuumed };
   }
 }
 

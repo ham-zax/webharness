@@ -2848,3 +2848,61 @@ test('dev_push_watch runs concurrently behind a blocked mutation on cold start b
     await core.close();
   }
 });
+
+test('AdapterStore.pruneExpired deletes aged terminal operations, cascaded chunks, and expired capabilities while preserving active work', () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-prune-'));
+  const store = new AdapterStore(stateDir);
+  try {
+    const now = Date.now();
+    const oldMs = now - 20 * 86_400_000;
+    const oldCap = store.issueMainCapability(300);
+    const activeCap = store.issueMainCapability(30 * 86400);
+    const permCap = store.issueNonExpiringCapability('main');
+
+    const oldOp = store.submitOperation(oldCap.id, 'old-1', '{"tool":"dev_read"}', 'h-old', {
+      tool: 'dev_read', policyClass: 'automatic', sourceProfile: 'json-post-v1',
+    }).operation;
+    store.claimQueued(oldOp.id);
+    store.completeOperation(oldOp.id, 'x'.repeat(20_000));
+
+    const recentOp = store.submitOperation(activeCap.id, 'recent-1', '{"tool":"dev_read"}', 'h-recent', {
+      tool: 'dev_read', policyClass: 'automatic', sourceProfile: 'json-post-v1',
+    }).operation;
+    store.claimQueued(recentOp.id);
+    store.completeOperation(recentOp.id, 'fresh-result');
+
+    const queuedOp = store.submitOperation(activeCap.id, 'queued-1', '{"tool":"dev_read"}', 'h-queued', {
+      tool: 'dev_read', policyClass: 'automatic', sourceProfile: 'json-post-v1',
+    }).operation;
+
+    const expiredConfirmOp = store.submitOperation(oldCap.id, 'confirm-1', '{"tool":"dev_bash"}', 'h-confirm', {
+      tool: 'dev_bash', policyClass: 'confirm', sourceProfile: 'json-post-v1', state: 'confirmation_required',
+    }).operation;
+
+    // Backdate old capability + old operation + expired confirmation + queued operation (queued must NOT be pruned)
+    store.db.prepare('UPDATE operations SET created_ms = ?, updated_ms = ? WHERE id IN (?, ?, ?)').run(oldMs, oldMs, oldOp.id, queuedOp.id, expiredConfirmOp.id);
+    store.db.prepare('UPDATE operations SET confirmation_expires_ms = ? WHERE id = ?').run(oldMs, expiredConfirmOp.id);
+    store.db.prepare('UPDATE capabilities SET created_ms = ?, expires_ms = ? WHERE id = ?').run(oldMs, oldMs, oldCap.id);
+    store.db.prepare('INSERT INTO turn_fences (principal_id, turn_id) VALUES (?, ?)').run(oldCap.id, 1);
+
+    const beforeChunks = store.db.prepare('SELECT COUNT(*) AS c FROM operation_chunks WHERE operation_id = ?').get(oldOp.id).c;
+    assert.ok(beforeChunks >= 2);
+
+    const res = store.pruneExpired({ retentionDays: 14, now, vacuum: true });
+    assert.equal(res.operationsDeleted, 2);
+    assert.equal(res.capabilitiesDeleted, 1);
+    assert.equal(res.vacuumed, true);
+
+    assert.equal(store.getOperation(oldOp.id), undefined);
+    assert.equal(store.getOperation(expiredConfirmOp.id), undefined);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM operation_chunks WHERE operation_id = ?').get(oldOp.id).c, 0);
+    assert.ok(store.getOperation(recentOp.id));
+    assert.ok(store.getOperation(queuedOp.id));
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM capabilities WHERE id = ?').get(oldCap.id).c, 0);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM capabilities WHERE id = ?').get(activeCap.id).c, 1);
+    assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM capabilities WHERE id = ?').get(permCap.id).c, 1);
+  } finally {
+    store.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});

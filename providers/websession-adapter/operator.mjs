@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { renderPairingPrompt } from './pairing-prompt.mjs';
-import { AdapterStore, DEFAULT_CAPABILITY_TTL_SECONDS, MAX_CAPABILITY_TTL_SECONDS } from './store.mjs';
+import { AdapterStore, DEFAULT_CAPABILITY_TTL_SECONDS, DEFAULT_OPERATION_RETENTION_DAYS, MAX_CAPABILITY_TTL_SECONDS } from './store.mjs';
 
 process.stdout.on('error', (error) => {
   if (error?.code === 'EPIPE') process.exit(0);
@@ -95,8 +95,16 @@ try {
     if (!capabilityId) throw new Error('capability ID is required');
     if (!store.revokeCapability(capabilityId)) throw new Error('capability ID was not found');
     process.stdout.write(`revoked_capability_id: ${capabilityId}\n`);
+  } else if (action === 'prune') {
+    const rawDays = process.argv[3];
+    const retentionDays = rawDays === undefined || rawDays === '' ? DEFAULT_OPERATION_RETENTION_DAYS : Number(rawDays);
+    if (!Number.isFinite(retentionDays) || retentionDays <= 0) {
+      throw new Error('retention days must be a positive number');
+    }
+    const stats = store.pruneExpired({ retentionDays, vacuum: true });
+    process.stdout.write(`operations_deleted: ${stats.operationsDeleted}\ncapabilities_deleted: ${stats.capabilitiesDeleted}\npairing_codes_deleted: ${stats.pairingCodesDeleted}\nvacuumed: ${stats.vacuumed}\n`);
   } else {
-    throw new Error('usage: node operator.mjs issue [ttl-seconds] [default-cwd] | push-key [--rotate] | issue-permanent [default-cwd] | pair [ttl-seconds] [pair-ttl-seconds] [default-cwd] | prompt <base> <pair-code> <pair-expires-at> <ttl-seconds> [default-cwd] | set-master [bearer] | master-status | revoke-master | revoke <capability-id>');
+    throw new Error('usage: node operator.mjs issue [ttl-seconds] [default-cwd] | push-key [--rotate] | issue-permanent [default-cwd] | pair [ttl-seconds] [pair-ttl-seconds] [default-cwd] | prompt <base> <pair-code> <pair-expires-at> <ttl-seconds> [default-cwd] | set-master [bearer] | master-status | revoke-master | revoke <capability-id> | prune [retention-days]');
   }
 } finally {
   store.close();

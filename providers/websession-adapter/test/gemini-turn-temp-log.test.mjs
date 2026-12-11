@@ -113,3 +113,50 @@ test('gemini-turns-temp endpoint enforces loopback extension origin and stores r
   assert.equal(rows[1].event, 'temp_network_trace');
   assert.equal(rows[1].requests.length, 40);
 });
+
+test('temp-websession-meta isolates under WEBSESSION_ADAPTER_STATE_DIR when BRIDGE_STATE_DIR is unset', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'websession-meta-isolation-'));
+  const fakeHome = await mkdtemp(join(tmpdir(), 'websession-fake-home-'));
+  const reserve = createServer().listen(0, '127.0.0.1');
+  await once(reserve, 'listening');
+  const { port } = reserve.address();
+  await new Promise(resolve => reserve.close(resolve));
+  const env = {
+    ...process.env,
+    HOME: fakeHome,
+    XDG_STATE_HOME: join(fakeHome, '.local', 'state'),
+    WEBSESSION_ADAPTER_HOST: '127.0.0.1',
+    WEBSESSION_ADAPTER_PORT: String(port),
+    WEBSESSION_ADAPTER_STATE_DIR: dir,
+  };
+  delete env.BRIDGE_STATE_DIR;
+  delete env.WEBSESSION_ADAPTER_TEMP_META_LOG;
+
+  const child = spawn(process.execPath, [new URL('../server.mjs', import.meta.url).pathname], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  t.after(async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      const exited = once(child, 'exit');
+      child.kill();
+      await exited;
+    }
+    await rm(dir, { recursive: true, force: true });
+    await rm(fakeHome, { recursive: true, force: true });
+  });
+  child.stderr.resume();
+  await once(child.stdout, 'data', { signal: AbortSignal.timeout(10000) });
+
+  assert.equal((await fetch(`http://127.0.0.1:${port}/v1/about`)).status, 200);
+  const exited = once(child, 'exit');
+  child.kill('SIGTERM');
+  await exited;
+
+  const isolatedLog = await readFile(join(dir, 'logs', 'temp-websession-meta.jsonl'), 'utf8');
+  assert.match(isolatedLog, /"path":"\/v1\/about"/);
+  await assert.rejects(
+    readFile(join(fakeHome, '.local', 'state', 'mcp-dev-bridge', 'logs', 'temp-websession-meta.jsonl'), 'utf8'),
+    { code: 'ENOENT' },
+  );
+});
