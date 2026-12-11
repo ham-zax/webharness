@@ -848,6 +848,8 @@ assert.equal(inner.mcpServers.dev.env.MCP_DEV_PREWARM_WORKER, undefined);
 assert.match(await fs.readFile(result.appConfigPath, 'utf8'), /^port = 43070/m);
 assert.match(await fs.readFile(result.bridgeEnvPath, 'utf8'), /BRIDGE_WAKE_IDLE_MS='1234'/);
 assert.match(await fs.readFile(result.bridgeEnvPath, 'utf8'), /BRIDGE_CONNECTOR_POLICY_FILE='\/tmp\/custom-policy\.yaml'/);
+const keepWarm = await render('BRIDGE_WAKE_IDLE_MS=0\n', 'keep-warm');
+assert.match(await fs.readFile(keepWarm.bridgeEnvPath, 'utf8'), /BRIDGE_WAKE_IDLE_MS='0'/);
 const direct = await render('BRIDGE_COLD_START=0\n', 'direct');
 assert.match(await fs.readFile(direct.appConfigPath, 'utf8'), /^port = 43050/m);
 const directOuter = JSON.parse(await fs.readFile(direct.configPath));

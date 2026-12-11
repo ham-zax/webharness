@@ -76,7 +76,7 @@ Persistent state defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/mcp-dev-brid
 | Variable | Default | Behavior |
 |---|---|---|
 | `BRIDGE_COLD_START` | `1` | Runs `wake-proxy` on `MCP_ONE_MCP_PORT` and starts 1MCP on `BRIDGE_BACKEND_PORT` (default port + 10) on demand. Set `0` to keep 1MCP running directly on the public port. |
-| `BRIDGE_WAKE_IDLE_MS` | `1800000` (30m) | Evicts idle 1MCP after inactivity; `/health/ready` and `/health/live` do not wake it. Active streams and leases prevent eviction. |
+| `BRIDGE_WAKE_IDLE_MS` | `1800000` (30m) | Evicts idle 1MCP after inactivity (`0` disables idle eviction and pre-warms 1MCP on proxy startup while keeping `wake-proxy` policy and telemetry active); `/health/ready` and `/health/live` do not wake a sleeping backend. Active streams and leases prevent eviction. |
 | `MCP_DEV_WORKER_IDLE_MS` | `1800000` (30m) | Evicts the expendable Pi execution worker when idle (`0` disables). Durable `wait` stays in the lightweight facade. |
 | `MCP_DEV_PREWARM_WORKER` | `1` (`personal`/`server`), `0` (`restricted`/`trusted-dev`) | Pre-forks the outer Dev execution worker at startup (still evicts after `MCP_DEV_WORKER_IDLE_MS`; set `0` to keep cold; omitted on the fallback-only inner mirror). |
 | `MCP_LOCAL_INNER_IDLE_MS` | `1800000` (30m) | Evicts each idle `DirectLocalServerPool` stdio server independently (`0` disables). Unscoped `tool_list` wakes nothing. |

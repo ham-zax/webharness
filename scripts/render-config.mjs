@@ -447,7 +447,7 @@ export async function renderConfig(options) {
   };
   const backendPort = integerSetting('BRIDGE_BACKEND_PORT', coldStart === '1' ? oneMcpPort + 10 : oneMcpPort, 1, 65535);
   if (coldStart === '1' && backendPort === oneMcpPort) throw new Error('BRIDGE_BACKEND_PORT must differ from MCP_ONE_MCP_PORT when cold start is enabled');
-  const wakeIdleMs = integerSetting('BRIDGE_WAKE_IDLE_MS', 1800000, 1, 2147483647);
+  const wakeIdleMs = integerSetting('BRIDGE_WAKE_IDLE_MS', 1800000, 0, 2147483647);
   const localIdleMs = integerSetting('MCP_LOCAL_INNER_IDLE_MS', 1800000, 0, 2147483647);
   const devIdleMs = integerSetting('MCP_DEV_WORKER_IDLE_MS', 1800000, 0, 2147483647);
   const defaultPrewarmWorker = isLocal ? '1' : '0';
