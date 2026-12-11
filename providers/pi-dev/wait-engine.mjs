@@ -7,6 +7,7 @@ export const MAX_HOLD_SECONDS = 45;
 export const MIN_POLL_MS = 250;
 export const WAIT_LOCK_ACQUIRE_MS = 250;
 export const COMPLETED_RETENTION_MS = 24 * 60 * 60 * 1000;
+export const PENDING_PROGRESS_TIMEOUT_MS = 1500;
 
 const TERMINAL_STATUSES = new Set(['matched', 'timeout', 'cancelled', 'failed']);
 
@@ -38,12 +39,14 @@ function sourceResultStatus(value) {
   return ['pending', 'matched', 'failed'].includes(value) ? value : null;
 }
 
-function publicResult(record) {
+function publicResult(record, { elapsedMs, progress } = {}) {
   const result = {
     status: record.status,
     name: record.name,
   };
   if (record.deadlineAtMs !== undefined) result.deadlineAtMs = record.deadlineAtMs;
+  if (record.status === 'pending' && Number.isFinite(elapsedMs)) result.elapsedMs = elapsedMs;
+  if (record.status === 'pending' && progress !== undefined) result.progress = progress;
   if (record.evidence !== undefined) result.evidence = record.evidence;
   if (record.code !== undefined) result.code = record.code;
   if (record.details !== undefined) result.details = record.details;
@@ -106,6 +109,7 @@ export class WaitEngine {
     } else {
       next.status = result.status;
       next.completedAtMs = nowMs;
+      delete next.progressState;
       if (result.evidence !== undefined) next.evidence = result.evidence;
       else delete next.evidence;
       if (result.code !== undefined) next.code = result.code;
@@ -202,6 +206,58 @@ export class WaitEngine {
     if (nowMs >= record.deadlineAtMs) return this.persistTimeout(record);
     if (callDeadlineAtMs !== null && nowMs >= callDeadlineAtMs) return record;
     return this.store.write(next);
+  }
+
+  async finishPending(record, source, signal, { allowAbortThrow = true } = {}) {
+    let progress;
+    if (!signal?.aborted && typeof source?.pendingProgress === 'function') {
+      const remainingWaitMs = Math.max(0, record.deadlineAtMs - this.now());
+      const budgetMs = Math.min(PENDING_PROGRESS_TIMEOUT_MS, remainingWaitMs);
+      if (budgetMs > 0) {
+        const controller = new AbortController();
+        const onCallerAbort = () => controller.abort();
+        signal?.addEventListener('abort', onCallerAbort, { once: true });
+        const timer = setTimeout(() => controller.abort(), budgetMs);
+        try {
+          const snapshot = await source.pendingProgress(record, controller.signal);
+          if (snapshot && typeof snapshot === 'object') {
+            if (
+              snapshot.progressState !== undefined
+              && !signal?.aborted
+              && this.now() < record.deadlineAtMs
+              && JSON.stringify(snapshot.progressState) !== JSON.stringify(record.progressState)
+            ) {
+              record = await this.store.write({
+                ...record,
+                progressState: snapshot.progressState,
+              });
+            }
+            const cleaned = {};
+            if (typeof snapshot.summary === 'string' && snapshot.summary.trim()) {
+              cleaned.summary = snapshot.summary.trim();
+            }
+            if (typeof snapshot.tail === 'string' && snapshot.tail.trim()) {
+              cleaned.tail = snapshot.tail;
+            }
+            if (typeof snapshot.tailLabel === 'string' && snapshot.tailLabel.trim()) {
+              cleaned.tailLabel = snapshot.tailLabel.trim();
+            }
+            if (Object.keys(cleaned).length > 0) progress = cleaned;
+          }
+        } catch {
+          if (allowAbortThrow && signal?.aborted) {
+            throw new WaitError('WAIT_ABORTED', 'wait request was aborted');
+          }
+        } finally {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onCallerAbort);
+        }
+      }
+    }
+    const elapsedMs = Number.isSafeInteger(record.armedAtMs)
+      ? Math.max(0, this.now() - record.armedAtMs)
+      : undefined;
+    return publicResult(record, { elapsedMs, progress });
   }
 
   pollInterval(source, condition) {
@@ -361,11 +417,15 @@ export class WaitEngine {
               return publicResult(record);
             }
             if (persistence.postResultBoundary === 'caller' || signal?.aborted) {
-              return publicResult(record);
+              return publicResult(record, {
+                elapsedMs: Number.isSafeInteger(record.armedAtMs)
+                  ? Math.max(0, this.now() - record.armedAtMs)
+                  : undefined,
+              });
             }
             if (persistence.postResultBoundary === 'hold'
                 || (callDeadlineAtMs !== null && this.now() >= callDeadlineAtMs)) {
-              return publicResult(record);
+              return this.finishPending(record, source, signal, { allowAbortThrow: false });
             }
           }
         }
@@ -379,7 +439,9 @@ export class WaitEngine {
         record = await this.persistTimeout(record);
         return publicResult(record);
       }
-      if (callDeadlineAtMs !== null && this.now() >= callDeadlineAtMs) return publicResult(record);
+      if (callDeadlineAtMs !== null && this.now() >= callDeadlineAtMs) {
+        return this.finishPending(record, source, signal);
+      }
 
       const pollMs = this.pollInterval(source, record.condition);
       while (true) {
@@ -389,7 +451,9 @@ export class WaitEngine {
           record = await this.persistTimeout(record);
           return publicResult(record);
         }
-        if (callDeadlineAtMs !== null && nowMs >= callDeadlineAtMs) return publicResult(record);
+        if (callDeadlineAtMs !== null && nowMs >= callDeadlineAtMs) {
+          return this.finishPending(record, source, signal);
+        }
 
         const operation = await this.runSourceOperation(
           (operationSignal) => source.check(record, operationSignal),
@@ -403,17 +467,19 @@ export class WaitEngine {
           record = await this.persistTimeout(record);
           return publicResult(record);
         }
-        if (operation.boundary === 'hold') return publicResult(record);
+        if (operation.boundary === 'hold') {
+          return this.finishPending(record, source, signal);
+        }
 
         record = await this.commitSourceResult(record, operation.result, { signal, callDeadlineAtMs });
         if (TERMINAL_STATUSES.has(record.status)) return publicResult(record);
         if (holdSeconds === 0 || (callDeadlineAtMs !== null && this.now() >= callDeadlineAtMs)) {
-          return publicResult(record);
+          return this.finishPending(record, source, signal);
         }
 
         const remainingCall = callDeadlineAtMs - this.now();
         const remainingWait = record.deadlineAtMs - this.now();
-        if (remainingCall <= 0) return publicResult(record);
+        if (remainingCall <= 0) return this.finishPending(record, source, signal);
         if (remainingWait <= 0) continue;
         try {
           await this.sleep(Math.min(pollMs, remainingCall, remainingWait), signal);

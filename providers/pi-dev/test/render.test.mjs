@@ -8,6 +8,7 @@ import {
   renderEditText,
   renderFileOpsPartial,
   renderFileOpsText,
+  renderImportFileText,
   renderWriteText,
 } from '../render.mjs';
 
@@ -183,4 +184,15 @@ test('elapsed time is compact for both fast and slow commands', () => {
     'boom\n[exit 2 · 9.0s]'
   );
   assert.equal(renderBashText(record({ output: 'x', duration_ms: undefined })), 'x\n[exit 0]');
+});
+
+test('import_file renderer includes destination host when present', () => {
+  assert.equal(
+    renderImportFileText({ path: '/tmp/a.bin', host: 'arm', size: 42, sha256: 'sha256:abc' }),
+    'Imported /tmp/a.bin\nhost: arm\nsize: 42 bytes\nsha256: sha256:abc',
+  );
+  assert.equal(
+    renderImportFileText({ path: '/tmp/b.bin', size: 7, sha256: 'sha256:def' }),
+    'Imported /tmp/b.bin\nsize: 7 bytes\nsha256: sha256:def',
+  );
 });

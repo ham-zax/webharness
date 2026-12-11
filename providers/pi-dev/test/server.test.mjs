@@ -334,7 +334,7 @@ test('trusted-dev exposes structured exec alongside Bash and minimal schemas', a
     assert.match(bash.description, /use dev\/exec for literal argv/i);
     assert.deepEqual(Object.keys(bash.inputSchema.properties).sort(), ['command', 'cwd', 'detach', 'timeout_seconds']);
     const read = listed.tools.find(x => x.name === 'read');
-    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['limit', 'mode', 'offset', 'path', 'tail', 'targets']);
+    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['limit', 'mode', 'offset', 'path', 'rev', 'symbol', 'tail', 'targets']);
     const edit = listed.tools.find(x => x.name === 'edit');
     assertEditV2Schema(edit);
     assert.match(edit.inputSchema.properties.targets.items.properties.path.description, /workspace root/i);
@@ -620,12 +620,14 @@ test('personal wait create, idempotent retry, resume, and cancel stay concise na
     };
     const created = await client.callTool({ name: 'wait', arguments: createArgs });
     const createdText = textOf(created);
-    assert.match(createdText, /^pending ready-file deadline=/);
-    const deadline = createdText.split('deadline=')[1];
+    assert.match(createdText, /^pending ready-file deadline=\S+ elapsed=\d+s /);
+    const deadline = createdText.match(/deadline=(\S+)/)?.[1];
+    assert.ok(deadline);
 
     const retried = await client.callTool({ name: 'wait', arguments: createArgs });
-    assert.equal(textOf(retried), createdText);
-    assert.equal(textOf(retried).split('deadline=')[1], deadline);
+    const retriedText = textOf(retried);
+    assert.match(retriedText, /^pending ready-file deadline=\S+ elapsed=\d+s /);
+    assert.equal(retriedText.match(/deadline=(\S+)/)?.[1], deadline);
 
     await fs.writeFile(path.join(defaultCwd, 'ready.flag'), 'ready\n');
     const matched = await client.callTool({ name: 'wait', arguments: { name: 'ready-file', hold_seconds: 0 } });
@@ -1645,5 +1647,110 @@ test('real dev/bash emits server-owned command-outcome _meta for promoted and fa
       _meta: { 'webharness/rpc-budget-ms': 5_000 },
     });
     assert.equal(promotedRes._meta?.['webharness/command-outcome'], 'promoted');
+  });
+});
+
+test('import_file tool description names the configured host (ARM vs WSL vs custom)', async () => {
+  const { env: armEnv } = await userFixture();
+  armEnv.MCP_PUSH_HOST_ID = 'arm';
+  await withClient(armEnv, async client => {
+    const listed = await client.listTools();
+    const imp = listed.tools.find(t => t.name === 'import_file');
+    assert.match(imp.description, /into the ARM host \(arm\) filesystem/);
+    assert.doesNotMatch(imp.description, /WSL filesystem/);
+  });
+
+  const { env: wslEnv } = await userFixture();
+  wslEnv.MCP_PUSH_HOST_ID = 'wsl';
+  await withClient(wslEnv, async client => {
+    const listed = await client.listTools();
+    const imp = listed.tools.find(t => t.name === 'import_file');
+    assert.match(imp.description, /into the WSL host \(wsl\) filesystem/);
+  });
+
+  const { env: serverProfileEnv } = await userFixture();
+  delete serverProfileEnv.MCP_PUSH_HOST_ID;
+  serverProfileEnv.MCP_BRIDGE_PROFILE = 'server';
+  await withClient(serverProfileEnv, async client => {
+    const listed = await client.listTools();
+    const imp = listed.tools.find(t => t.name === 'import_file');
+    assert.match(imp.description, /into the ARM host \(arm\) filesystem/);
+  });
+});
+
+test('pending wait over MCP renders elapsed time and incremental companion-log output across resumes', async () => {
+  const { defaultCwd, env } = await userFixture();
+  const logPath = path.join(defaultCwd, 'eval.log');
+  await fs.writeFile(logPath, '1/6 done\n2/6 done\n');
+  await withClient(env, async client => {
+    const first = textOf(await client.callTool({
+      name: 'wait',
+      arguments: {
+        name: 'eval-progress',
+        condition: { kind: 'file_exists', path: 'eval.exit', companion_log_path: 'eval.log' },
+        hold_seconds: 0,
+      },
+    }));
+    assert.match(first, /^pending eval-progress deadline=\S+ elapsed=\d+s resume_required=true /);
+    assert.match(first, /\n--- progress ---\n1\/6 done\n2\/6 done$/);
+
+    await fs.appendFile(logPath, '3/6 done\n');
+    const second = textOf(await client.callTool({
+      name: 'wait',
+      arguments: { name: 'eval-progress', hold_seconds: 0 },
+    }));
+    assert.match(second, /^pending eval-progress deadline=\S+ elapsed=\d+s resume_required=true /);
+    assert.match(second, /\n--- new output ---\n3\/6 done$/);
+    assert.doesNotMatch(second, /1\/6 done/);
+
+    const third = textOf(await client.callTool({
+      name: 'wait',
+      arguments: { name: 'eval-progress', hold_seconds: 0 },
+    }));
+    assert.match(third, /log=unchanged/);
+    assert.doesNotMatch(third, /--- (progress|new output) ---/);
+  });
+});
+
+test('read supports pinned Git rev and symbol lookup over MCP', async () => {
+  const { defaultCwd, env } = await userFixture();
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test Author',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test Author',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  };
+  const { execFileSync } = await import('node:child_process');
+  const git = args => execFileSync('git', args, { cwd: defaultCwd, encoding: 'utf8', env: gitEnv }).trim();
+  git(['init', '-q']);
+  await fs.mkdir(path.join(defaultCwd, 'src'), { recursive: true });
+  await fs.writeFile(path.join(defaultCwd, 'src/state.mjs'), [
+    'const TAG = "v1";',
+    'export function setViewState(s, p) {',
+    '  return { ...s, ...p, tag: TAG };',
+    '}',
+    '',
+  ].join('\n'));
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'v1']);
+  const rev1 = git(['rev-parse', 'HEAD']);
+  const short1 = rev1.slice(0, 7);
+  await fs.writeFile(path.join(defaultCwd, 'src/state.mjs'), 'export function setViewState() { return "v2"; }\n');
+  git(['add', '.']);
+  git(['commit', '-q', '-m', 'v2']);
+
+  await withClient(env, async client => {
+    const res = await client.callTool({
+      name: 'read',
+      arguments: { path: defaultCwd, rev: short1, symbol: 'setViewState' },
+    });
+    assert.equal(res.isError, undefined);
+    assert.equal(textOf(res), [
+      `[symbol setViewState · src/state.mjs @ ${rev1} · lines 2-4 of 5]`,
+      'L2: export function setViewState(s, p) {',
+      'L3:   return { ...s, ...p, tag: TAG };',
+      'L4: }',
+    ].join('\n'));
   });
 });

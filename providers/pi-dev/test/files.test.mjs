@@ -1192,7 +1192,7 @@ test('read accepts targets and rejects both or neither path and targets', async 
     targets: [{ path: 'a.txt', limit: 1 }, { path: 'b.txt' }]
   })).content[0].text;
   assert.match(text, /^=== a\.txt ===\none\n/);
-  assert.match(text, /\n=== b\.txt ===\nthree\n$/);
+  assert.match(text, /\n=== b\.txt ===\nthree\n\n\n\[continue\]\na\.txt · lines 1-1 of 3 · next offset=2$/);
   assert.doesNotMatch(text, /two/);
 
   const outlineBatch = (await runRead({
@@ -1278,7 +1278,7 @@ test('batch reads isolate runtime errors and keep complete sections within the b
   const content = 'é'.repeat(8192);
   await fs.writeFile(path.join(workspaceRoot, 'large.txt'), content);
   const capped = (await runRead({ workspaceRoot, targets: [{ path: 'large.txt' }, { path: 'large.txt' }] })).content[0].text;
-  assert.equal(capped, `=== large.txt ===\n${content}\n\n[batch read truncated at 32768 bytes; next targets index: 1 (0-based)]`);
+  assert.equal(capped, `=== large.txt ===\n${content}\n\n[batch read truncated at 32768 bytes; next targets index: 1 (0-based) · large.txt]`);
   assert.ok(Buffer.byteLength(capped) <= 32768);
 });
 
@@ -1430,4 +1430,44 @@ test('non-unique exact and tolerant edit errors report up to 5 line ranges and d
       return true;
     },
   );
+});
+
+test('multi-file read emits compact per-file continuation summary only when truncated and respects batch cap', async t => {
+  const workspaceRoot = await tempDir('pi-read-continue-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  await fs.writeFile(path.join(workspaceRoot, 'cell-c.mjs'), Array.from({ length: 10 }, (_, i) => `line ${i + 1}`).join('\n'));
+  await fs.writeFile(path.join(workspaceRoot, 'complete.mjs'), 'alpha\nbeta\n');
+  await fs.writeFile(path.join(workspaceRoot, 'runner.mjs'), Array.from({ length: 20 }, (_, i) => `step ${i + 1}`).join('\n'));
+
+  const completeOnly = (await runRead({
+    workspaceRoot,
+    targets: [{ path: 'complete.mjs' }, { path: 'cell-c.mjs', offset: 1, limit: 10 }],
+  })).content[0].text;
+  assert.doesNotMatch(completeOnly, /\[continue\]/);
+
+  const mixed = (await runRead({
+    workspaceRoot,
+    targets: [
+      { path: 'cell-c.mjs', offset: 3, limit: 4 },
+      { path: 'complete.mjs' },
+      { path: 'runner.mjs', offset: 5, limit: 3 },
+    ],
+  })).content[0].text;
+  assert.match(mixed, /\[truncated · \d+ bytes total · lines 3-6 of 10; use offset=7 to continue\.\]/);
+  assert.match(mixed, /\[truncated · \d+ bytes total · lines 5-7 of 20; use offset=8 to continue\.\]/);
+  assert.match(mixed, /\n\n\[continue\]\ncell-c\.mjs · lines 3-6 of 10 · next offset=7\nrunner\.mjs · lines 5-7 of 20 · next offset=8$/);
+  assert.doesNotMatch(mixed, /complete\.mjs ·/);
+
+  // Verify the byte cap holds even when a truncated section plus batch-cap omitted list share the footer.
+  const hugeLines = Array.from({ length: 400 }, (_, i) => `${i + 1}:${'x'.repeat(60)}`).join('\n');
+  await fs.writeFile(path.join(workspaceRoot, 'big-a.txt'), hugeLines);
+  await fs.writeFile(path.join(workspaceRoot, 'big-b.txt'), hugeLines);
+  await fs.writeFile(path.join(workspaceRoot, 'big-c.txt'), hugeLines);
+  const capped = (await runRead({
+    workspaceRoot,
+    targets: [{ path: 'big-a.txt' }, { path: 'big-b.txt' }, { path: 'big-c.txt' }],
+  })).content[0].text;
+  assert.ok(Buffer.byteLength(capped) <= 32768);
+  assert.match(capped, /\[continue\]\nbig-a\.txt · lines 1-\d+ of 400 · next offset=\d+/);
+  assert.match(capped, /\[batch read truncated at 32768 bytes; next targets index: 1 \(0-based\) · big-b\.txt, big-c\.txt\]$/);
 });

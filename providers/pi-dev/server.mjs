@@ -343,9 +343,39 @@ async function invokeWait(fn) {
   }
 }
 
+function resolveHostIdSafe(env = process.env) {
+  try {
+    return resolvePushHostId(env);
+  } catch {
+    const profile = typeof env?.MCP_BRIDGE_PROFILE === 'string'
+      ? env.MCP_BRIDGE_PROFILE.trim().toLowerCase()
+      : '';
+    if (profile === 'server') return 'arm';
+    if (profile === 'personal') return 'wsl';
+    return process.arch === 'arm64' ? 'arm' : 'wsl';
+  }
+}
+
+function importDestinationLabel(hostId) {
+  if (hostId === 'wsl') return 'WSL host (wsl)';
+  if (hostId === 'arm') return 'ARM host (arm)';
+  return `${hostId} host`;
+}
+
+const hostId = resolveHostIdSafe(process.env);
+
 function renderWaitResult(result) {
   if (result.status === 'pending') {
-    return `pending ${result.name} deadline=${new Date(result.deadlineAtMs).toISOString()} resume_required=true no_model_push=true poll_again_with=name-only wait`;
+    const elapsed = Number.isFinite(result.elapsedMs)
+      ? ` elapsed=${Math.floor(Math.max(0, result.elapsedMs) / 1000)}s`
+      : '';
+    const summary = result.progress?.summary ? ` ${result.progress.summary}` : '';
+    const header = `pending ${result.name} deadline=${new Date(result.deadlineAtMs).toISOString()}${elapsed}${summary} resume_required=true no_model_push=true poll_again_with=name-only wait`;
+    if (result.progress?.tail) {
+      const label = result.progress.tailLabel ?? 'progress';
+      return `${header}\n--- ${label} ---\n${result.progress.tail}`;
+    }
+    return header;
   }
   if (result.status === 'matched') {
     return `matched ${result.name}${result.evidence === undefined ? '' : ` ${String(result.evidence)}`}`;
@@ -360,19 +390,28 @@ const readTail = z.number({ error: 'INVALID_ARGUMENT: read tail must be a positi
   .min(1, { error: 'INVALID_ARGUMENT: read tail must be a positive integer' })
   .optional();
 
+const readRev = z.string().min(1).max(256).optional()
+  .describe('Optional single Git commit or ref to read read-only instead of the working tree (e.g. "12c2eb6" or "HEAD~1")');
+const readSymbol = z.string().min(1).max(128).optional()
+  .describe('Optional identifier to locate and read its definition with 1-based line numbers (accepts a file, directory, or repo path; works with or without rev)');
+
 registerTool('read', {
-  description: 'Read UTF-8 text in pages of at most 16 KiB. offset is a 1-based line and limit is a line count. tail reads the last N lines and cannot be combined with offset, limit, or outline mode. Truncated results give offset guidance. mode "outline" returns compact structural landmarks (L<line>: <symbol>) instead of full lines; targets reads up to 20 files in one call and reports runtime errors per file. A directory path is refused with EISDIR; use list_directory instead.' + (readDefaultLines ? ` In lines mode without limit or tail, at most ${readDefaultLines} lines.` : ''),
+  description: 'Read UTF-8 text in pages of at most 16 KiB. offset is a 1-based line and limit is a line count. tail reads the last N lines and cannot be combined with offset, limit, symbol, or outline mode. Optional rev reads read-only at a pinned Git commit/ref; optional symbol locates and reads a named definition with 1-based line numbers (path may be a file, directory, or repo). Truncated results give offset guidance. mode "outline" returns compact structural landmarks (L<line>: <symbol>) instead of full lines; targets reads up to 20 files in one call and reports runtime errors per file. A directory path without symbol is refused with EISDIR; use list_directory instead.' + (readDefaultLines ? ` In lines mode without limit or tail, at most ${readDefaultLines} lines.` : ''),
   inputSchema: z.object({
     path: modelPath.optional(),
     offset: z.number().int().positive().optional(),
     limit: z.number().int().positive().optional(),
     tail: readTail,
+    rev: readRev,
+    symbol: readSymbol,
     mode: z.enum(['lines', 'outline']).optional().describe('lines (default) returns file text; outline returns structural landmarks only'),
     targets: z.array(z.object({
       path: modelPath,
       offset: z.number().int().positive().optional(),
       limit: z.number().int().positive().optional(),
       tail: readTail,
+      rev: readRev,
+      symbol: readSymbol,
       mode: z.enum(['lines', 'outline']).optional(),
     })).min(1).max(20).optional().describe('Read several files in one call; give either path or targets, not both')
   }),
@@ -389,6 +428,8 @@ registerTool('read', {
     offset: args.offset,
     tail: args.tail,
     limit: args.limit,
+    rev: args.rev,
+    symbol: args.symbol,
     defaultLines: readDefaultLines,
     mode: args.mode,
     targets: args.targets
@@ -488,7 +529,7 @@ registerTool('write', {
 
 if (pathMode === 'user') {
   registerTool('import_file', {
-    description: 'Import one ChatGPT-native attached or generated file into the WSL filesystem. This is create-only: the destination parent must already exist and an existing destination is never overwritten. Use this for binary or external file ingress instead of base64, shell downloads, or invented host paths. The source must be a native ChatGPT file value from a trusted OpenAI file host. Relative destinations resolve from the configured default cwd; absolute paths are accepted.',
+    description: `Import one ChatGPT-native attached or generated file into the ${importDestinationLabel(hostId)} filesystem. This is create-only: the destination parent must already exist and an existing destination is never overwritten. Use this for binary or external file ingress instead of base64, shell downloads, or invented host paths. The source must be a native ChatGPT file value from a trusted OpenAI file host. Relative destinations resolve from the configured default cwd; absolute paths are accepted.`,
     inputSchema: z.object({
       file: z.object({
         download_url: z.string(),
@@ -508,7 +549,7 @@ if (pathMode === 'user') {
       openWorldHint: true,
     },
   }, async (args, extra) => invoke(async () => {
-    const result = await runImportFile({ defaultCwd, ...args, maxBytes: importMaxBytes }, extra.signal);
+    const result = await runImportFile({ defaultCwd, ...args, maxBytes: importMaxBytes, host: hostId }, extra.signal);
     return {
       content: [{ type: 'text', text: renderImportFileText(result) }],
       structuredContent: result,
@@ -538,7 +579,7 @@ if (pathMode === 'user') {
 
   registerTool('wait', {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    description: 'Arm a durable named wait for a condition or timer with name+condition, resume with name only, or cancel. Resume pending waits on a later active model turn. Use pueue_task with task_id or a unique label for the result and bounded log tail. Use terminal_exit or terminal_output for Terminal sessions. timeout_seconds sets the durable deadline (default 300s, max 24h). hold_seconds bounds this invocation (default 10s, max 45s). Terminal-output waits observe only new output without consuming the read cursor.',
+    description: 'Arm a durable named wait for a condition or timer with name+condition, resume with name only, or cancel. Resume pending waits on a later active model turn. Use pueue_task with task_id or a unique label for the result and bounded log tail. Use terminal_exit or terminal_output for Terminal sessions. Pending pueue_task and companion-log waits return elapsed time and new bounded log lines since the previous wait. timeout_seconds sets the durable deadline (default 300s, max 24h). hold_seconds bounds this invocation (default 10s, max 45s). Terminal-output waits observe only new output without consuming the read cursor.',
     inputSchema: waitInputSchema,
   }, async (args, extra) => invokeWait(async () => {
     const result = await waitEngine.run(args, extra.signal, { maxHoldSeconds: extra.maxHoldSeconds });

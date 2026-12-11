@@ -121,7 +121,7 @@ async function writeAll(handle, buffer, position) {
   }
 }
 
-export async function runImportFile({ defaultCwd, file, path: destinationPath, maxBytes }, signal) {
+export async function runImportFile({ defaultCwd, file, path: destinationPath, maxBytes, host }, signal) {
   const reference = normalizedReference(file);
   if (reference.size !== undefined && reference.size > maxBytes) {
     throw importError('IMPORT_FILE_TOO_LARGE', `ChatGPT file exceeds the ${maxBytes}-byte import limit`);
@@ -175,6 +175,7 @@ export async function runImportFile({ defaultCwd, file, path: destinationPath, m
 
     return {
       path: destinationPath,
+      ...(host ? { host } : {}),
       size,
       sha256: `sha256:${hash.digest('hex')}`,
     };

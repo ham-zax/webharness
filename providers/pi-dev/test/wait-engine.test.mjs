@@ -39,6 +39,7 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
   assert.deepEqual(result.details, { pueueResult: 'Failed(2)' });
   assert.deepEqual(calls, [
     ['status', '--json', 'label=build-key'], ['log', '--json', '--lines', '0', '0'],
+    ['log', '--json', '--lines', '1', '0'],
     ['log', '--json', '--lines', '0', '0'], ['log', '--json', '--lines', '1', '0'],
   ]);
   assert.deepEqual(await engine.run({ name: 'build', hold_seconds: 0 }), result);
@@ -878,4 +879,136 @@ test('maxHoldSeconds option clamps explicit hold_seconds up to 45 without throwi
   );
   assert.equal(res.status, 'pending');
   assert.equal(nowMs, 21_000, 'hold_seconds: 45 must clamp to maxHoldSeconds: 20 (20,000ms elapsed)');
+  assert.equal(res.elapsedMs, 20_000);
+});
+
+test('pending pueue_task wait reports elapsed time, live state, and incremental new log lines across resumes', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'wait-engine-pueue-progress-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new WaitStore({ stateDir: path.join(root, 'state') });
+  const createdAt = '2026-12-11T04:00:00Z';
+  const runStart = '2026-12-11T04:00:05Z';
+  let nowMs = Date.parse('2026-12-11T04:00:15Z');
+  let output = 'session 1/6 complete\nsession 2/6 complete\n';
+  const calls = [];
+  const source = new LocalWaitSources({
+    defaultCwd: root,
+    now: () => nowMs,
+    async execFileImpl(_file, args) {
+      calls.push(args);
+      const task = {
+        id: 166,
+        group: 'default',
+        label: 'eval',
+        status: { Running: { start: runStart } },
+        created_at: createdAt,
+      };
+      const linesArg = Number(args[3]);
+      const returned = linesArg === 0 ? '' : output.replace(/\n$/, '').split('\n').slice(-linesArg).join('\n') + '\n';
+      return { stdout: JSON.stringify({ 166: { task, output: returned } }) };
+    },
+  });
+  const engine = new WaitEngine({ store, sources: { pueue_task: source }, now: () => nowMs });
+
+  const first = await engine.run({
+    name: 'eval-run',
+    condition: { kind: 'pueue_task', task_id: 166 },
+    hold_seconds: 0,
+  });
+  assert.equal(first.status, 'pending');
+  assert.equal(first.elapsedMs, 0);
+  assert.equal(first.progress?.summary, 'pueue_task=166 state=running run_elapsed=10s label=eval');
+  assert.equal(first.progress?.tailLabel, 'progress');
+  assert.equal(first.progress?.tail, 'session 1/6 complete\nsession 2/6 complete');
+
+  nowMs += 30_000;
+  output += 'session 3/6 complete\n';
+  const second = await engine.run({ name: 'eval-run', hold_seconds: 0 });
+  assert.equal(second.status, 'pending');
+  assert.equal(second.elapsedMs, 30_000);
+  assert.equal(second.progress?.summary, 'pueue_task=166 state=running run_elapsed=40s label=eval');
+  assert.equal(second.progress?.tailLabel, 'new output');
+  assert.equal(second.progress?.tail, 'session 3/6 complete');
+
+  nowMs += 20_000;
+  const third = await engine.run({ name: 'eval-run', hold_seconds: 0 });
+  assert.equal(third.status, 'pending');
+  assert.equal(third.elapsedMs, 50_000);
+  assert.equal(third.progress?.summary, 'pueue_task=166 state=running run_elapsed=60s label=eval output=unchanged');
+  assert.equal(third.progress?.tail, undefined);
+
+  // Jump past the 15-line pending window so overlap drops to 0.
+  nowMs += 25_000;
+  for (let i = 4; i <= 25; i += 1) output += `step ${i}\n`;
+  const fourth = await engine.run({ name: 'eval-run', hold_seconds: 0 });
+  assert.equal(fourth.status, 'pending');
+  assert.match(fourth.progress?.summary ?? '', /progress_truncated=true$/);
+  assert.equal(fourth.progress?.tailLabel, 'new output');
+  assert.match(fourth.progress?.tail ?? '', /^step 11\n[\s\S]*\nstep 25$/);
+
+  // tail_lines: 0 reports state/elapsed without requesting log output.
+  const quiet = await engine.run({
+    name: 'eval-quiet',
+    condition: { kind: 'pueue_task', task_id: 166, tail_lines: 0 },
+    hold_seconds: 0,
+  });
+  assert.equal(quiet.status, 'pending');
+  assert.equal(quiet.progress?.summary, 'pueue_task=166 state=running run_elapsed=85s label=eval');
+  assert.equal(quiet.progress?.tail, undefined);
+  assert.deepEqual(calls.at(-1), ['log', '--json', '--lines', '0', '166']);
+});
+
+test('pending file_exists with companion_log_path streams incremental log deltas and tolerates progress errors', async (t) => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'wait-engine-companion-progress-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const store = new WaitStore({ stateDir: path.join(root, 'state') });
+  const logPath = path.join(root, 'job.log');
+  const exitPath = path.join(root, 'job.exit');
+  const { writeFile, appendFile } = await import('node:fs/promises');
+  await writeFile(logPath, 'phase 1\n');
+  let nowMs = 10_000;
+  const source = new LocalWaitSources({ defaultCwd: root, now: () => nowMs });
+  const engine = new WaitEngine({ store, sources: { file_exists: source }, now: () => nowMs });
+
+  const first = await engine.run({
+    name: 'job-1',
+    condition: { kind: 'file_exists', path: exitPath, companion_log_path: logPath },
+    hold_seconds: 0,
+  });
+  assert.equal(first.status, 'pending');
+  assert.equal(first.progress?.tailLabel, 'progress');
+  assert.equal(first.progress?.tail, 'phase 1');
+
+  nowMs += 5_000;
+  const quiet = await engine.run({ name: 'job-1', hold_seconds: 0 });
+  assert.equal(quiet.status, 'pending');
+  assert.equal(quiet.elapsedMs, 5_000);
+  assert.equal(quiet.progress?.summary, 'log=unchanged');
+  assert.equal(quiet.progress?.tail, undefined);
+
+  nowMs += 5_000;
+  await appendFile(logPath, 'phase 2\nphase 3\n');
+  const second = await engine.run({ name: 'job-1', hold_seconds: 0 });
+  assert.equal(second.status, 'pending');
+  assert.equal(second.elapsedMs, 10_000);
+  assert.equal(second.progress?.tailLabel, 'new output');
+  assert.equal(second.progress?.tail, 'phase 2\nphase 3');
+
+  // Best-effort: a throwing pendingProgress hook must never fail a valid pending wait.
+  const flakyEngine = new WaitEngine({
+    store,
+    sources: {
+      fake: {
+        pollIntervalMs: 250,
+        async arm() { return { status: 'pending', baseline: { ok: true } }; },
+        async check(r) { return { status: 'pending', baseline: r.baseline }; },
+        async pendingProgress() { throw new Error('transient probe error'); },
+      },
+    },
+    now: () => nowMs,
+  });
+  const pending = await flakyEngine.run({ name: 'flaky-progress', condition: { kind: 'fake' }, hold_seconds: 0 });
+  assert.equal(pending.status, 'pending');
+  assert.equal(pending.elapsedMs, 0);
+  assert.equal(pending.progress, undefined);
 });

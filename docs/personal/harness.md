@@ -38,18 +38,18 @@ For clients without native MCP, use [non-native-ai-mcp-python.md](non-native-ai-
 
 | Tool | Purpose & key bounds |
 |---|---|
-| `read` | UTF-8 text (default 160 lines, 16 KiB/file), `mode="outline"` for structural landmarks, `targets` for up to 20 files (32 KiB combined). Expands `~`. Refuses directories with `EISDIR` -> use `list_directory`. |
+| `read` | UTF-8 text (default 160 lines, 16 KiB/file), `mode="outline"` for structural landmarks, `rev` for read-only pinned Git commits, `symbol` for numbered definition lookup (file/dir/repo, with or without `rev`), and `targets` for up to 20 files (32 KiB combined) with a compact `[continue]` summary. Expands `~`. Refuses directories without `symbol` with `EISDIR` -> use `list_directory`. |
 | `search` | Structured ripgrep (`pattern`, `path`, `globs`, `literal`, `case_sensitive`), smart-case, vendor dirs excluded by default. Default 80 matches (20/file, max 500/200, 32 KiB cap). |
 | `list_directory` | Pinned read-only directory/tree listing (`depth` 1..4, `limit` 200..1000). Lists symlinks without following; skips vendor trees when `depth > 1`. Use instead of `exec ls/find`. |
 | `edit` | Grouped multi-file guarded text replacement: `edit({ targets: [{ path, edits: [{ oldText, newText }] }], diff? })`. Exact match wins; whitespace/Unicode fallback only when 0 exact matches and still unique. Missed anchors return nearest-match snippets. |
 | `write` | Create-only by default (`overwrite: true` replaces atomically with SHA-256 receipt); supports `encoding: "base64"`, `mode`, `mkdir_parents`. |
-| `import_file` | Streams one trusted ChatGPT-native attachment to a create-only WSL path (`MCP_DEV_IMPORT_MAX_BYTES`, default 100 MiB). |
+| `import_file` | Streams one trusted ChatGPT-native attachment to a create-only destination on the connected host (`MCP_DEV_IMPORT_MAX_BYTES`, default 100 MiB) and includes `host` in the receipt. |
 | `file_ops` | Move (same-FS hard-link + unlink, no copy fallback) or delete existing regular files. Rejects final-component symlinks. |
 | `review_changes` | One bounded read-only Git review of the working tree (including untracked files) or commit range via `rev` (e.g. `HEAD~3..HEAD`). Creates no refs or index state. |
 | `exec` | Shell-free `argv[]` execution (short-RPC target <45s). `detach: true` returns `job_id`/`log_path`/`exit_path` for noninteractive background work (stops on bridge restart; use `pueued` or Terminal for restart survival). |
 | `bash` | Short-RPC native Bash only when pipes, redirects, variables, or compound syntax are required. Never run bare `pkill -f <pattern>` (can kill the runner); use `pgrep -f "[p]attern"`. |
 | `run_script` | Sandboxed QuickJS VM (no FS/net/timers) calling Dev tools (max 32 calls, 4x parallel reads, 30s default / 120s max). Reserve for dynamic JS-computed loops; prefer `local_fallback_dispatch(calls:[...], sequential:true)` for static pipelines. |
-| `wait` | Durable named conditions: `terminal_output`, `terminal_exit`, `process_exit`, `tcp_listen`, `file_exists`, `file_changed`, `http_ready`, `systemd_user`, `timer` (`after_seconds` or `at`), and `pueue_task`. Independent cursor from `terminal_read`; `hold_seconds=0` arms without blocking. |
+| `wait` | Durable named conditions: `terminal_output`, `terminal_exit`, `process_exit`, `tcp_listen`, `file_exists`, `file_changed`, `http_ready`, `systemd_user`, `timer` (`after_seconds` or `at`), and `pueue_task`. Pending `pueue_task` and companion-log waits return elapsed time and incremental bounded log lines since the previous wait. Independent cursor from `terminal_read`; `hold_seconds=0` arms without blocking. |
 
 Built-in Dev initialization instructions always enforce: search with `search`, outline large files with `read(mode="outline")`, discover names with `list_directory`, treat `ENOENT`/`EISDIR`/`ENOTDIR` as routing signals, and never conclude filesystem access is gone solely because `exec`/`bash` failed.
 

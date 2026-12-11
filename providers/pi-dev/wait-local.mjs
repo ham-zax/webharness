@@ -23,6 +23,8 @@ const SYSTEMD_PROBE_TIMEOUT_MS = 2000;
 const PUEUE_PROBE_TIMEOUT_MS = 2000;
 const DEFAULT_TAIL_LINES = 40;
 const TAIL_MAX_BYTES = 8192;
+const PENDING_TAIL_LINES = 15;
+const PENDING_TAIL_MAX_BYTES = 2048;
 const SHORT_FILE_MAX_BYTES = 128;
 const MAX_TIMER_AFTER_SECONDS = 86399;
 const TIMER_ZONE_RE = /T.*(?:Z|[+-]\d{2}:\d{2})$/i;
@@ -125,6 +127,151 @@ function pueueDuration({ start, end }) {
 function pueueTextField(key, value) {
   if (typeof value !== 'string' || !value.trim()) return '';
   return ` ${key}=${value.replace(/\s+/g, ' ').trim().slice(0, 128)}`;
+}
+
+function pueuePendingState(status, nowMs) {
+  if (typeof status === 'string') return { state: status.toLowerCase(), runElapsed: null };
+  if (status && typeof status === 'object') {
+    if (status.Running && typeof status.Running === 'object') {
+      let runElapsed = null;
+      const start = status.Running.start;
+      if (typeof start === 'string' && TIMER_ZONE_RE.test(start)) {
+        const startMs = Date.parse(start);
+        if (Number.isFinite(startMs) && nowMs >= startMs) {
+          runElapsed = Math.floor((nowMs - startMs) / 1000);
+        }
+      }
+      return { state: 'running', runElapsed };
+    }
+    const [key] = Object.keys(status);
+    if (key) return { state: key.toLowerCase(), runElapsed: null };
+  }
+  return { state: 'unknown', runElapsed: null };
+}
+
+function clipTailUtf8(text, maxBytes) {
+  const buf = Buffer.from(text, 'utf8');
+  if (buf.length <= maxBytes) return text;
+  let start = buf.length - maxBytes;
+  while (start < buf.length && (buf[start] & 0xc0) === 0x80) start += 1;
+  return buf.subarray(start).toString('utf8');
+}
+
+function boundPendingLines(text, maxLines, maxBytes) {
+  if (typeof text !== 'string' || !text.trim() || maxLines <= 0) {
+    return { lines: [], truncated: false };
+  }
+  const logical = text.replace(/\r?\n$/, '').split('\n').map(line => line.replace(/\r$/, ''));
+  const start = Math.max(0, logical.length - maxLines);
+  const window = logical.slice(start);
+  let truncated = start > 0;
+  const selected = [];
+  let bytes = 0;
+  for (let i = window.length - 1; i >= 0; i -= 1) {
+    const line = window[i];
+    const lineBytes = Buffer.byteLength(line, 'utf8') + (selected.length > 0 ? 1 : 0);
+    if (bytes + lineBytes > maxBytes) {
+      if (selected.length === 0) {
+        selected.push(clipTailUtf8(line, maxBytes));
+      }
+      truncated = true;
+      break;
+    }
+    selected.push(line);
+    bytes += lineBytes;
+  }
+  selected.reverse();
+  return { lines: selected, truncated };
+}
+
+function diffPendingLines(prevLines, currentLines, windowTruncated) {
+  if (!Array.isArray(prevLines)) {
+    return {
+      tailLines: currentLines,
+      tailLabel: 'progress',
+      unchanged: false,
+      truncated: windowTruncated,
+    };
+  }
+  if (prevLines.length === currentLines.length && prevLines.every((line, i) => line === currentLines[i])) {
+    return {
+      tailLines: [],
+      tailLabel: null,
+      unchanged: true,
+      truncated: false,
+    };
+  }
+  let overlap = 0;
+  const maxOverlap = Math.min(prevLines.length, currentLines.length);
+  for (let k = maxOverlap; k >= 1; k -= 1) {
+    let matches = true;
+    for (let i = 0; i < k; i += 1) {
+      if (prevLines[prevLines.length - k + i] !== currentLines[i]) {
+        matches = false;
+        break;
+      }
+    }
+    if (matches) {
+      overlap = k;
+      break;
+    }
+  }
+  if (overlap > 0) {
+    const delta = currentLines.slice(overlap);
+    if (delta.length === 0) {
+      return { tailLines: [], tailLabel: null, unchanged: true, truncated: false };
+    }
+    return {
+      tailLines: delta,
+      tailLabel: 'new output',
+      unchanged: false,
+      truncated: windowTruncated,
+    };
+  }
+  return {
+    tailLines: currentLines,
+    tailLabel: 'new output',
+    unchanged: false,
+    truncated: prevLines.length > 0 || windowTruncated,
+  };
+}
+
+async function sampleFileDelta(file, prevOffset, maxBytes, signal) {
+  let handle;
+  try {
+    handle = await fs.open(file, constants.O_RDONLY | constants.O_NONBLOCK);
+    const info = await handle.stat();
+    if (!info.isFile()) return { ok: false, reason: 'not_regular_file' };
+    const startOffset = info.size < prevOffset ? 0 : prevOffset;
+    if (info.size === 0) return { ok: true, empty: true, size: 0 };
+    if (info.size === startOffset) return { ok: true, unchanged: true, size: info.size };
+    const readOffset = Math.max(startOffset, info.size - maxBytes);
+    const buffer = Buffer.alloc(info.size - readOffset);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, readOffset);
+    let start = 0;
+    if (readOffset > startOffset) {
+      while (start < Math.min(3, bytesRead) && (buffer[start] & 0xc0) === 0x80) start += 1;
+    }
+    const sample = buffer.subarray(start, bytesRead);
+    if (sample.includes(0)) return { ok: false, reason: 'binary' };
+    try {
+      const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(sample);
+      return {
+        ok: true,
+        text,
+        size: info.size,
+        clipped: readOffset > startOffset,
+        hadPrior: prevOffset > 0 && info.size >= prevOffset,
+      };
+    } catch {
+      return { ok: false, reason: 'invalid_utf8' };
+    }
+  } catch (error) {
+    return { ok: false, reason: error?.code === 'ENOENT' ? 'missing' : 'read_error' };
+  } finally {
+    await handle?.close().catch(() => {});
+    throwIfAborted(signal);
+  }
 }
 
 export function parseProcStatStartTime(line) {
@@ -657,5 +804,87 @@ export class LocalWaitSources {
     return sameFingerprint(current, baseline.fingerprint)
       ? { status: 'pending', baseline }
       : { status: 'matched', baseline, evidence: `file=${baseline.path} changed` };
+  }
+
+  async pendingProgress(record, signal) {
+    const condition = record?.condition;
+    const baseline = record?.baseline;
+    if (!condition || !baseline || typeof baseline !== 'object') return null;
+    throwIfAborted(signal);
+
+    if (condition.kind === 'pueue_task') {
+      const { taskId, createdAt, label, tailLines = DEFAULT_TAIL_LINES } = baseline;
+      if (!validTaskId(taskId)) return null;
+      const fetchLines = tailLines > 0 ? Math.min(tailLines, PENDING_TAIL_LINES) : 0;
+      const logs = await this.probePueue(
+        ['log', '--json', '--lines', String(fetchLines), String(taskId)],
+        signal,
+      );
+      const entry = logs[String(taskId)];
+      const task = entry?.task;
+      if (!task || typeof task !== 'object' || Array.isArray(task)) return null;
+      if ((createdAt != null && task.created_at !== createdAt)
+          || (label !== undefined && (task.label ?? null) !== label)) {
+        return null;
+      }
+      const { state, runElapsed } = pueuePendingState(task.status, this.now());
+      let summary = `pueue_task=${taskId} state=${state}`
+        + (runElapsed !== null ? ` run_elapsed=${runElapsed}s` : '')
+        + pueueTextField('label', task.label);
+      if (fetchLines === 0 || typeof entry.output !== 'string') {
+        return { summary };
+      }
+      const bounded = boundPendingLines(entry.output, fetchLines, PENDING_TAIL_MAX_BYTES);
+      if (bounded.lines.length === 0) {
+        return { summary };
+      }
+      const prevLines = Array.isArray(record.progressState?.lastTailLines)
+        ? record.progressState.lastTailLines
+        : null;
+      const diff = diffPendingLines(prevLines, bounded.lines, bounded.truncated);
+      const progressState = { lastTailLines: bounded.lines };
+      if (diff.unchanged) {
+        return { summary: `${summary} output=unchanged`, progressState };
+      }
+      if (diff.truncated) summary += ' progress_truncated=true';
+      return {
+        summary,
+        tail: diff.tailLines.join('\n'),
+        tailLabel: diff.tailLabel,
+        progressState,
+      };
+    }
+
+    if (condition.kind === 'file_exists' && baseline.companionLogPath && (baseline.readTailLines ?? 0) > 0) {
+      const prevOffset = Number.isSafeInteger(record.progressState?.lastByteOffset)
+        && record.progressState.lastByteOffset >= 0
+        ? record.progressState.lastByteOffset
+        : 0;
+      const sample = await sampleFileDelta(
+        baseline.companionLogPath,
+        prevOffset,
+        PENDING_TAIL_MAX_BYTES + 4,
+        signal,
+      );
+      if (!sample.ok || sample.empty) return null;
+      const progressState = { lastByteOffset: sample.size };
+      if (sample.unchanged) {
+        return { summary: 'log=unchanged', progressState };
+      }
+      const fetchLines = Math.min(baseline.readTailLines, PENDING_TAIL_LINES);
+      const bounded = boundPendingLines(sample.text, fetchLines, PENDING_TAIL_MAX_BYTES);
+      if (bounded.lines.length === 0) {
+        return { summary: prevOffset > 0 ? 'log=unchanged' : '', progressState };
+      }
+      const truncated = sample.clipped || bounded.truncated;
+      return {
+        summary: truncated ? 'progress_truncated=true' : '',
+        tail: bounded.lines.join('\n'),
+        tailLabel: sample.hadPrior ? 'new output' : 'progress',
+        progressState,
+      };
+    }
+
+    return null;
   }
 }

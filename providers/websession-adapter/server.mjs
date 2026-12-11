@@ -7,11 +7,22 @@ import { OperationCore } from './core.mjs';
 import { compactInstructions, extractExtensionHints, webSessionInstructions, decodeToolName, parseToolName, toolListSnapshot, enhancedSnapshot, parseWait, prefersPlainText, parseBearerToken, parseCapabilityToken, parseClientNonce, parseRequest, parseUniversalRequest, renderBridgeError, renderChunk, renderOperation, toolSignature, upstreamUnavailable } from './protocol.mjs';
 import { isValidWatchId, resolveClaiveStateDir, resolvePushHostId, resolvePushWatchDir } from '../pi-dev/push-watch.mjs';
 import { PushHub } from './push-hub.mjs';
+import { GEMINI_TURN_LOG_MAX_BYTES, parseGeminiTurnEvents, storeGeminiTurnEvents } from './gemini-turn-log.mjs';
+import {
+  GEMINI_TEMP_TURN_LOG_MAX_REQUEST_BYTES,
+  appendTempGeminiTurnEvents,
+  parseTempGeminiTurnEvents,
+} from './gemini-turn-temp-log.mjs';
+import { createTempMetaLogger, extractRequestMeta } from '../../lib/bridge/temp-meta-log.mjs';
 
 const host = process.env.WEBSESSION_ADAPTER_HOST || '127.0.0.1';
 const port = Number.parseInt(process.env.WEBSESSION_ADAPTER_PORT || '3051', 10);
 const stateBase = process.env.XDG_STATE_HOME || join(process.env.HOME || homedir(), '.local', 'state');
-const stateDir = process.env.WEBSESSION_ADAPTER_STATE_DIR || join(stateBase, 'mcp-dev-bridge', 'websession-adapter');
+const bridgeStateDir = process.env.BRIDGE_STATE_DIR || join(stateBase, 'mcp-dev-bridge');
+const stateDir = process.env.WEBSESSION_ADAPTER_STATE_DIR || join(bridgeStateDir, 'websession-adapter');
+const tempMetaLog = createTempMetaLogger({
+  file: join(bridgeStateDir, 'logs', 'temp-websession-meta.jsonl'),
+});
 const evidencePath = join(stateDir, 'probe.jsonl');
 const rotatedEvidencePath = `${evidencePath}.1`;
 const maxEvidenceBytes = Number.parseInt(process.env.WEBSESSION_ADAPTER_MAX_EVIDENCE_BYTES || String(4 * 1024 * 1024), 10);
@@ -1054,6 +1065,64 @@ function pushAuthMode(req) {
   return null;
 }
 
+async function handleGeminiTurnLog(req, res) {
+  const directHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(req.headers.host ?? '');
+  const extension = /^chrome-extension:\/\/[a-p]{32}$/.test(req.headers.origin ?? '');
+  if (!isDirectLoopback(req) || !directHost || !extension || req.headers.forwarded || req.headers['x-forwarded-proto']) {
+    sendJson(res, 403, { ok: false, code: 'local_extension_required' });
+    return;
+  }
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+    sendJson(res, 415, { ok: false, code: 'json_required' });
+    return;
+  }
+  if (Number(req.headers['content-length']) > GEMINI_TURN_LOG_MAX_BYTES) {
+    sendJson(res, 413, { ok: false, code: 'body_too_large' });
+    return;
+  }
+  let entries;
+  try {
+    entries = parseGeminiTurnEvents(JSON.parse(await readBoundedBody(req, GEMINI_TURN_LOG_MAX_BYTES)));
+  } catch {
+    entries = null;
+  }
+  if (!entries) {
+    sendJson(res, 400, { ok: false, code: 'invalid_turn_events' });
+    return;
+  }
+  storeGeminiTurnEvents(join(stateDir, 'gemini-turns.jsonl'), entries);
+  sendJson(res, 200, { ok: true });
+}
+
+async function handleTempGeminiTurnLog(req, res) {
+  const directHost = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/.test(req.headers.host ?? '');
+  const extension = /^chrome-extension:\/\/[a-p]{32}$/.test(req.headers.origin ?? '');
+  if (!isDirectLoopback(req) || !directHost || !extension || req.headers.forwarded || req.headers['x-forwarded-proto']) {
+    sendJson(res, 403, { ok: false, code: 'local_extension_required' });
+    return;
+  }
+  if (req.headers['content-type']?.split(';')[0] !== 'application/json') {
+    sendJson(res, 415, { ok: false, code: 'json_required' });
+    return;
+  }
+  if (Number(req.headers['content-length']) > GEMINI_TEMP_TURN_LOG_MAX_REQUEST_BYTES) {
+    sendJson(res, 413, { ok: false, code: 'body_too_large' });
+    return;
+  }
+  let entries;
+  try {
+    entries = parseTempGeminiTurnEvents(JSON.parse(await readBoundedBody(req, GEMINI_TEMP_TURN_LOG_MAX_REQUEST_BYTES)));
+  } catch {
+    entries = null;
+  }
+  if (!entries) {
+    sendJson(res, 400, { ok: false, code: 'invalid_temp_turn_events' });
+    return;
+  }
+  appendTempGeminiTurnEvents(join(stateDir, 'gemini-turns-temp.jsonl'), entries);
+  sendJson(res, 200, { ok: true });
+}
+
 function handlePushHealth(req, res) {
   const authMode = pushAuthMode(req);
   if (!authMode) {
@@ -1150,6 +1219,30 @@ const server = createServer((req, res) => {
     console.log(`${requestAt} ${req.method} <invalid-url> - UA: ${req.headers['user-agent']}`);
     sendText(res, 400, 'WEBSESSION-PROBE/1\nstate: rejected\ncode: invalid_url');
     return;
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/diagnostics/gemini-turns') {
+    handleGeminiTurnLog(req, res).catch(error => sendFailure(res, error));
+    return;
+  }
+  if (req.method === 'POST' && url.pathname === '/v1/diagnostics/gemini-turns-temp') {
+    handleTempGeminiTurnLog(req, res).catch(error => sendFailure(res, error));
+    return;
+  }
+  if (tempMetaLog.enabled && url.pathname !== '/health/ready') {
+    const startedAt = performance.now();
+    const reqMeta = extractRequestMeta(req);
+    let clientAborted = false;
+    req.once('aborted', () => { clientAborted = true; });
+    res.once('close', () => {
+      if (url.pathname.startsWith('/v1/diagnostics/') && res.statusCode < 400) return;
+      tempMetaLog.log('adapter_http_meta', {
+        ...reqMeta,
+        status: res.statusCode,
+        outcome: res.writableFinished ? 'finished' : 'disconnected',
+        client_aborted: clientAborted || undefined,
+        duration_ms: Math.round(performance.now() - startedAt),
+      });
+    });
   }
   console.log(`${requestAt} ${req.method} ${requestLogPath(url)} - UA: ${req.headers['user-agent']}`);
 
@@ -1358,7 +1451,8 @@ server.listen(port, host, () => {
 
 function shutdown() {
   pushHub.close();
-  server.close(() => {
+  server.close(async () => {
+    await tempMetaLog.flush().catch(() => {});
     operationCore.close();
     process.exit(0);
   });

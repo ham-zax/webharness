@@ -30,7 +30,10 @@ test-fast:
           providers/websession-adapter/test/schema-hint.test.mjs \
           providers/websession-adapter/test/protocol-store.test.mjs \
           providers/websession-adapter/test/instructions.test.mjs \
+          providers/websession-adapter/test/gemini-turn-log.test.mjs \
+          providers/websession-adapter/test/gemini-turn-temp-log.test.mjs \
           providers/websession-adapter/test/push-hub.test.mjs \
+          lib/bridge/test/temp-meta-log.test.mjs \
         ); \
       fi; \
       set +e; \

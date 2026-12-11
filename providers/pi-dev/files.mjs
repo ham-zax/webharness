@@ -18,6 +18,7 @@ import {
 } from './boundary.mjs';
 import { suggestNearestSibling } from './path-hints.mjs';
 import { withMutationPath, withMutationPaths } from './mutation-coordinator.mjs';
+import { readGitFileAtRev, readSymbol, validateSingleRev, validateSymbolName } from './git-symbol-read.mjs';
 
 function normalizeLineEndings(text) {
   return text.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
@@ -465,7 +466,7 @@ function outlineEntries(text) {
   return entries;
 }
 
-function renderOutline({ text, totalBytes, offset = 1, limit }) {
+function renderOutlineDetail({ text, totalBytes, offset = 1, limit, commitHash = null }) {
   const lines = text.split('\n');
   const allEntries = outlineEntries(text);
   let output;
@@ -489,15 +490,27 @@ function renderOutline({ text, totalBytes, offset = 1, limit }) {
 
   const page = truncateHead(output, { maxBytes: OUTLINE_MAX_BYTES });
   if (page.truncated) {
-    return `${page.content}\n\n[outline truncated at ${OUTLINE_MAX_BYTES} bytes; request a smaller limit.]`;
+    return {
+      text: `${page.content}\n\n[outline truncated at ${OUTLINE_MAX_BYTES} bytes; request a smaller limit.]`,
+      continuation: `${commitHash ? `@ ${commitHash} · ` : ''}outline truncated at ${OUTLINE_MAX_BYTES} bytes · request a smaller limit`,
+    };
   }
   const hasMore = allEntries.length === 0
     ? lastLine < lines.length
     : allEntries.some(entry => entry.line > lastLine);
   if (hasMore && limit !== undefined) {
-    return `${page.content}\n\n[outline continues; use offset=${lastLine + 1} for more symbols.]`;
+    const nextOffset = lastLine + 1;
+    const revHint = commitHash ? ` rev="${commitHash}"` : '';
+    return {
+      text: `${page.content}\n\n[outline continues; use offset=${nextOffset}${revHint} for more symbols.]`,
+      continuation: `${commitHash ? `@ ${commitHash} · ` : ''}outline through line ${lastLine} of ${lines.length} · next offset=${nextOffset}`,
+    };
   }
-  return page.content;
+  return { text: page.content, continuation: null };
+}
+
+function renderOutline(args) {
+  return renderOutlineDetail(args).text;
 }
 
 // Compact landmark outline: one 1-based entry per structural line, or a bounded plain
@@ -552,9 +565,22 @@ function decodeReadText(buffer) {
   }
 }
 
-function validateReadPage({ mode, offset, limit, tail }) {
+function validateReadPage({ mode, offset, limit, tail, rev, symbol }) {
   if (mode !== 'lines' && mode !== 'outline') {
     throw new Error('INVALID_ARGUMENT: read mode must be lines or outline');
+  }
+  if (rev !== undefined) validateSingleRev(rev);
+  if (symbol !== undefined) {
+    validateSymbolName(symbol);
+    if (tail !== undefined) {
+      throw new Error('INVALID_ARGUMENT: read cannot combine symbol and tail');
+    }
+    if (offset !== undefined) {
+      throw new Error('INVALID_ARGUMENT: read cannot combine symbol and offset');
+    }
+    if (mode === 'outline') {
+      throw new Error('INVALID_ARGUMENT: read symbol is only supported in lines mode');
+    }
   }
   if (tail === undefined) return;
   if (!Number.isInteger(tail) || tail < 1) {
@@ -571,6 +597,43 @@ function validateReadPage({ mode, offset, limit, tail }) {
   }
 }
 
+function renderTailFromText(raw, size, tail, commitHash = null) {
+  if (size === 0) return { text: '', continuation: null };
+  const rawLines = raw.split('\n');
+  if (raw.endsWith('\n')) rawLines.pop();
+  const first = Math.max(0, rawLines.length - tail);
+  let shown = rawLines.length;
+  let bytes = 0;
+  const lines = [];
+  const budget = commitHash ? READ_PAGE_BYTES - 160 : READ_PAGE_BYTES;
+  for (let i = rawLines.length - 1; i >= first; i -= 1) {
+    const line = i < rawLines.length - 1 || raw.endsWith('\n') ? rawLines[i].replace(/\r$/, '') : rawLines[i];
+    const lineBytes = Buffer.byteLength(line) + (lines.length > 0 ? 1 : 0);
+    if (bytes + lineBytes > budget) break;
+    lines.push(line);
+    bytes += lineBytes;
+    shown = i;
+  }
+  if (!lines.length) {
+    return {
+      text: `[Line ${rawLines.length} exceeds the ${READ_PAGE_BYTES}-byte read limit; ${size} bytes total. Use exec with rg or a structured extractor for this line.]`,
+      continuation: `line ${rawLines.length} exceeds ${READ_PAGE_BYTES}-byte limit`,
+    };
+  }
+  const text = lines.reverse().join('\n');
+  const shownStartLine = shown + 1;
+  const prevStart = Math.max(1, shownStartLine - tail);
+  const prevLimit = shownStartLine - prevStart;
+  const revHint = commitHash ? `, rev="${commitHash}"` : '';
+  const earlier = prevLimit ? `; use offset=${prevStart}, limit=${prevLimit}${revHint} to read earlier lines` : '';
+  return {
+    text: `${text}\n\n[tail · showing lines ${shownStartLine}-${rawLines.length} of ${rawLines.length} (${size} bytes total)${earlier}.]`,
+    continuation: prevLimit
+      ? `${commitHash ? `@ ${commitHash} · ` : ''}tail lines ${shownStartLine}-${rawLines.length} of ${rawLines.length} · earlier offset=${prevStart} limit=${prevLimit}`
+      : null,
+  };
+}
+
 const READ_PAGE_BYTES = 16 * 1024;
 const TAIL_SCAN_BYTES = 256 * 1024;
 const TAIL_CHUNK_BYTES = 64 * 1024;
@@ -581,7 +644,7 @@ async function readTailPage(target, path, tail, signal) {
     const stat = await handle.stat();
     requireRegularReadFile(stat, path);
     const { size } = stat;
-    if (size === 0) return '';
+    if (size === 0) return { text: '', continuation: null };
     const scan = Buffer.alloc(Math.min(size, TAIL_SCAN_BYTES));
     let start = scan.length;
     let newlines = 0;
@@ -629,35 +692,95 @@ async function readTailPage(target, path, tail, signal) {
       const byteStart = size - scan.length + start
         + (shown ? Buffer.byteLength(rawLines.slice(0, shown).join('\n')) + 1 : 0);
       const footer = `[tail · showing last ${lines.length} lines (bytes ${Math.min(byteStart, size)}-${size} of ${size}); file exceeds tail scan window]`;
-      return lines.length ? `${text}
+      return {
+        text: lines.length ? `${text}
 
 ${footer}` : `[Final line exceeds the ${READ_PAGE_BYTES}-byte read limit.]
 
-${footer}`;
+${footer}`,
+        continuation: `tail last ${lines.length} lines (exceeds scan window)`,
+      };
     }
     if (!lines.length) {
-      return `[Line ${rawLines.length} exceeds the ${READ_PAGE_BYTES}-byte read limit; ${size} bytes total. Use exec with rg or a structured extractor for this line.]`;
+      return {
+        text: `[Line ${rawLines.length} exceeds the ${READ_PAGE_BYTES}-byte read limit; ${size} bytes total. Use exec with rg or a structured extractor for this line.]`,
+        continuation: `line ${rawLines.length} exceeds ${READ_PAGE_BYTES}-byte limit`,
+      };
     }
     const shownStartLine = shown + 1;
     const prevStart = Math.max(1, shownStartLine - tail);
     const prevLimit = shownStartLine - prevStart;
     const earlier = prevLimit ? `; use offset=${prevStart}, limit=${prevLimit} to read earlier lines` : '';
-    return `${text}
+    return {
+      text: `${text}
 
-[tail · showing lines ${shownStartLine}-${rawLines.length} of ${rawLines.length} (${size} bytes total)${earlier}.]`;
+[tail · showing lines ${shownStartLine}-${rawLines.length} of ${rawLines.length} (${size} bytes total)${earlier}.]`,
+      continuation: prevLimit
+        ? `tail lines ${shownStartLine}-${rawLines.length} of ${rawLines.length} · earlier offset=${prevStart} limit=${prevLimit}`
+        : null,
+    };
   } finally {
     await handle.close();
   }
 }
 
-async function readOne({ pathMode, defaultCwd, workspaceRoot, path, offset, limit, mode, tail }, signal) {
+async function readOneDetail({ pathMode, defaultCwd, workspaceRoot, path, offset, limit, mode, tail, rev, symbol }, signal) {
   throwIfAborted(signal);
-  const { text, totalBytes, tailText } = await readFilePage({ pathMode, defaultCwd, workspaceRoot, path, tail }, signal);
-  if (tail !== undefined) return { content: [{ type: 'text', text: tailText }] };
-  if (mode === 'outline') {
+  if (symbol !== undefined) {
+    return readSymbol({ pathMode, defaultCwd, workspaceRoot, path, rev, symbol, limit }, signal);
+  }
+  if (rev !== undefined) {
+    const { text, totalBytes, commitHash, repoRelPath } = await readGitFileAtRev({ pathMode, defaultCwd, workspaceRoot, path, rev }, signal);
+    const revHeader = `[rev ${commitHash} · ${repoRelPath}]`;
+    if (tail !== undefined) {
+      const tailed = renderTailFromText(text, totalBytes, tail, commitHash);
+      return {
+        text: tailed.text ? `${revHeader}\n${tailed.text}` : revHeader,
+        continuation: tailed.continuation,
+        commitHash,
+        continuationPath: repoRelPath,
+      };
+    }
+    if (mode === 'outline') {
+      const outlined = renderOutlineDetail({ text, totalBytes, offset: offset ?? 1, limit, commitHash });
+      return {
+        text: `${revHeader}\n${outlined.text}`,
+        continuation: outlined.continuation,
+        commitHash,
+        continuationPath: repoRelPath,
+      };
+    }
+    const lines = text.split('\n');
+    const start = (offset ?? 1) - 1;
+    if (start >= lines.length) {
+      throw new Error(`Offset ${offset} is beyond end of file (${lines.length} lines total)`);
+    }
+    const selected = lines.slice(start, limit === undefined ? undefined : start + limit);
+    const page = truncateHead(selected.join('\n'), { maxBytes: READ_PAGE_BYTES - Buffer.byteLength(revHeader) - 128 });
+    let output = page.content;
+    let continuation = null;
+    if (page.firstLineExceedsLimit) {
+      output = `[Line ${start + 1} exceeds the 16384-byte read limit; ${totalBytes} bytes total. Use exec with rg or a structured extractor for this line.]`;
+      continuation = `line ${start + 1} exceeds ${READ_PAGE_BYTES}-byte limit`;
+    } else if (page.truncated || (limit !== undefined && start + limit < lines.length)) {
+      const shownCount = page.truncated ? page.outputLines : selected.length;
+      const shownStart = start + 1;
+      const shownEnd = Math.max(shownStart, start + shownCount);
+      const nextOffset = start + shownCount + 1;
+      output += `\n\n[truncated · ${totalBytes} bytes total · lines ${shownStart}-${shownEnd} of ${lines.length}; use offset=${nextOffset} rev="${commitHash}" to continue.]`;
+      continuation = `@ ${commitHash} · lines ${shownStart}-${shownEnd} of ${lines.length} · next offset=${nextOffset}`;
+    }
     return {
-      content: [{ type: 'text', text: renderOutline({ text, totalBytes, offset: offset ?? 1, limit }) }]
+      text: output ? `${revHeader}\n${output}` : revHeader,
+      continuation,
+      commitHash,
+      continuationPath: repoRelPath,
     };
+  }
+  const { text, totalBytes, tailText } = await readFilePage({ pathMode, defaultCwd, workspaceRoot, path, tail }, signal);
+  if (tail !== undefined) return tailText;
+  if (mode === 'outline') {
+    return renderOutlineDetail({ text, totalBytes, offset: offset ?? 1, limit });
   }
   const lines = text.split('\n');
   const start = (offset ?? 1) - 1;
@@ -667,13 +790,24 @@ async function readOne({ pathMode, defaultCwd, workspaceRoot, path, offset, limi
   const selected = lines.slice(start, limit === undefined ? undefined : start + limit);
   const page = truncateHead(selected.join('\n'), { maxBytes: 16384 });
   let output = page.content;
+  let continuation = null;
   if (page.firstLineExceedsLimit) {
     output = `[Line ${start + 1} exceeds the 16384-byte read limit; ${totalBytes} bytes total. Use exec with rg or a structured extractor for this line.]`;
+    continuation = `line ${start + 1} exceeds ${READ_PAGE_BYTES}-byte limit`;
   } else if (page.truncated || (limit !== undefined && start + limit < lines.length)) {
-    const nextOffset = start + (page.truncated ? page.outputLines : selected.length) + 1;
-    output += `\n\n[truncated · ${totalBytes} bytes total; use offset=${nextOffset} to continue.]`;
+    const shownCount = page.truncated ? page.outputLines : selected.length;
+    const shownStart = start + 1;
+    const shownEnd = Math.max(shownStart, start + shownCount);
+    const nextOffset = start + shownCount + 1;
+    output += `\n\n[truncated · ${totalBytes} bytes total · lines ${shownStart}-${shownEnd} of ${lines.length}; use offset=${nextOffset} to continue.]`;
+    continuation = `lines ${shownStart}-${shownEnd} of ${lines.length} · next offset=${nextOffset}`;
   }
-  return { content: [{ type: 'text', text: output }] };
+  return { text: output, continuation };
+}
+
+async function readOne(args, signal) {
+  const { text } = await readOneDetail(args, signal);
+  return { content: [{ type: 'text', text }] };
 }
 
 function clipReadBytes(text, maxBytes) {
@@ -684,7 +818,22 @@ function clipReadBytes(text, maxBytes) {
   return buffer.toString('utf8', 0, end) + '...';
 }
 
-async function readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offset, limit, defaultLines, mode, tail }, signal) {
+function buildBatchFooter(continuations, nextIndex, totalTargets, omittedPaths) {
+  const parts = [];
+  if (continuations.length > 0) {
+    const lines = continuations.map(item => `${clipReadBytes(item.path, 160)} · ${item.summary}`);
+    parts.push(`[continue]\n${lines.join('\n')}`);
+  }
+  if (nextIndex < totalTargets) {
+    const preview = omittedPaths.slice(0, 5).map(p => clipReadBytes(p, 80)).join(', ');
+    const more = omittedPaths.length > 5 ? `, +${omittedPaths.length - 5} more` : '';
+    const suffix = preview ? ` · ${preview}${more}` : '';
+    parts.push(`[batch read truncated at ${READ_BATCH_MAX_BYTES} bytes; next targets index: ${nextIndex} (0-based)${suffix}]`);
+  }
+  return parts.length > 0 ? `\n\n${parts.join('\n\n')}` : '';
+}
+
+async function readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offset, limit, defaultLines, mode, tail, rev, symbol }, signal) {
   if (!Array.isArray(targets) || targets.length < 1 || targets.length > READ_TARGETS_MAX) {
     throw new Error(`INVALID_ARGUMENT: read targets must contain from 1 to ${READ_TARGETS_MAX} entries`);
   }
@@ -692,28 +841,42 @@ async function readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offse
     if (!item || typeof item.path !== 'string' || item.path.length === 0) {
       throw new Error(`INVALID_ARGUMENT: read targets[${index}].path must be a non-empty string`);
     }
-    const { path, offset: itemOffset = offset, mode: itemMode = mode, tail: itemTail = tail } = item;
+    const {
+      path,
+      offset: itemOffset = offset,
+      mode: itemMode = mode,
+      tail: itemTail = tail,
+      rev: itemRev = rev,
+      symbol: itemSymbol = symbol,
+    } = item;
     const itemLimit = item.limit ?? limit;
-    validateReadPage({ mode: itemMode, offset: itemOffset, limit: itemLimit, tail: itemTail });
+    validateReadPage({ mode: itemMode, offset: itemOffset, limit: itemLimit, tail: itemTail, rev: itemRev, symbol: itemSymbol });
     return {
       pathMode, defaultCwd, workspaceRoot, path, offset: itemOffset, mode: itemMode, tail: itemTail,
+      rev: itemRev, symbol: itemSymbol,
       limit: itemLimit ?? (itemMode === 'lines' && itemTail === undefined ? defaultLines : undefined),
     };
   });
-  const footer = index => `\n\n[batch read truncated at ${READ_BATCH_MAX_BYTES} bytes; next targets index: ${index} (0-based)]`;
-  const available = READ_BATCH_MAX_BYTES - Buffer.byteLength(footer(requests.length));
   const sections = [];
+  const continuations = [];
   let bytes = 0;
   let includedSuccessCount = 0;
   let index = 0;
   for (; index < requests.length; index += 1) {
     const request = requests[index];
-    const header = `=== ${clipReadBytes(request.path, 192)} ===\n`;
+    const headerLabel = request.rev && !request.symbol
+      ? `${clipReadBytes(request.path, 160)} @ ${clipReadBytes(request.rev, 24)}`
+      : clipReadBytes(request.path, 192);
+    const header = `=== ${headerLabel} ===\n`;
     let section;
+    let continuation = null;
+    let continuationPath = request.path;
     let succeeded = false;
     try {
-      const result = await readOne(request, signal);
-      section = header + result.content[0].text;
+      const result = await readOneDetail(request, signal);
+      section = header + result.text;
+      continuation = result.continuation;
+      if (result.continuationPath) continuationPath = result.continuationPath;
       succeeded = true;
     } catch (error) {
       if (signal?.aborted) throw error;
@@ -721,29 +884,45 @@ async function readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offse
       section = `${header}[error: ${clipReadBytes(message, 512 - Buffer.byteLength(header) - 9)}]`;
     }
     const sectionBytes = Buffer.byteLength(section) + (sections.length > 0 ? 1 : 0);
-    if (bytes + sectionBytes > available) break;
+    const nextContinuations = continuation
+      ? [...continuations, { path: continuationPath, summary: continuation }]
+      : continuations;
+    const nextFooter = buildBatchFooter(
+      nextContinuations,
+      index + 1,
+      requests.length,
+      requests.slice(index + 1).map(r => r.path),
+    );
+    if (bytes + sectionBytes + Buffer.byteLength(nextFooter) > READ_BATCH_MAX_BYTES) break;
     sections.push(section);
+    if (continuation) continuations.push({ path: continuationPath, summary: continuation });
     bytes += sectionBytes;
     if (succeeded) includedSuccessCount += 1;
   }
-  const output = sections.join('\n') + (index < requests.length ? footer(index) : '');
+  const footer = buildBatchFooter(
+    continuations,
+    index,
+    requests.length,
+    requests.slice(index).map(r => r.path),
+  );
+  const output = sections.join('\n') + footer;
   if (includedSuccessCount === 0) throw new Error(output);
   return { content: [{ type: 'text', text: output }] };
 }
 
 export async function runRead({
   pathMode = 'workspace', defaultCwd, workspaceRoot, path, offset, limit, defaultLines,
-  mode = 'lines', tail, targets
+  mode = 'lines', tail, rev, symbol, targets
 }, signal) {
   if ((path === undefined) === (targets === undefined)) {
     throw new Error('INVALID_ARGUMENT: read requires either path or targets, not both');
   }
-  validateReadPage({ mode, offset, limit, tail });
+  validateReadPage({ mode, offset, limit, tail, rev, symbol });
   if (targets !== undefined) {
-    return readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offset, limit, defaultLines, mode, tail }, signal);
+    return readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offset, limit, defaultLines, mode, tail, rev, symbol }, signal);
   }
   const singleLimit = limit ?? (mode === 'lines' && tail === undefined ? defaultLines : undefined);
-  return readOne({ pathMode, defaultCwd, workspaceRoot, path, offset, limit: singleLimit, mode, tail }, signal);
+  return readOne({ pathMode, defaultCwd, workspaceRoot, path, offset, limit: singleLimit, mode, tail, rev, symbol }, signal);
 }
 
 

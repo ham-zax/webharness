@@ -128,7 +128,10 @@ export function renderWriteText(relativePath, { replaced = false, bytes_written,
 }
 
 export function renderImportFileText(result) {
-  return `Imported ${result.path}\nsize: ${result.size} bytes\nsha256: ${result.sha256}`;
+  const lines = [`Imported ${result.path}`];
+  if (result.host) lines.push(`host: ${result.host}`);
+  lines.push(`size: ${result.size} bytes`, `sha256: ${result.sha256}`);
+  return lines.join('\n');
 }
 
 export function renderReviewChangesText(result) {
