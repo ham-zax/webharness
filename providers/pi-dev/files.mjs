@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { currentCall, markMutation } from './call-diagnostics.mjs';
 import { constants } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
@@ -319,6 +319,9 @@ function findOccurrencesInWindow(content, needle, rangeStart, rangeEnd, nonOverl
   return indices;
 }
 
+const EDIT_PREFLIGHT_MAX_ERRORS = 16;
+const EDIT_PREFLIGHT_MAX_CHARS = 8192;
+
 function classifyEdits(content, edits, path, sourceOffsets = null) {
   const tolerantView = tolerantMatchView(content);
   const tolerantContent = tolerantView.content;
@@ -326,21 +329,32 @@ function classifyEdits(content, edits, path, sourceOffsets = null) {
   const tolerantLineStarts = computeLineStarts(tolerantContent);
   const mapSourceOffset = index => sourceOffsets ? sourceOffsets[index] : index;
   const matches = [];
+  const errors = [];
 
   for (let editIndex = 0; editIndex < edits.length; editIndex += 1) {
     const edit = edits[editIndex];
     const oldText = normalizeLineEndings(edit.oldText);
     const newText = normalizeLineEndings(edit.newText);
     const replaceAll = edit.replace_all === true;
-    if (!oldText) throw new Error(`edits[${editIndex}].oldText must not be empty`);
+    if (!oldText) {
+      errors.push(`edits[${editIndex}].oldText must not be empty`);
+      continue;
+    }
 
-    const exactWindow = resolveLineWindow(content, contentLineStarts, edit.start_line, edit.end_line, editIndex);
+    let exactWindow;
+    try {
+      exactWindow = resolveLineWindow(content, contentLineStarts, edit.start_line, edit.end_line, editIndex);
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+      continue;
+    }
     const exactIndices = findOccurrencesInWindow(content, oldText, exactWindow.start, exactWindow.end, replaceAll);
     if (!replaceAll && exactIndices.length > 1) {
       const scopedContent = exactWindow.scoped ? content.slice(exactWindow.start, exactWindow.end) : content;
       const dupes = formatDuplicateLocations(scopedContent, oldText);
       const detail = dupes && !exactWindow.scoped ? `: ${dupes.rangesText})${dupes.suffix}` : ')';
-      throw new Error(`edits[${editIndex}] exact text is not unique${exactWindow.label} (${exactIndices.length} occurrences${detail}`);
+      errors.push(`edits[${editIndex}] exact text is not unique${exactWindow.label} (${exactIndices.length} occurrences${detail}`);
+      continue;
     }
     if (exactIndices.length >= 1) {
       for (const normalizedIndex of exactIndices) {
@@ -356,7 +370,13 @@ function classifyEdits(content, edits, path, sourceOffsets = null) {
     }
 
     const tolerantOldText = normalizeTolerantText(oldText);
-    const tolerantWindow = resolveLineWindow(tolerantContent, tolerantLineStarts, edit.start_line, edit.end_line, editIndex);
+    let tolerantWindow;
+    try {
+      tolerantWindow = resolveLineWindow(tolerantContent, tolerantLineStarts, edit.start_line, edit.end_line, editIndex);
+    } catch (error) {
+      errors.push(error instanceof Error ? error.message : String(error));
+      continue;
+    }
     const tolerantIndices = findOccurrencesInWindow(
       tolerantContent,
       tolerantOldText,
@@ -366,15 +386,17 @@ function classifyEdits(content, edits, path, sourceOffsets = null) {
     );
     if (tolerantIndices.length === 0) {
       const hint = findClosestAnchorSnippet(content, oldText);
-      throw new Error(
+      errors.push(
         `edits[${editIndex}] text was not found${exactWindow.label}, including tolerant normalization${hint ?? ''}`
       );
+      continue;
     }
     if (!replaceAll && tolerantIndices.length > 1) {
       const scopedTolerant = tolerantWindow.scoped ? tolerantContent.slice(tolerantWindow.start, tolerantWindow.end) : tolerantContent;
       const dupes = formatDuplicateLocations(scopedTolerant, tolerantOldText);
       const detail = dupes && !tolerantWindow.scoped ? `: ${dupes.rangesText})${dupes.suffix}` : ')';
-      throw new Error(`edits[${editIndex}] tolerant text is not unique${tolerantWindow.label} (${tolerantIndices.length} occurrences${detail}`);
+      errors.push(`edits[${editIndex}] tolerant text is not unique${tolerantWindow.label} (${tolerantIndices.length} occurrences${detail}`);
+      continue;
     }
     for (const normalizedIndex of tolerantIndices) {
       const normalizedEnd = normalizedIndex + tolerantOldText.length;
@@ -389,12 +411,17 @@ function classifyEdits(content, edits, path, sourceOffsets = null) {
     }
   }
 
+  const reportedPairs = new Set();
   const exact = matches.filter(match => match.kind === 'exact').sort((a, b) => a.index - b.index);
   for (let index = 1; index < exact.length; index += 1) {
     const previous = exact[index - 1];
     const current = exact[index];
     if (previous.index + previous.length > current.index) {
-      throw new Error(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}`);
+      const pairKey = `e:${previous.editIndex}:${current.editIndex}`;
+      if (!reportedPairs.has(pairKey)) {
+        reportedPairs.add(pairKey);
+        errors.push(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}`);
+      }
     }
   }
 
@@ -403,19 +430,54 @@ function classifyEdits(content, edits, path, sourceOffsets = null) {
     const previous = tolerant[index - 1];
     const current = tolerant[index];
     if (previous.index + previous.length > current.index) {
-      throw new Error(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}`);
+      const pairKey = `t:${previous.editIndex}:${current.editIndex}`;
+      if (!reportedPairs.has(pairKey)) {
+        reportedPairs.add(pairKey);
+        errors.push(`edits[${previous.editIndex}] and edits[${current.editIndex}] overlap in ${path}`);
+      }
     }
   }
   for (const exactMatch of exact) {
     for (const tolerantMatch of tolerant) {
       if (exactMatch.lines.start < tolerantMatch.lines.end && tolerantMatch.lines.start < exactMatch.lines.end) {
-        throw new Error(
-          `edits[${exactMatch.editIndex}] and edits[${tolerantMatch.editIndex}] share lines across exact and tolerant matching; merge them into one edit`
-        );
+        const pairKey = `s:${exactMatch.editIndex}:${tolerantMatch.editIndex}`;
+        if (!reportedPairs.has(pairKey)) {
+          reportedPairs.add(pairKey);
+          errors.push(
+            `edits[${exactMatch.editIndex}] and edits[${tolerantMatch.editIndex}] share lines across exact and tolerant matching; merge them into one edit`
+          );
+        }
       }
     }
   }
-  return { exact, tolerant };
+  return { exact, tolerant, errors };
+}
+
+function buildEditPreflightError(failures) {
+  const ordered = [...failures].sort((a, b) => a.targetIndex - b.targetIndex);
+  if (ordered.length === 1) {
+    return ordered[0].rawError ?? new Error(ordered[0].message);
+  }
+  const fileCount = new Set(ordered.map(item => item.path)).size;
+  const header = `EDIT_PREFLIGHT_FAILED (${ordered.length} errors across ${fileCount} ${fileCount === 1 ? 'file' : 'files'}; no files modified):`;
+  const lines = [header];
+  let chars = header.length;
+  let included = 0;
+  for (const item of ordered) {
+    if (included >= EDIT_PREFLIGHT_MAX_ERRORS) break;
+    const entry = `- ${item.path}: ${item.message.replace(/\n/g, '\n  ')}`;
+    if (included > 0 && chars + entry.length + 1 > EDIT_PREFLIGHT_MAX_CHARS) break;
+    lines.push(entry);
+    chars += entry.length + 1;
+    included += 1;
+  }
+  const omitted = ordered.length - included;
+  if (omitted > 0) {
+    lines.push(`... (+${omitted} more preflight ${omitted === 1 ? 'error' : 'errors'} omitted)`);
+  }
+  const error = new Error(lines.join('\n'));
+  error.code = 'EDIT_PREFLIGHT_FAILED';
+  return error;
 }
 
 function applyMatchedEdits(content, matches) {
@@ -1100,33 +1162,61 @@ export async function runEdit({ pathMode = 'workspace', defaultCwd, workspaceRoo
   const requestedTargets = Array.isArray(targets) ? targets : [];
   if (requestedTargets.length === 0) throw new Error('edit targets must contain at least one file');
 
+  const preflightFailures = [];
   const resolved = [];
-  for (const request of requestedTargets) {
-    const canonicalPath = policy.pathMode === 'user'
-      ? await resolveUserPath(policy.root, request.path)
-      : await resolveExistingWorkspacePath(policy.root, request.path);
-    resolved.push({ requestedPath: request.path, canonicalPath, edits: request.edits });
+  const seen = new Set();
+  for (let targetIndex = 0; targetIndex < requestedTargets.length; targetIndex += 1) {
+    throwIfAborted(signal);
+    const request = requestedTargets[targetIndex];
+    let canonicalPath;
+    try {
+      canonicalPath = policy.pathMode === 'user'
+        ? await resolveUserPath(policy.root, request.path)
+        : await resolveExistingWorkspacePath(policy.root, request.path);
+    } catch (error) {
+      const candidateAbs = resolve(policy.root, request.path);
+      let message = modelFacingPathMessage(error, candidateAbs, request.path);
+      if (policy.pathMode === 'workspace' && message.includes(policy.root)) {
+        message = message.split(`${policy.root}${sep}`).join('').split(policy.root).join('.');
+      }
+      preflightFailures.push({ targetIndex, path: request.path, message, rawError: error });
+      continue;
+    }
+    if (seen.has(canonicalPath)) {
+      const message = `duplicate edit target resolves to the same file: ${request.path}`;
+      preflightFailures.push({ targetIndex, path: request.path, message, rawError: new Error(message) });
+      continue;
+    }
+    seen.add(canonicalPath);
+    resolved.push({ targetIndex, requestedPath: request.path, canonicalPath, edits: request.edits });
   }
 
-  const seen = new Set();
-  for (const target of resolved) {
-    if (seen.has(target.canonicalPath)) {
-      throw new Error(`duplicate edit target resolves to the same file: ${target.requestedPath}`);
-    }
-    seen.add(target.canonicalPath);
+  if (resolved.length === 0) {
+    throw buildEditPreflightError(preflightFailures);
   }
 
   return withMutationPaths(resolved.map(target => target.canonicalPath), async () => {
     const plans = [];
     for (const target of resolved) {
-      const stat = await fs.stat(target.canonicalPath);
-      if (!stat.isFile()) throw new Error(`${target.requestedPath} must resolve to a regular file`);
-      const snapshot = await fs.readFile(target.canonicalPath);
-      const rawContent = decodeValidUtf8(snapshot);
+      throwIfAborted(signal);
+      let stat;
+      let snapshot;
+      let rawContent;
       try {
+        stat = await fs.stat(target.canonicalPath);
+        if (!stat.isFile()) throw new Error(`${target.requestedPath} must resolve to a regular file`);
+        snapshot = await fs.readFile(target.canonicalPath);
+        rawContent = decodeValidUtf8(snapshot);
         await fs.access(target.canonicalPath, constants.R_OK | constants.W_OK);
       } catch (error) {
-        throw modelFacingPathError(error, target.canonicalPath, target.requestedPath);
+        if (error?.name === 'AbortError') throw error;
+        preflightFailures.push({
+          targetIndex: target.targetIndex,
+          path: target.requestedPath,
+          message: modelFacingPathMessage(error, target.canonicalPath, target.requestedPath),
+          rawError: modelFacingPathError(error, target.canonicalPath, target.requestedPath),
+        });
+        continue;
       }
       throwIfAborted(signal);
 
@@ -1134,19 +1224,37 @@ export async function runEdit({ pathMode = 'workspace', defaultCwd, workspaceRoo
       const content = bom ? rawContent.slice(1) : rawContent;
       const lineEndingView = normalizedLineEndingView(content);
       const baseContent = lineEndingView.content;
-      let matches;
-      try {
-        matches = classifyEdits(baseContent, target.edits, target.canonicalPath, lineEndingView.sourceOffsets);
-      } catch (error) {
-        throw modelFacingPathError(error, target.canonicalPath, target.requestedPath);
+      const matches = classifyEdits(baseContent, target.edits, target.canonicalPath, lineEndingView.sourceOffsets);
+      if (matches.errors.length > 0) {
+        for (const rawMessage of matches.errors) {
+          preflightFailures.push({
+            targetIndex: target.targetIndex,
+            path: target.requestedPath,
+            message: modelFacingPathMessage(rawMessage, target.canonicalPath, target.requestedPath),
+            rawError: null,
+          });
+        }
+        continue;
       }
 
       const newContent = applyMatchedEdits(content, matches);
 
-      if (newContent === content) throw new Error(`edit produced no changes for ${target.requestedPath}`);
+      if (newContent === content) {
+        preflightFailures.push({
+          targetIndex: target.targetIndex,
+          path: target.requestedPath,
+          message: `edit produced no changes for ${target.requestedPath}`,
+          rawError: null,
+        });
+        continue;
+      }
       const proposed = bom + newContent;
       const diff = generateDiffString(baseContent, normalizeLineEndings(newContent)).diff;
       plans.push({ ...target, identity: { dev: stat.dev, ino: stat.ino }, snapshot, proposed, diff });
+    }
+
+    if (preflightFailures.length > 0) {
+      throw buildEditPreflightError(preflightFailures);
     }
 
     const applied = [];

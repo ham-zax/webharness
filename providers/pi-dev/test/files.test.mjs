@@ -1552,3 +1552,67 @@ test('edit supports replace_all and start_line/end_line scoping while preserving
   );
   assert.equal(await fs.readFile(fileB, 'utf8'), 'const x = 1;\n');
 });
+
+test('edit preflight collects all errors across targets and edits without modifying any file', async t => {
+  const workspaceRoot = await tempDir('pi-edit-preflight-all-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  const fileClean = path.join(workspaceRoot, 'clean.ts');
+  const fileA = path.join(workspaceRoot, 'a.ts');
+  const fileB = path.join(workspaceRoot, 'b.ts');
+  await fs.writeFile(fileClean, 'export const clean = 1;\n');
+  await fs.writeFile(fileA, 'const dup = 1;\nconst dup = 1;\nexport const alpha = 1;\n');
+  await fs.writeFile(fileB, 'export const beta = 2;\n');
+
+  await assert.rejects(
+    () => runEdit({
+      workspaceRoot,
+      targets: [
+        { path: 'clean.ts', edits: [{ oldText: 'clean = 1', newText: 'clean = 2' }] },
+        {
+          path: 'a.ts',
+          edits: [
+            { oldText: 'MISSING_IN_A', newText: 'x' },
+            { oldText: 'const dup = 1;', newText: 'const dup = 2;' },
+          ],
+        },
+        { path: 'missing.ts', edits: [{ oldText: 'anything', newText: 'x' }] },
+        { path: 'b.ts', edits: [{ oldText: 'export const beta = 99;', newText: 'export const beta = 3;' }] },
+      ],
+    }),
+    error => {
+      assert.equal(error.code, 'EDIT_PREFLIGHT_FAILED');
+      assert.match(error.message, /^EDIT_PREFLIGHT_FAILED \(4 errors across 3 files; no files modified\):/);
+      assert.match(error.message, /- a\.ts: edits\[0\] text was not found/);
+      assert.match(error.message, /- a\.ts: edits\[1\] exact text is not unique \(2 occurrences/);
+      assert.match(error.message, /- missing\.ts: /);
+      assert.match(error.message, /- b\.ts: edits\[0\] text was not found/);
+      assert.match(error.message, /Closest match in file/);
+      assert.ok(error.message.indexOf('- a.ts:') < error.message.indexOf('- missing.ts:'));
+      assert.ok(error.message.indexOf('- missing.ts:') < error.message.indexOf('- b.ts:'));
+      assert.doesNotMatch(error.message, new RegExp(workspaceRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+      return true;
+    },
+  );
+  assert.equal(await fs.readFile(fileClean, 'utf8'), 'export const clean = 1;\n');
+  assert.equal(await fs.readFile(fileA, 'utf8'), 'const dup = 1;\nconst dup = 1;\nexport const alpha = 1;\n');
+  assert.equal(await fs.readFile(fileB, 'utf8'), 'export const beta = 2;\n');
+});
+
+test('edit preflight bounds huge multi-error batches cleanly', async t => {
+  const workspaceRoot = await tempDir('pi-edit-preflight-cap-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  const file = path.join(workspaceRoot, 'many.ts');
+  await fs.writeFile(file, 'const keep = true;\n');
+  const edits = Array.from({ length: 25 }, (_, i) => ({ oldText: `MISSING_${i}`, newText: 'x' }));
+
+  await assert.rejects(
+    () => runEdit({ workspaceRoot, targets: [{ path: 'many.ts', edits }] }),
+    error => {
+      assert.equal(error.code, 'EDIT_PREFLIGHT_FAILED');
+      assert.match(error.message, /^EDIT_PREFLIGHT_FAILED \(25 errors across 1 file; no files modified\):/);
+      assert.match(error.message, /\.\.\. \(\+9 more preflight errors omitted\)$/);
+      return true;
+    },
+  );
+  assert.equal(await fs.readFile(file, 'utf8'), 'const keep = true;\n');
+});
