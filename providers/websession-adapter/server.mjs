@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { createServer } from 'node:http';
 import { OperationCore } from './core.mjs';
 import { compactInstructions, extractExtensionHints, webSessionInstructions, decodeToolName, parseToolName, toolListSnapshot, enhancedSnapshot, parseWait, prefersPlainText, parseBearerToken, parseCapabilityToken, parseClientNonce, parseRequest, parseUniversalRequest, renderBridgeError, renderChunk, renderOperation, toolSignature, upstreamUnavailable } from './protocol.mjs';
+import { parseMaxResultBytes, shapeResultForLimit } from './result-spool.mjs';
 import { isValidWatchId, resolveClaiveStateDir, resolvePushHostId, resolvePushWatchDir } from '../pi-dev/push-watch.mjs';
 import { PushHub } from './push-hub.mjs';
 import { GEMINI_TURN_LOG_MAX_BYTES, parseGeminiTurnEvents, storeGeminiTurnEvents } from './gemini-turn-log.mjs';
@@ -484,12 +485,29 @@ async function waitForEnhancedResponse(res, operation, timeoutMs) {
   }
 }
 
-function sendEnhancedOperation(req, res, operation, continuation, statusUrl, confirmation, full) {
+function enhancedMaxResultBytes(req, res) {
+  try {
+    return { maxResultBytes: parseMaxResultBytes(req.headers['x-websession-max-result-bytes']) };
+  } catch {
+    sendJson(res, 400, { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'rejected', code: 'invalid_max_result_bytes' });
+    return undefined;
+  }
+}
+
+function sendEnhancedOperation(req, res, operation, continuation, statusUrl, confirmation, full, maxResultBytes = undefined) {
   if (res.destroyed || res.writableEnded) return;
   const text = prefersPlainText(req.headers.accept);
-  const result = (full || text) && operation.state === 'completed'
+  let result = (full || text || maxResultBytes !== undefined) && operation.state === 'completed'
     ? operationCore.readOperationResult(operation.id, continuation)
     : undefined;
+  if (result !== undefined && maxResultBytes !== undefined) {
+    result = shapeResultForLimit({
+      stateDir,
+      operationId: operation.id,
+      fullResult: result,
+      maxResultBytes,
+    }).text;
+  }
   if (text) sendPlainBody(res, renderOperation(operation, statusUrl, confirmation, result));
   else sendJson(res, 200, enhancedSnapshot(operation, statusUrl, confirmation, result));
 }
@@ -497,6 +515,8 @@ function sendEnhancedOperation(req, res, operation, continuation, statusUrl, con
 async function handleEnhancedCall(req, res, url) {
   const wait = enhancedWait(res, url);
   if (!wait) return;
+  const limit = enhancedMaxResultBytes(req, res);
+  if (!limit) return;
   const authorization = req.headers.authorization || '';
   if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) {
     sendJson(res, 401, { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'rejected', code: 'authorization_required' });
@@ -576,12 +596,14 @@ async function handleEnhancedCall(req, res, url) {
         summary: submitted.confirmation.summary,
       }
     : undefined;
-  sendEnhancedOperation(req, res, operation, submitted.continuationToken, statusUrl, confirmation, wait.timeoutMs !== undefined);
+  sendEnhancedOperation(req, res, operation, submitted.continuationToken, statusUrl, confirmation, wait.timeoutMs !== undefined, limit.maxResultBytes);
 }
 
 async function handleEnhancedBatch(req, res, url) {
   const wait = enhancedWait(res, url);
   if (!wait) return;
+  const limit = enhancedMaxResultBytes(req, res);
+  if (!limit) return;
   const authorization = req.headers.authorization || '';
   if (typeof authorization !== 'string' || !authorization.startsWith('Bearer ')) {
     sendJson(res, 401, { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'rejected', code: 'authorization_required' });
@@ -701,6 +723,16 @@ async function handleEnhancedBatch(req, res, url) {
   const results = resolved.map((op, index) => {
     const continuation = submissions[index].continuationToken;
     const statusUrl = enhancedStatusUrl(base, continuation, op.id);
+    if (limit.maxResultBytes !== undefined && op.state === 'completed') {
+      const fullResult = operationCore.readOperationResult(op.id, continuation);
+      const shaped = shapeResultForLimit({
+        stateDir,
+        operationId: op.id,
+        fullResult,
+        maxResultBytes: limit.maxResultBytes,
+      }).text;
+      return enhancedSnapshot(op, statusUrl, undefined, shaped);
+    }
     return enhancedSnapshot(op, statusUrl);
   });
   sendJson(res, 200, { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'ready', results });
@@ -954,6 +986,8 @@ async function handleEnhancedConfirm(req, res, operationId) {
 async function handleEnhancedStatus(req, res, parts, url) {
   const wait = enhancedWait(res, url);
   if (!wait) return;
+  const limit = enhancedMaxResultBytes(req, res);
+  if (!limit) return;
   const continuation = parseCapabilityToken(parts[2]);
   const operationId = parts[3];
   if (!continuation || !operationId) {
@@ -972,7 +1006,7 @@ async function handleEnhancedStatus(req, res, parts, url) {
     if (!operation) return;
   }
   const base = publicBase(req);
-  sendEnhancedOperation(req, res, operation, continuation, enhancedStatusUrl(base, continuation, operationId), undefined, wait.timeoutMs !== undefined);
+  sendEnhancedOperation(req, res, operation, continuation, enhancedStatusUrl(base, continuation, operationId), undefined, wait.timeoutMs !== undefined, limit.maxResultBytes);
 }
 
 function handleEnhancedChunk(req, res, parts) {

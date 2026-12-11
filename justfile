@@ -29,6 +29,7 @@ test-fast:
         files+=( \
           providers/websession-adapter/test/schema-hint.test.mjs \
           providers/websession-adapter/test/protocol-store.test.mjs \
+          providers/websession-adapter/test/result-spool.test.mjs \
           providers/websession-adapter/test/instructions.test.mjs \
           providers/websession-adapter/test/gemini-turn-log.test.mjs \
           providers/websession-adapter/test/gemini-turn-temp-log.test.mjs \

@@ -1471,3 +1471,84 @@ test('multi-file read emits compact per-file continuation summary only when trun
   assert.match(capped, /\[continue\]\nbig-a\.txt · lines 1-\d+ of 400 · next offset=\d+/);
   assert.match(capped, /\[batch read truncated at 32768 bytes; next targets index: 1 \(0-based\) · big-b\.txt, big-c\.txt\]$/);
 });
+
+test('edit supports replace_all and start_line/end_line scoping while preserving overlap rejection and multi-file atomicity', async t => {
+  const workspaceRoot = await tempDir('pi-edit-scoped-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  const fileA = path.join(workspaceRoot, 'a.ts');
+  const fileB = path.join(workspaceRoot, 'b.ts');
+  await fs.writeFile(fileA, [
+    'const root = DEFAULT_ROOT;',
+    'function one() {',
+    '  const root = DEFAULT_ROOT;',
+    '  return root;',
+    '}',
+    'function two() {',
+    '  const root = DEFAULT_ROOT;',
+    '  return root;',
+    '}',
+  ].join('\n'));
+  await fs.writeFile(fileB, 'const x = 1;\n');
+
+  // Line-scoped single replacement disambiguates duplicate lines without replace_all.
+  await runEdit({
+    workspaceRoot,
+    targets: [{
+      path: 'a.ts',
+      edits: [{ oldText: 'const root = DEFAULT_ROOT;', newText: 'const root = SCOPED_ROOT;', start_line: 6, end_line: 8 }],
+    }],
+  });
+  const afterScoped = await fs.readFile(fileA, 'utf8');
+  assert.equal(afterScoped.split('\n')[0], 'const root = DEFAULT_ROOT;');
+  assert.equal(afterScoped.split('\n')[2], '  const root = DEFAULT_ROOT;');
+  assert.equal(afterScoped.split('\n')[6], '  const root = SCOPED_ROOT;');
+
+  // replace_all updates all remaining matching lines.
+  await runEdit({
+    workspaceRoot,
+    targets: [{
+      path: 'a.ts',
+      edits: [{ oldText: 'DEFAULT_ROOT', newText: 'RUNTIME_ROOT', replace_all: true }],
+    }],
+  });
+  const afterAll = await fs.readFile(fileA, 'utf8');
+  assert.equal(afterAll.includes('DEFAULT_ROOT'), false);
+  assert.equal(afterAll.split('RUNTIME_ROOT').length - 1, 2);
+
+  // Overlap between replace_all and another edit is rejected cleanly.
+  await assert.rejects(
+    runEdit({
+      workspaceRoot,
+      targets: [{
+        path: 'a.ts',
+        edits: [
+          { oldText: 'RUNTIME_ROOT', newText: 'X', replace_all: true },
+          { oldText: 'const root = RUNTIME_ROOT;', newText: 'const root = Y;', start_line: 1, end_line: 2 },
+        ],
+      }],
+    }),
+    /overlap/,
+  );
+
+  // Invalid line bounds are rejected.
+  await assert.rejects(
+    runEdit({
+      workspaceRoot,
+      targets: [{ path: 'a.ts', edits: [{ oldText: 'RUNTIME_ROOT', newText: 'X', start_line: 8, end_line: 3 }] }],
+    }),
+    /start_line \(8\) must be <= end_line \(3\)/,
+  );
+
+  // Atomic multi-file preflight leaves fileB untouched when fileA fails.
+  await assert.rejects(
+    runEdit({
+      workspaceRoot,
+      targets: [
+        { path: 'b.ts', edits: [{ oldText: 'const x = 1;', newText: 'const x = 2;' }] },
+        { path: 'a.ts', edits: [{ oldText: 'DOES_NOT_EXIST', newText: 'Z' }] },
+      ],
+    }),
+    /text was not found/,
+  );
+  assert.equal(await fs.readFile(fileB, 'utf8'), 'const x = 1;\n');
+});

@@ -493,11 +493,17 @@ registerTool('search', {
 
 registerTool('edit', {
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  description: 'Apply unique, disjoint oldText replacements in existing files. Exact oldText always wins; fallback tolerates line endings, trailing whitespace and common Unicode punctuation/spaces. Merge edits sharing a line. Multi-file batches may partially apply; failures report affected paths. Returns +/- counts; diff=true returns diffs.',
+  description: 'Apply disjoint oldText replacements in existing files (unique match by default; pass replace_all=true to replace all occurrences, or start_line/end_line for 1-based inclusive line scoping). Exact oldText always wins; fallback tolerates line endings, trailing whitespace and common Unicode punctuation/spaces. Merge edits sharing a line. Multi-file batches may partially apply; failures report affected paths. Returns +/- counts; diff=true returns diffs.',
   inputSchema: z.object({
     targets: z.array(z.object({
       path: modelPath,
-      edits: z.array(z.object({ oldText: z.string().min(1), newText: z.string() })).min(1)
+      edits: z.array(z.object({
+        oldText: z.string().min(1),
+        newText: z.string(),
+        replace_all: z.boolean().optional().describe('Replace all non-overlapping occurrences of oldText within scope instead of requiring a unique match'),
+        start_line: z.number().int().positive().optional().describe('Optional 1-based inclusive start line scoping where oldText is matched'),
+        end_line: z.number().int().positive().optional().describe('Optional 1-based inclusive end line scoping where oldText is matched'),
+      })).min(1)
     })).min(1),
     diff: z.boolean().optional().describe('Return unified diffs instead of per-file +/- counts')
   })
@@ -639,10 +645,11 @@ if (pathMode === 'user') {
 if (mode === 'unrestricted') {
   registerTool('exec', {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    description: 'Run structured argv with no shell parsing. Arguments are passed literally. Use for short known-duration commands (<15s). Queue long noninteractive work with Pueue when it has a completion point. Start persistent dev servers with terminal/terminal_open. For detached jobs, wait on the exit file with companion_log_path. Output is bounded and truncated output has a retained-file path.',
+    description: 'Run structured argv with no shell parsing. Arguments are passed literally; optional stdin pipes UTF-8 text (up to 1 MiB) without shell quoting. Use for short known-duration commands (<15s). Queue long noninteractive work with Pueue when it has a completion point. Start persistent dev servers with terminal/terminal_open. For detached jobs, wait on the exit file with companion_log_path. Output is bounded and truncated output has a retained-file path.',
   inputSchema: z.object({
       argv: z.array(z.string()).min(1).max(256).describe('Executable name/path followed by literal arguments. Do not add shell quoting around individual elements.'),
       cwd: cwdPath.optional(),
+      stdin: z.string().max(1_048_576).optional().describe('Optional UTF-8 text piped to stdin (at most 1 MiB); not allowed with detach.'),
       timeout_seconds: z.number().positive().max(300, {
         message: `timeout_seconds must be from 1 to 300. This deadline cannot extend the connector window. ${PUEUE_ROUTING} ${TERMINAL_ROUTING}`
       }).optional().describe('Execution deadline: default 30s, max 300s; does not extend the connector window. Not allowed with detach.'),

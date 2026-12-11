@@ -128,6 +128,7 @@ test('temp-websession-meta isolates under WEBSESSION_ADAPTER_STATE_DIR when BRID
     WEBSESSION_ADAPTER_HOST: '127.0.0.1',
     WEBSESSION_ADAPTER_PORT: String(port),
     WEBSESSION_ADAPTER_STATE_DIR: dir,
+    BRIDGE_TEMP_META_LOG: '1',
   };
   delete env.BRIDGE_STATE_DIR;
   delete env.WEBSESSION_ADAPTER_TEMP_META_LOG;

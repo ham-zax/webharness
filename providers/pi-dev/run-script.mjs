@@ -274,14 +274,47 @@ function sliceUtf8Tail(text, maxBytes) {
   return buffer.subarray(start).toString('utf8');
 }
 
+const DEFAULT_SCRIPT_MAX_LINE_BYTES = 1024;
+
+function capSingleScriptLine(line, maxLineBytes) {
+  const lineBytes = Buffer.byteLength(line, 'utf8');
+  if (lineBytes <= maxLineBytes) return line;
+  const headLimit = Math.floor(maxLineBytes * 0.55);
+  const head = sliceUtf8Head(line, headLimit);
+  const headBytes = Buffer.byteLength(head, 'utf8');
+  let omitted = Math.max(0, lineBytes - headBytes);
+  let marker = ` ... [${omitted} bytes omitted] ... `;
+  let tail = '';
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const tailLimit = Math.max(0, maxLineBytes - headBytes - Buffer.byteLength(marker, 'utf8'));
+    tail = sliceUtf8Tail(line, tailLimit);
+    const nextOmitted = Math.max(0, lineBytes - headBytes - Buffer.byteLength(tail, 'utf8'));
+    if (nextOmitted === omitted) break;
+    omitted = nextOmitted;
+    marker = ` ... [${omitted} bytes omitted] ... `;
+  }
+  const combined = head + marker + tail;
+  if (Buffer.byteLength(combined, 'utf8') <= maxLineBytes) return combined;
+  const fallbackLimit = Math.max(0, maxLineBytes - headBytes - Buffer.byteLength(marker, 'utf8'));
+  return head + marker + sliceUtf8Tail(line, fallbackLimit);
+}
+
 export function truncateScriptText(text, maxBytes) {
   const bytes = Buffer.byteLength(text, 'utf8');
   if (bytes <= maxBytes) return { text, bytes, truncated: false };
+  let working = text;
+  if (text.includes('\n')) {
+    const lineLimit = Math.min(DEFAULT_SCRIPT_MAX_LINE_BYTES, Math.max(128, Math.floor(maxBytes / 2)));
+    working = text.split('\n').map(line => capSingleScriptLine(line, lineLimit)).join('\n');
+    if (Buffer.byteLength(working, 'utf8') <= maxBytes) {
+      return { text: working, bytes, truncated: true };
+    }
+  }
   const headBytes = Math.floor(maxBytes / 2);
   const tailBytes = maxBytes - headBytes;
-  const head = sliceUtf8Head(text, headBytes);
-  const tail = sliceUtf8Tail(text, tailBytes);
-  const omitted = bytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8');
+  const head = sliceUtf8Head(working, headBytes);
+  const tail = sliceUtf8Tail(working, tailBytes);
+  const omitted = Math.max(0, bytes - Buffer.byteLength(head, 'utf8') - Buffer.byteLength(tail, 'utf8'));
   return { text: `${head}\n[... ${omitted} bytes omitted ...]\n${tail}`, bytes, truncated: true };
 }
 

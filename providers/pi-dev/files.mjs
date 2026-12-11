@@ -271,56 +271,123 @@ function formatDuplicateLocations(content, needle) {
   return { rangesText: ranges.join(', '), suffix };
 }
 
+function computeLineStarts(content) {
+  const starts = [0];
+  let idx = content.indexOf('\n');
+  while (idx !== -1) {
+    starts.push(idx + 1);
+    idx = content.indexOf('\n', idx + 1);
+  }
+  return starts;
+}
+
+function resolveLineWindow(content, lineStarts, startLine, endLine, editIndex) {
+  const lineCount = lineStarts.length;
+  if (startLine === undefined && endLine === undefined) {
+    return { start: 0, end: content.length, scoped: false, label: '' };
+  }
+  const first = startLine ?? 1;
+  const last = endLine ?? lineCount;
+  if (!Number.isInteger(first) || first < 1) {
+    throw new Error(`edits[${editIndex}].start_line must be a positive integer`);
+  }
+  if (!Number.isInteger(last) || last < 1) {
+    throw new Error(`edits[${editIndex}].end_line must be a positive integer`);
+  }
+  if (first > last) {
+    throw new Error(`edits[${editIndex}] start_line (${first}) must be <= end_line (${last})`);
+  }
+  if (first > lineCount) {
+    throw new Error(`edits[${editIndex}] start_line (${first}) exceeds file length (${lineCount} lines)`);
+  }
+  const clampedLast = Math.min(last, lineCount);
+  const start = lineStarts[first - 1];
+  const end = clampedLast < lineCount ? lineStarts[clampedLast] : content.length;
+  return { start, end, scoped: true, label: ` in L${first}-L${clampedLast}` };
+}
+
+function findOccurrencesInWindow(content, needle, rangeStart, rangeEnd, nonOverlapping) {
+  if (!needle) return [];
+  const indices = [];
+  let from = rangeStart;
+  while (from <= rangeEnd - needle.length) {
+    const index = content.indexOf(needle, from);
+    if (index === -1 || index + needle.length > rangeEnd) break;
+    indices.push(index);
+    from = nonOverlapping ? index + needle.length : index + 1;
+  }
+  return indices;
+}
+
 function classifyEdits(content, edits, path, sourceOffsets = null) {
   const tolerantView = tolerantMatchView(content);
   const tolerantContent = tolerantView.content;
+  const contentLineStarts = computeLineStarts(content);
+  const tolerantLineStarts = computeLineStarts(tolerantContent);
   const mapSourceOffset = index => sourceOffsets ? sourceOffsets[index] : index;
-  const matches = edits.map((edit, editIndex) => {
+  const matches = [];
+
+  for (let editIndex = 0; editIndex < edits.length; editIndex += 1) {
+    const edit = edits[editIndex];
     const oldText = normalizeLineEndings(edit.oldText);
     const newText = normalizeLineEndings(edit.newText);
+    const replaceAll = edit.replace_all === true;
     if (!oldText) throw new Error(`edits[${editIndex}].oldText must not be empty`);
 
-    const exactMatch = occurrenceMatch(content, oldText);
-    if (exactMatch.count > 1) {
-      const dupes = formatDuplicateLocations(content, oldText);
-      const detail = dupes ? `: ${dupes.rangesText})${dupes.suffix}` : ')';
-      throw new Error(`edits[${editIndex}] exact text is not unique (${exactMatch.count} occurrences${detail}`);
+    const exactWindow = resolveLineWindow(content, contentLineStarts, edit.start_line, edit.end_line, editIndex);
+    const exactIndices = findOccurrencesInWindow(content, oldText, exactWindow.start, exactWindow.end, replaceAll);
+    if (!replaceAll && exactIndices.length > 1) {
+      const scopedContent = exactWindow.scoped ? content.slice(exactWindow.start, exactWindow.end) : content;
+      const dupes = formatDuplicateLocations(scopedContent, oldText);
+      const detail = dupes && !exactWindow.scoped ? `: ${dupes.rangesText})${dupes.suffix}` : ')';
+      throw new Error(`edits[${editIndex}] exact text is not unique${exactWindow.label} (${exactIndices.length} occurrences${detail}`);
     }
-    if (exactMatch.count === 1) {
-      const normalizedIndex = exactMatch.index;
-      const normalizedEnd = normalizedIndex + oldText.length;
-      const index = mapSourceOffset(normalizedIndex);
-      const end = mapSourceOffset(normalizedEnd);
-      return {
-        kind: 'exact', editIndex, index, length: end - index, newText,
-        lines: matchedLineRange(content, normalizedIndex, oldText.length)
-      };
+    if (exactIndices.length >= 1) {
+      for (const normalizedIndex of exactIndices) {
+        const normalizedEnd = normalizedIndex + oldText.length;
+        const index = mapSourceOffset(normalizedIndex);
+        const end = mapSourceOffset(normalizedEnd);
+        matches.push({
+          kind: 'exact', editIndex, index, length: end - index, newText,
+          lines: matchedLineRange(content, normalizedIndex, oldText.length)
+        });
+      }
+      continue;
     }
 
     const tolerantOldText = normalizeTolerantText(oldText);
-    const tolerantMatch = occurrenceMatch(tolerantContent, tolerantOldText);
-    if (tolerantMatch.count === 0) {
+    const tolerantWindow = resolveLineWindow(tolerantContent, tolerantLineStarts, edit.start_line, edit.end_line, editIndex);
+    const tolerantIndices = findOccurrencesInWindow(
+      tolerantContent,
+      tolerantOldText,
+      tolerantWindow.start,
+      tolerantWindow.end,
+      replaceAll
+    );
+    if (tolerantIndices.length === 0) {
       const hint = findClosestAnchorSnippet(content, oldText);
       throw new Error(
-        `edits[${editIndex}] text was not found, including tolerant normalization${hint ?? ''}`
+        `edits[${editIndex}] text was not found${exactWindow.label}, including tolerant normalization${hint ?? ''}`
       );
     }
-    if (tolerantMatch.count > 1) {
-      const dupes = formatDuplicateLocations(tolerantContent, tolerantOldText);
-      const detail = dupes ? `: ${dupes.rangesText})${dupes.suffix}` : ')';
-      throw new Error(`edits[${editIndex}] tolerant text is not unique (${tolerantMatch.count} occurrences${detail}`);
+    if (!replaceAll && tolerantIndices.length > 1) {
+      const scopedTolerant = tolerantWindow.scoped ? tolerantContent.slice(tolerantWindow.start, tolerantWindow.end) : tolerantContent;
+      const dupes = formatDuplicateLocations(scopedTolerant, tolerantOldText);
+      const detail = dupes && !tolerantWindow.scoped ? `: ${dupes.rangesText})${dupes.suffix}` : ')';
+      throw new Error(`edits[${editIndex}] tolerant text is not unique${tolerantWindow.label} (${tolerantIndices.length} occurrences${detail}`);
     }
-    const normalizedIndex = tolerantMatch.index;
-    const normalizedEnd = normalizedIndex + tolerantOldText.length;
-    const contentIndex = tolerantView.sourceOffsets[normalizedIndex];
-    const contentEnd = tolerantView.sourceOffsets[normalizedEnd - 1] + 1;
-    const index = mapSourceOffset(contentIndex);
-    const end = mapSourceOffset(contentEnd);
-    return {
-      kind: 'tolerant', editIndex, index, length: end - index, newText,
-      lines: matchedLineRange(tolerantContent, normalizedIndex, tolerantOldText.length)
-    };
-  });
+    for (const normalizedIndex of tolerantIndices) {
+      const normalizedEnd = normalizedIndex + tolerantOldText.length;
+      const contentIndex = tolerantView.sourceOffsets[normalizedIndex];
+      const contentEnd = tolerantView.sourceOffsets[normalizedEnd - 1] + 1;
+      const index = mapSourceOffset(contentIndex);
+      const end = mapSourceOffset(contentEnd);
+      matches.push({
+        kind: 'tolerant', editIndex, index, length: end - index, newText,
+        lines: matchedLineRange(tolerantContent, normalizedIndex, tolerantOldText.length)
+      });
+    }
+  }
 
   const exact = matches.filter(match => match.kind === 'exact').sort((a, b) => a.index - b.index);
   for (let index = 1; index < exact.length; index += 1) {

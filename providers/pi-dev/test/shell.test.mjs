@@ -863,3 +863,70 @@ test('spool GC prunes expired finished jobs, stale .exit.tmp, and pre-boot or qu
   await assert.rejects(() => fs.stat(viaTop), { code: 'ENOENT' });
   await assert.rejects(() => fs.stat(viaTopLog), { code: 'ENOENT' });
 });
+
+test('overflow-only per-line capping keeps short lines around a minified blob while spool stays raw', async () => {
+  const workspaceRoot = await tempDir('pi-bash-linecap-');
+  const stateDir = await tempDir('pi-bash-linecap-state-');
+  const result = await runBash({
+    workspaceRoot,
+    command: `node -e "console.log('BEFORE_1'); console.log('BEFORE_2'); console.log('BLOB_START_' + 'x'.repeat(100000) + '_BLOB_END'); console.log('AFTER_1'); console.log('AFTER_2');"`,
+    maxOutputBytes: 4096,
+    stateDir,
+  });
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.truncated, true);
+  assert.ok(Buffer.byteLength(result.output, 'utf8') <= 4096);
+  assert.match(result.output, /BEFORE_1/);
+  assert.match(result.output, /BEFORE_2/);
+  assert.match(result.output, /BLOB_START_/);
+  assert.match(result.output, /_BLOB_END/);
+  assert.match(result.output, /AFTER_1/);
+  assert.match(result.output, /AFTER_2/);
+  const raw = await fs.readFile(result.full_output_path, 'utf8');
+  assert.ok(raw.includes('x'.repeat(100000)));
+});
+
+test('under-budget single-line output is never line-capped', async () => {
+  const workspaceRoot = await tempDir('pi-bash-under-');
+  const stateDir = await tempDir('pi-bash-under-state-');
+  const payload = JSON.stringify({ data: 'a'.repeat(2000) });
+  const result = await runExec({
+    workspaceRoot,
+    argv: ['node', '-e', `process.stdout.write(${JSON.stringify(payload)})`],
+    maxOutputBytes: 4096,
+    stateDir,
+  });
+  assert.equal(result.exit_code, 0);
+  assert.equal(result.truncated, false);
+  assert.equal(result.output, payload);
+});
+
+test('exec pipes UTF-8 stdin, survives early-exiting child (EPIPE), and rejects stdin with detach', async () => {
+  const workspaceRoot = await tempDir('pi-exec-stdin-');
+  const stateDir = await tempDir('pi-exec-stdin-state-');
+  const script = `const data = { quote: "'single' and \\"double\\"", utf8: "é😀" };\nconsole.log(JSON.stringify(data));\n`;
+  const piped = await runExec({
+    workspaceRoot,
+    argv: ['node', '--input-type=module'],
+    stdin: script,
+    maxOutputBytes: 4096,
+    stateDir,
+  });
+  assert.equal(piped.exit_code, 0);
+  assert.deepEqual(JSON.parse(piped.output.trim()), { quote: `'single' and "double"`, utf8: 'é😀' });
+
+  // Child exits immediately without reading large stdin -> must not fail with EPIPE.
+  const epipe = await runExec({
+    workspaceRoot,
+    argv: ['node', '-e', 'process.exit(0)'],
+    stdin: 'y'.repeat(512 * 1024),
+    maxOutputBytes: 4096,
+    stateDir,
+  });
+  assert.equal(epipe.exit_code, 0);
+
+  await assert.rejects(
+    runExec({ workspaceRoot, argv: ['true'], stdin: 'hello', detach: true, stateDir }),
+    /stdin does not apply to detach: true/,
+  );
+});

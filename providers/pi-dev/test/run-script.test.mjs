@@ -691,3 +691,18 @@ test('a script cannot exceed the exec timeout bound that tools/call enforces', a
     assert.doesNotMatch(text, /accepted/);
   });
 });
+
+test('truncateScriptText caps pathological long lines in multi-line output while preserving surrounding lines', () => {
+  const big = ['HEADER_A', 'HEADER_B', 'MIN_' + 'z'.repeat(80_000) + '_END', 'FOOTER_A', 'FOOTER_B'].join('\n');
+  const res = truncateScriptText(big, 4096);
+  assert.equal(res.truncated, true);
+  assert.ok(Buffer.byteLength(res.text, 'utf8') <= 4096);
+  assert.match(res.text, /HEADER_A/);
+  assert.match(res.text, /MIN_/);
+  assert.match(res.text, /_END/);
+  assert.match(res.text, /FOOTER_A/);
+  assert.match(res.text, /FOOTER_B/);
+  // Under-budget compact JSON is left completely intact.
+  const compact = JSON.stringify({ items: 'k'.repeat(2000) });
+  assert.deepEqual(truncateScriptText(compact, 4096), { text: compact, bytes: Buffer.byteLength(compact, 'utf8'), truncated: false });
+});

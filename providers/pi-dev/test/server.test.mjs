@@ -80,6 +80,10 @@ function assertEditV2Schema(tool) {
   const targetSchema = tool.inputSchema.properties.targets.items;
   assert.deepEqual(targetSchema.required, ['path', 'edits']);
   assert.deepEqual(targetSchema.properties.edits.items.required, ['oldText', 'newText']);
+  assert.deepEqual(
+    Object.keys(targetSchema.properties.edits.items.properties).sort(),
+    ['end_line', 'newText', 'oldText', 'replace_all', 'start_line'],
+  );
 }
 
 function textOf(result) {
@@ -328,7 +332,7 @@ test('trusted-dev exposes structured exec alongside Bash and minimal schemas', a
     const exec = listed.tools.find(x => x.name === 'exec');
     assert.match(exec.description, /structured argv/i);
     assert.match(exec.description, /no shell parsing/i);
-    assert.deepEqual(Object.keys(exec.inputSchema.properties).sort(), ['argv', 'cwd', 'detach', 'timeout_seconds']);
+    assert.deepEqual(Object.keys(exec.inputSchema.properties).sort(), ['argv', 'cwd', 'detach', 'stdin', 'timeout_seconds']);
     const bash = listed.tools.find(x => x.name === 'bash');
     assert.match(bash.description, /output is bounded/i);
     assert.match(bash.description, /use dev\/exec for literal argv/i);

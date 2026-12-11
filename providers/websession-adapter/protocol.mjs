@@ -302,6 +302,9 @@ export function enhancedSnapshot(operation, statusUrl, confirmation = undefined,
   } else if (operation.state === 'completed') {
     const chunkCount = Number(operation.chunk_count) || 1;
     value.chunk_count = chunkCount;
+    if (operation.step_outcome === 'succeeded' || operation.step_outcome === 'failed' || operation.step_outcome === 'promoted') {
+      value.step_outcome = operation.step_outcome;
+    }
     if (chunkCount > 1) value.chunk_base_url = `${statusUrl}/chunk/`;
     else value.result = operation.result_text || '';
   }

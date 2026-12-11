@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { posix } from 'node:path';
+import { boundTextHeadTail } from './result-spool.mjs';
 import { requestHash, AdapterStore, DEFAULT_OPERATION_RETENTION_DAYS } from './store.mjs';
 import { callMcpTool, closeMcpPools, findMcpTool, listMcpTools } from './mcp-client.mjs';
 import { explainSchemaViolation, looksLikeSchemaValidationError } from '../../lib/schema-hint.mjs';
@@ -135,9 +136,11 @@ export function applyDefaultCwd(tool, rawArguments, defaultCwd) {
   return updated;
 }
 
-function boundedError(error) {
+export const MAX_TOOL_ERROR_BYTES = 16 * 1024;
+
+function boundedError(error, maxBytes = MAX_TOOL_ERROR_BYTES) {
   const text = error instanceof Error ? error.message : String(error);
-  return text.slice(0, 2048);
+  return boundTextHeadTail(text, maxBytes, { headShare: 0.4 });
 }
 
 export function renderToolResult(result) {

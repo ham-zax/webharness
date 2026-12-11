@@ -19,6 +19,8 @@ import { MIN_RPC_BUDGET_MS } from './call-diagnostics.mjs';
 
 const DEFAULT_TIMEOUT_SECONDS = 30;
 const MAX_TIMEOUT_SECONDS = 300;
+const MAX_STDIN_BYTES = 1024 * 1024;
+const DEFAULT_MAX_LINE_BYTES = 1024;
 const EXIT_STDIO_GRACE_MS = 100;
 const MAX_POLICY_BYTES = 16 * 1024 * 1024;
 const DEFAULT_MAX_SPOOL_BYTES = 64 * 1024 * 1024;
@@ -168,7 +170,106 @@ function killProcessTree(child) {
   }
 }
 
-function executeArgv(file, args, cwd, { onData, signal, timeout, softTimeout, onSoftPromote, onBackgroundComplete }) {
+function createLineCappingAccumulator(maxOutputBytes) {
+  const headBudget = headBudgetFor(maxOutputBytes);
+  const lineLimit = Math.min(DEFAULT_MAX_LINE_BYTES, Math.max(128, Math.floor(maxOutputBytes / 2)));
+  const lineHeadLimit = Math.floor(lineLimit * 0.55);
+  const lineTailLimit = Math.max(32, lineLimit - lineHeadLimit);
+  const cappedHead = headBudget > 0 ? Buffer.allocUnsafe(headBudget) : null;
+  let cappedHeadBytes = 0;
+  let cappedTail = Buffer.alloc(0);
+  let totalBytes = 0;
+  let sawNewline = false;
+
+  let curLineBytes = 0;
+  let curLineHead = Buffer.allocUnsafe(lineLimit);
+  let curLineHeadLen = 0;
+  let curLineTail = Buffer.alloc(0);
+
+  const emit = buf => {
+    if (!buf.length) return;
+    totalBytes += buf.length;
+    if (cappedHead !== null && cappedHeadBytes < headBudget) {
+      const copied = Math.min(headBudget - cappedHeadBytes, buf.length);
+      buf.copy(cappedHead, cappedHeadBytes, 0, copied);
+      cappedHeadBytes += copied;
+    }
+    cappedTail = boundedTail(cappedTail, buf, maxOutputBytes);
+  };
+
+  const finishLine = withNewline => {
+    if (curLineBytes === 0 && !withNewline) return;
+    if (curLineBytes <= lineLimit) {
+      emit(curLineHead.subarray(0, curLineHeadLen));
+    } else {
+      const headText = decodeBoundedUtf8Head(curLineHead.subarray(0, curLineHeadLen), lineHeadLimit);
+      const headByteLen = Buffer.byteLength(headText, 'utf8');
+      let omitted = Math.max(0, curLineBytes - headByteLen);
+      let marker = ` ... [${omitted} bytes omitted] ... `;
+      let tailText = '';
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        const tailBudget = Math.max(0, lineLimit - headByteLen - Buffer.byteLength(marker, 'utf8'));
+        tailText = decodeBoundedUtf8TailStrict(curLineTail, tailBudget);
+        const nextOmitted = Math.max(0, curLineBytes - headByteLen - Buffer.byteLength(tailText, 'utf8'));
+        if (nextOmitted === omitted) break;
+        omitted = nextOmitted;
+        marker = ` ... [${omitted} bytes omitted] ... `;
+      }
+      emit(Buffer.from(headText + marker + tailText, 'utf8'));
+    }
+    if (withNewline) emit(Buffer.from('\n', 'utf8'));
+    curLineBytes = 0;
+    curLineHeadLen = 0;
+    curLineTail = Buffer.alloc(0);
+  };
+
+  const appendSegment = seg => {
+    if (!seg.length) return;
+    curLineBytes += seg.length;
+    if (curLineHeadLen < lineLimit) {
+      const take = Math.min(lineLimit - curLineHeadLen, seg.length);
+      seg.copy(curLineHead, curLineHeadLen, 0, take);
+      curLineHeadLen += take;
+    }
+    if (curLineBytes > lineLimit) {
+      curLineTail = boundedTail(curLineTail, seg, lineTailLimit);
+    }
+  };
+
+  return {
+    push(chunk) {
+      let offset = 0;
+      while (offset < chunk.length) {
+        const nl = chunk.indexOf(0x0a, offset);
+        if (nl === -1) {
+          appendSegment(chunk.subarray(offset));
+          break;
+        }
+        sawNewline = true;
+        appendSegment(chunk.subarray(offset, nl));
+        finishLine(true);
+        offset = nl + 1;
+      }
+    },
+    flush() {
+      finishLine(false);
+    },
+    get sawNewline() {
+      return sawNewline;
+    },
+    get totalBytes() {
+      return totalBytes;
+    },
+    get tail() {
+      return cappedTail;
+    },
+    headSlice() {
+      return cappedHead !== null ? cappedHead.subarray(0, cappedHeadBytes) : null;
+    },
+  };
+}
+
+function executeArgv(file, args, cwd, { onData, signal, timeout, softTimeout, onSoftPromote, onBackgroundComplete, stdin }) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(new Error('aborted'));
@@ -193,11 +294,16 @@ function executeArgv(file, args, cwd, { onData, signal, timeout, softTimeout, on
         shell: false,
         detached: true,
         windowsHide: true,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
       });
     } catch (error) {
       reject(error);
       return;
+    }
+
+    if (stdin !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdin, 'utf8');
     }
 
     stdoutEnded = child.stdout === null;
@@ -220,6 +326,7 @@ function executeArgv(file, args, cwd, { onData, signal, timeout, softTimeout, on
       if (settled) return;
       settled = true;
       cleanup();
+      child.stdin?.destroy();
       child.stdout?.destroy();
       child.stderr?.destroy();
       if (promoted) {
@@ -368,6 +475,7 @@ async function runCaptured({
   const started = process.hrtime.bigint();
   const headBudget = headBudgetFor(maxOutputBytes);
   const headBuffer = headBudget > 0 ? Buffer.allocUnsafe(headBudget) : null;
+  const lineCapper = createLineCappingAccumulator(maxOutputBytes);
   let headBytes = 0;
   let tail = Buffer.alloc(0);
   let outputBytes = 0;
@@ -404,6 +512,7 @@ async function runCaptured({
         headBytes += copied;
       }
       tail = boundedTail(tail, chunk, maxOutputBytes);
+      lineCapper.push(chunk);
     }
   };
 
@@ -502,9 +611,24 @@ async function runCaptured({
   const durationMs = Number(process.hrtime.bigint() - started) / 1_000_000;
   const truncated = outputBytes > maxOutputBytes;
   const spoolTruncated = outputBytes > maxSpoolBytes;
-  const renderedOutput = truncated && headBuffer !== null
-    ? composeHeadTail(headBuffer.subarray(0, headBytes), tail, outputBytes, maxOutputBytes)
-    : decodeBoundedUtf8Tail(tail, maxOutputBytes);
+  let renderedOutput;
+  if (!truncated) {
+    renderedOutput = decodeBoundedUtf8Tail(tail, maxOutputBytes);
+  } else if (lineCapper.sawNewline) {
+    lineCapper.flush();
+    const cappedHead = lineCapper.headSlice();
+    if (lineCapper.totalBytes <= maxOutputBytes) {
+      renderedOutput = decodeBoundedUtf8Tail(lineCapper.tail, maxOutputBytes);
+    } else if (cappedHead !== null) {
+      renderedOutput = composeHeadTail(cappedHead, lineCapper.tail, outputBytes, maxOutputBytes);
+    } else {
+      renderedOutput = decodeBoundedUtf8Tail(lineCapper.tail, maxOutputBytes);
+    }
+  } else if (headBuffer !== null) {
+    renderedOutput = composeHeadTail(headBuffer.subarray(0, headBytes), tail, outputBytes, maxOutputBytes);
+  } else {
+    renderedOutput = decodeBoundedUtf8Tail(tail, maxOutputBytes);
+  }
 
   if (promotedInfo !== null) {
     return {
@@ -637,6 +761,7 @@ async function runDetached({
 
 export async function runExec({
   argv,
+  stdin,
   timeout_seconds,
   softTimeoutSeconds,
   rpcBudgetMs,
@@ -649,8 +774,15 @@ export async function runExec({
   if (argv.some(value => typeof value !== 'string' || value.includes('\0')) || argv[0].length === 0) {
     throw new Error('argv must contain strings without null bytes and argv[0] must be non-empty');
   }
+  if (stdin !== undefined) {
+    if (typeof stdin !== 'string') throw new Error('stdin must be a UTF-8 string');
+    if (Buffer.byteLength(stdin, 'utf8') > MAX_STDIN_BYTES) {
+      throw new Error(`stdin must be at most ${MAX_STDIN_BYTES} bytes`);
+    }
+  }
   if (detach) {
     if (timeout_seconds !== undefined) throw new Error('timeout_seconds does not apply to detach: true');
+    if (stdin !== undefined) throw new Error('stdin does not apply to detach: true');
     return runDetached({ argv, ...options });
   }
   const deadlines = resolveCommandDeadlines({ timeout_seconds, softTimeoutSeconds, rpcBudgetMs });
@@ -667,5 +799,6 @@ export async function runExec({
     softTimeout,
     onSoftPromote,
     onBackgroundComplete,
+    stdin,
   }));
 }
