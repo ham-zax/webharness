@@ -309,7 +309,7 @@ adapter_resolve_cwd() {
 }
 
 adapter_issue_capability() {
-  local ttl=86400 ttl_set=0 cwd=""
+  local ttl=2592000 ttl_set=0 cwd=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --cwd)
@@ -483,7 +483,7 @@ adapter_public_base() {
 }
 
 adapter_connect() {
-  local ttl=86400 pair_ttl=3600 cwd=""
+  local ttl=2592000 pair_ttl=3600 cwd=""
   while [ "$#" -gt 0 ]; do
     case "$1" in
       --cwd)
@@ -493,6 +493,10 @@ adapter_connect() {
         ;;
       --here)
         cwd="$(pwd -P)"
+        shift
+        ;;
+      --permanent)
+        ttl="permanent"
         shift
         ;;
       --ttl)
@@ -506,7 +510,7 @@ adapter_connect() {
         shift 2
         ;;
       *)
-        echo "usage: bin/adapter connect [--cwd <dir>|--here] [--ttl <seconds>] [--pair-ttl <seconds>]" >&2
+        echo "usage: bin/adapter connect [--cwd <dir>|--here] [--permanent|--ttl <seconds>] [--pair-ttl <seconds>]" >&2
         exit 2
         ;;
     esac
@@ -568,7 +572,7 @@ case "$ACTION" in
   revoke-master) adapter_master_operator revoke-master ;;
   revoke-cap) adapter_revoke_capability "$@" ;;
   *)
-    echo "usage: bin/adapter start|stop|status|run|connect [--cwd <dir>|--here] [--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds] [--cwd <dir>|--here]|push-key [--rotate]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>" >&2
+    echo "usage: bin/adapter start|stop|status|run|connect [--cwd <dir>|--here] [--permanent|--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds|permanent] [--cwd <dir>|--here]|push-key [--rotate]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>" >&2
     exit 2
     ;;
 esac

@@ -344,7 +344,7 @@ test('pairing codes recover the same access, expire, follow revocation, and keep
   }
 });
 
-test('pairing starts a fixed 24-hour session at first redemption and survives restart', t => {
+test('pairing starts a fixed 30-day session at first redemption and survives restart', t => {
   const stateDir = mkdtempSync(join(tmpdir(), 'websession-pair-clock-'));
   let now = Date.now();
   t.mock.method(Date, 'now', () => now);
@@ -353,10 +353,10 @@ test('pairing starts a fixed 24-hour session at first redemption and survives re
     const issuedAt = now;
     const pairing = store.issuePairingCode();
     assert.equal(pairing.pairExpiresMs, issuedAt + 3600_000);
-    assert.equal(pairing.sessionTtlSeconds, 86400);
+    assert.equal(pairing.sessionTtlSeconds, 2592000);
     now += 3599_000;
     const first = store.redeemPairingCode(pairing.code);
-    assert.equal(first.expiresMs, now + 86400_000);
+    assert.equal(first.expiresMs, now + 2592000_000);
     store.close();
     store = new AdapterStore(stateDir);
     now += 500;
@@ -366,6 +366,31 @@ test('pairing starts a fixed 24-hour session at first redemption and survives re
     assert.ok(store.resolveCapability(first.token), 'code expiry does not end the session');
     now = first.expiresMs;
     assert.equal(store.resolveCapability(first.token), undefined);
+  } finally {
+    store.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('permanent pairing code issues a non-expiring capability until revoked', t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-pair-perm-'));
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const store = new AdapterStore(stateDir);
+  try {
+    const pairing = store.issuePairingCode({ permanent: true, defaultCwd: '/tmp/perm' });
+    assert.equal(pairing.expiresMs, null);
+    assert.equal(pairing.sessionTtlSeconds, null);
+    const redeemed = store.redeemPairingCode(pairing.code);
+    assert.ok(redeemed);
+    assert.equal(redeemed.expiresMs, null);
+    assert.equal(redeemed.defaultCwd, '/tmp/perm');
+    now += 10 * 365 * 86400_000;
+    const principal = store.resolveCapability(redeemed.token);
+    assert.ok(principal);
+    assert.equal(principal.expiresMs, null);
+    store.revokeCapability(pairing.capabilityId);
+    assert.equal(store.resolveCapability(redeemed.token), undefined);
   } finally {
     store.close();
     rmSync(stateDir, { recursive: true, force: true });
@@ -432,7 +457,7 @@ test('operator defaults to one-hour pairing and renders the selected session dur
       env: { ...process.env, WEBSESSION_ADAPTER_STATE_DIR: stateDir }, encoding: 'utf8',
     });
     assert.equal(issued.status, 0, issued.stderr);
-    assert.match(issued.stdout, /session_ttl_seconds: 86400/);
+    assert.match(issued.stdout, /session_ttl_seconds: 2592000/);
     const deadline = /^pair_expires_at: (.+)$/m.exec(issued.stdout)[1];
     assert.ok(new Date(deadline).getTime() >= before + 3600_000);
     assert.ok(new Date(deadline).getTime() <= Date.now() + 3600_000);

@@ -895,7 +895,7 @@ async function handlePair(req, res, url) {
     ...discovery,
     capability: redeemed.token,
     scope: redeemed.scope,
-    expires_at: new Date(redeemed.expiresMs).toISOString(),
+    expires_at: redeemed.expiresMs === null ? null : new Date(redeemed.expiresMs).toISOString(),
     ...(redeemed.defaultCwd ? { default_cwd: redeemed.defaultCwd } : {}),
   });
 }

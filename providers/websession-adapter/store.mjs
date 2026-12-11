@@ -16,6 +16,8 @@ const MASTER_PRINCIPAL_PREFIX = 'master:';
 const PAIRING_CODE_RE = /^[a-z]{4,7}-[0-9]{4}-[a-z0-9]{12}$/;
 const PAIRING_TTL_MIN_SECONDS = 30;
 const PAIRING_TTL_MAX_SECONDS = 3600;
+export const DEFAULT_CAPABILITY_TTL_SECONDS = 30 * 86400;
+export const MAX_CAPABILITY_TTL_SECONDS = 365 * 86400;
 const PAIRING_STALE_MS = 86_400_000;
 const PUSH_KEY_FILE = 'push-key.txt';
 const PAIRING_WORDS = [
@@ -208,8 +210,8 @@ export class AdapterStore {
     return { id, token, scope, expiresMs: now + ttlSeconds * 1000, defaultCwd: defaultCwd ?? null };
   }
 
-  issueMainCapability(ttlSeconds = 86400, options = {}) {
-    return this.issueCapability('main', ttlSeconds, 86400, options);
+  issueMainCapability(ttlSeconds = DEFAULT_CAPABILITY_TTL_SECONDS, options = {}) {
+    return this.issueCapability('main', ttlSeconds, MAX_CAPABILITY_TTL_SECONDS, options);
   }
 
   _pushKeyPath() {
@@ -271,15 +273,18 @@ export class AdapterStore {
     this.db.prepare("UPDATE pairing_codes SET capability_token = '' WHERE expires_ms <= ? AND capability_token <> ''").run(now);
   }
 
-  issuePairingCode({ ttlSeconds = 86400, pairTtlSeconds = 3600, defaultCwd = null } = {}) {
+  issuePairingCode({ ttlSeconds = DEFAULT_CAPABILITY_TTL_SECONDS, pairTtlSeconds = 3600, defaultCwd = null, permanent = false } = {}) {
     const pairSeconds = Number(pairTtlSeconds);
     if (!Number.isInteger(pairSeconds) || pairSeconds < PAIRING_TTL_MIN_SECONDS || pairSeconds > PAIRING_TTL_MAX_SECONDS) {
       throw new Error(`pairing code TTL must be an integer from ${PAIRING_TTL_MIN_SECONDS} to ${PAIRING_TTL_MAX_SECONDS} seconds`);
     }
+    const isPermanent = permanent === true || ttlSeconds === null || ttlSeconds === 'never' || ttlSeconds === 'permanent';
     const now = Date.now();
     this._clearExpiredPairingTokens(now);
     this.db.prepare('DELETE FROM pairing_codes WHERE expires_ms <= ?').run(now - PAIRING_STALE_MS);
-    const issued = this.issueMainCapability(ttlSeconds, { defaultCwd });
+    const issued = isPermanent
+      ? this.issueNonExpiringCapability('main', { defaultCwd })
+      : this.issueMainCapability(ttlSeconds, { defaultCwd });
     const pairExpiresMs = now + pairSeconds * 1000;
     const insert = this.db.prepare(`
       INSERT OR IGNORE INTO pairing_codes (code, capability_id, capability_token, created_ms, expires_ms, redeemed_ms)
@@ -299,7 +304,7 @@ export class AdapterStore {
       capabilityId: issued.id,
       expiresMs: issued.expiresMs,
       pairExpiresMs,
-      sessionTtlSeconds: ttlSeconds,
+      sessionTtlSeconds: isPermanent ? null : ttlSeconds,
       defaultCwd: issued.defaultCwd,
     };
   }
@@ -317,18 +322,20 @@ export class AdapterStore {
       }
       if (row.redeemed_ms === null) {
         const capability = this.db.prepare('SELECT * FROM capabilities WHERE id = ?').get(row.capability_id);
-        if (!capability || capability.scope !== 'main' || capability.revoked_ms !== null || capability.non_expiring) {
+        if (!capability || capability.scope !== 'main' || capability.revoked_ms !== null) {
           this.db.exec('ROLLBACK');
           return undefined;
         }
-        // Before activation, the original lifetime is encoded by these timestamps.
-        // An unredeemed short session may outlive that provisional expiry via its code.
-        const ttlMs = capability.expires_ms - capability.created_ms;
-        if (!Number.isSafeInteger(ttlMs) || ttlMs < 60_000 || ttlMs > 86400_000) {
-          this.db.exec('ROLLBACK');
-          return undefined;
+        if (!capability.non_expiring) {
+          // Before activation, the original lifetime is encoded by these timestamps.
+          // An unredeemed short session may outlive that provisional expiry via its code.
+          const ttlMs = capability.expires_ms - capability.created_ms;
+          if (!Number.isSafeInteger(ttlMs) || ttlMs < 60_000 || ttlMs > MAX_CAPABILITY_TTL_SECONDS * 1000) {
+            this.db.exec('ROLLBACK');
+            return undefined;
+          }
+          this.db.prepare('UPDATE capabilities SET expires_ms = ? WHERE id = ?').run(now + ttlMs, row.capability_id);
         }
-        this.db.prepare('UPDATE capabilities SET expires_ms = ? WHERE id = ?').run(now + ttlMs, row.capability_id);
         this.db.prepare('UPDATE pairing_codes SET redeemed_ms = ? WHERE code = ?').run(now, code);
       }
       const principal = this.activeCapabilityById(row.capability_id);

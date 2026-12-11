@@ -30,7 +30,7 @@ test('the pairing prompt renders the pairing fields', () => {
   assert.ok(prompt.includes('Base: https://example.test'));
   assert.ok(prompt.includes('Pair code: ocean-4912-4yw6'));
   assert.ok(prompt.includes('Redeem before: 2026-01-01T00:00:00.000Z (reusable until this deadline)'));
-  assert.ok(prompt.includes('Access lasts 86400 seconds from the first successful redemption'));
+  assert.ok(prompt.includes('Access lasts 2592000 seconds from the first successful redemption'));
   assert.ok(prompt.includes('retry the same code before its deadline'));
   assert.ok(prompt.includes('do not set independent WS_TURN_ID counters'));
   assert.ok(prompt.includes('Default remote cwd: /home/user/project'));
@@ -46,6 +46,13 @@ test('the pairing prompt falls back when the session has no default cwd', () => 
     expiresAt: 'b',
   });
   assert.ok(bare.includes('Default remote cwd: (server default)'));
+  const permanent = renderPairingPrompt({
+    base: 'https://example.test',
+    pairCode: 'code',
+    pairExpiresAt: 'a',
+    sessionTtlSeconds: null,
+  });
+  assert.ok(permanent.includes('Access does not expire automatically until revoked by the host owner.'));
 });
 
 test('the pairing prompt never describes a result as an MCP envelope', () => {

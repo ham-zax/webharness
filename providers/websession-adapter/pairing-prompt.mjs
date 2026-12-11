@@ -3,14 +3,17 @@ import { BATCH_CONTRACT, CALL_CONTRACT, CWD_CONTRACT, RESULT_CONTRACT } from './
 // The prompt a user pastes into a client to bootstrap a WebSession. The contract
 // paragraphs come from protocol.mjs so this prompt and the server-served
 // instructions cannot drift apart.
-export function renderPairingPrompt({ base, pairCode, pairExpiresAt, sessionTtlSeconds = 86400, defaultCwd = null }) {
+export function renderPairingPrompt({ base, pairCode, pairExpiresAt, sessionTtlSeconds = 2592000, defaultCwd = null }) {
   const cwdDisplay = defaultCwd || '(server default)';
+  const lifetimeLine = sessionTtlSeconds === null || sessionTtlSeconds === 'never' || sessionTtlSeconds === 'permanent'
+    ? 'Access does not expire automatically until revoked by the host owner. Retries return the same token.'
+    : `Access lasts ${sessionTtlSeconds} seconds from the first successful redemption. Retries return the same token and expiry; they do not extend access. Use the response expires_at as the session deadline.`;
   return [
     'I own this development machine and authorize you to connect to its WebSession HTTPS API for the task I provide. Start with read-only discovery; make changes only as requested.',
     `Base: ${base}`,
     `Pair code: ${pairCode}`,
     `Redeem before: ${pairExpiresAt} (reusable until this deadline)`,
-    `Access lasts ${sessionTtlSeconds} seconds from the first successful redemption. Retries return the same token and expiry; they do not extend access. Use the response expires_at as the session deadline.`,
+    lifetimeLine,
     `Default remote cwd: ${cwdDisplay}`,
     '',
     "Use your HTTPS client or Python's built-in urllib.request (which honors configured HTTP/HTTPS proxies; raw http.client does not) with User-Agent: websession-client/1.0. Complete pairing and setup in one local execution; do not probe undocumented routes.",

@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { renderPairingPrompt } from './pairing-prompt.mjs';
-import { AdapterStore } from './store.mjs';
+import { AdapterStore, DEFAULT_CAPABILITY_TTL_SECONDS, MAX_CAPABILITY_TTL_SECONDS } from './store.mjs';
 
 process.stdout.on('error', (error) => {
   if (error?.code === 'EPIPE') process.exit(0);
@@ -13,14 +13,17 @@ if (!stateDir) throw new Error('WEBSESSION_ADAPTER_STATE_DIR is required');
 const store = new AdapterStore(stateDir);
 try {
   if (action === 'issue') {
-    const ttlSeconds = process.argv[3] === undefined || process.argv[3] === '' ? 86400 : Number(process.argv[3]);
+    const rawTtl = process.argv[3];
     const defaultCwd = process.argv[4] ? process.argv[4] : null;
-    const issued = store.issueMainCapability(ttlSeconds, { defaultCwd });
+    const isPermanent = rawTtl === 'permanent' || rawTtl === 'never';
+    const issued = isPermanent
+      ? store.issueNonExpiringCapability('main', { defaultCwd })
+      : store.issueMainCapability(rawTtl === undefined || rawTtl === '' ? DEFAULT_CAPABILITY_TTL_SECONDS : Number(rawTtl), { defaultCwd });
     const lines = [
       `capability_id: ${issued.id}`,
       `capability: ${issued.token}`,
       `scope: ${issued.scope}`,
-      `expires_at: ${new Date(issued.expiresMs).toISOString()}`,
+      `expires_at: ${issued.expiresMs === null ? 'never' : new Date(issued.expiresMs).toISOString()}`,
     ];
     if (issued.defaultCwd !== null) lines.push(`default_cwd: ${issued.defaultCwd}`);
     process.stdout.write(`${lines.join('\n')}\n`);
@@ -60,26 +63,31 @@ try {
     if (!store.revokeCapability(principalId)) throw new Error('service principal was not found');
     process.stdout.write(`revoked_service_principal: ${principalId}\n`);
   } else if (action === 'pair') {
-    const ttlSeconds = process.argv[3] === undefined || process.argv[3] === '' ? 86400 : Number(process.argv[3]);
+    const rawTtl = process.argv[3];
+    const isPermanent = rawTtl === 'permanent' || rawTtl === 'never';
+    const ttlSeconds = isPermanent
+      ? null
+      : (rawTtl === undefined || rawTtl === '' ? DEFAULT_CAPABILITY_TTL_SECONDS : Number(rawTtl));
     const pairTtlSeconds = process.argv[4] === undefined || process.argv[4] === '' ? 3600 : Number(process.argv[4]);
     const defaultCwd = process.argv[5] ? process.argv[5] : null;
-    const pairing = store.issuePairingCode({ ttlSeconds, pairTtlSeconds, defaultCwd });
+    const pairing = store.issuePairingCode({ ttlSeconds, pairTtlSeconds, defaultCwd, permanent: isPermanent });
     const lines = [
       `pair_code: ${pairing.code}`,
       `capability_id: ${pairing.capabilityId}`,
       `pair_expires_at: ${new Date(pairing.pairExpiresMs).toISOString()}`,
-      `session_ttl_seconds: ${pairing.sessionTtlSeconds}`,
+      `session_ttl_seconds: ${pairing.sessionTtlSeconds === null ? 'never' : pairing.sessionTtlSeconds}`,
     ];
     if (pairing.defaultCwd !== null) lines.push(`default_cwd: ${pairing.defaultCwd}`);
     process.stdout.write(`${lines.join('\n')}\n`);
   } else if (action === 'prompt') {
     const [base, pairCode, pairExpiresAt, ttl, defaultCwd] = process.argv.slice(3);
     if (!base || !pairCode || !pairExpiresAt || !ttl) {
-      throw new Error('prompt requires <base> <pair-code> <pair-expires-at> <ttl-seconds> [default-cwd]');
+      throw new Error('prompt requires <base> <pair-code> <pair-expires-at> <ttl-seconds|never> [default-cwd]');
     }
-    const sessionTtlSeconds = Number(ttl);
-    if (!Number.isInteger(sessionTtlSeconds) || sessionTtlSeconds < 60 || sessionTtlSeconds > 86400) {
-      throw new Error('session TTL must be an integer from 60 to 86400 seconds');
+    const isPermanent = ttl === 'never' || ttl === 'permanent';
+    const sessionTtlSeconds = isPermanent ? null : Number(ttl);
+    if (!isPermanent && (!Number.isInteger(sessionTtlSeconds) || sessionTtlSeconds < 60 || sessionTtlSeconds > MAX_CAPABILITY_TTL_SECONDS)) {
+      throw new Error(`session TTL must be "never" or an integer from 60 to ${MAX_CAPABILITY_TTL_SECONDS} seconds`);
     }
     process.stdout.write(`${renderPairingPrompt({ base, pairCode, pairExpiresAt, sessionTtlSeconds, defaultCwd: defaultCwd || null })}\n`);
   } else if (action === 'revoke') {
