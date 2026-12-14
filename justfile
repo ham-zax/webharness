@@ -74,10 +74,27 @@ lint:
     fi
     ./node_modules/.bin/oxlint
 
-# Queue a finite job in pueued (parallel=1, survives bridge restarts).
+# Queue a finite job in pueued (default group, parallel=3, survives bridge restarts).
 queue *CMD:
     #!/usr/bin/env bash
     exec pueue add --escape --print-task-id -- "$@"
+
+# Queue a heavy/exclusive job in the serialized pueued `heavy` group (parallel=1).
+queue-heavy *CMD:
+    #!/usr/bin/env bash
+    exec pueue add -g heavy --escape --print-task-id -- "$@"
+
+# Queue a lightweight background job in the pueued `light` group (parallel=4, low CPU/IO priority).
+queue-light *CMD:
+    #!/usr/bin/env bash
+    exec pueue add -g light --escape --print-task-id -- nice -n 19 ionice -c 3 "$@"
+
+# Queue a finite job in an explicit pueued group.
+queue-group GROUP *CMD:
+    #!/usr/bin/env bash
+    group="$1"
+    shift
+    exec pueue add -g "$group" --escape --print-task-id -- "$@"
 
 # Show the Pueue queue or one task's status without its log.
 queue-status ID="":

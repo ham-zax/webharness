@@ -135,7 +135,7 @@ Install the standalone queue unit (also invoked best-effort by `--enable-startup
 scripts/install-pueued-user.sh
 ```
 
-`pueued.service` runs in its own cgroup with `parallel=1` so heavy builds and tests survive `mcp-dev-bridge.service` restarts.
+`pueued.service` runs in its own cgroup with 3 lanes (`default` parallel=3 for concurrent sessions, `heavy` parallel=1 for serialized benchmarks/builds, `light` parallel=4 at low CPU/IO priority) so background builds and tests survive `mcp-dev-bridge.service` restarts.
 
 | Work | Route |
 | --- | --- |
@@ -158,7 +158,7 @@ For a detached Dev job, pass its exit path to `file_exists` and add `companion_l
 Repository `justfile` recipes (compact output, zero inline shell pipelines):
 
 - `just test-fast` / `test-pidev` / `test-shell` / `test-all`: log-redirected test suites printing only counts and failures.
-- `just queue <argv...>` / `queue-status [id]` / `queue-log <id>`: submit and inspect `pueue` background tasks.
+- `just queue <argv...>` / `queue-heavy <argv...>` / `queue-light <argv...>` / `queue-group <group> <argv...>` / `queue-status [id]` / `queue-log <id>`: submit and inspect `pueue` background tasks across `default` (3), `heavy` (1), and `light` (4) lanes.
 - `just diff [args]` / `just loc`: AST diffs (`difft`) and LOC counts (`scc`) with standard fallbacks.
 - `just inspect-dev` / `inspect-local` / `inspect-mcp`: probe MCP servers directly via `mcp-inspector --cli`.
 - `just host-audit` / `init-connector-policy` / `render` / `status` / `deploy` / `update` / `ship "<msg>"`: audit, starter policy init, and standalone publish/deploy helpers (never mix `ship`/`deploy`/`update` into multi-step `calls[]` batches).

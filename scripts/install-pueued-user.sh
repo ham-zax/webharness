@@ -11,7 +11,9 @@ TARGET_UNIT="$TARGET_DIR/$UNIT_NAME"
 PATH_VALUE="${PUEUED_SYSTEMD_PATH:-$USER_HOME/.local/bin:$PATH}"
 PUEUED_BIN="${PUEUED_BIN:-$(PATH="$PATH_VALUE" command -v pueued 2>/dev/null || true)}"
 PUEUE_BIN="${PUEUE_BIN:-$(PATH="$PATH_VALUE" command -v pueue 2>/dev/null || true)}"
-PARALLEL_LIMIT="${PUEUE_PARALLEL_LIMIT:-1}"
+PARALLEL_LIMIT="${PUEUE_PARALLEL_LIMIT:-3}"
+HEAVY_PARALLEL_LIMIT="${PUEUE_HEAVY_PARALLEL_LIMIT:-1}"
+LIGHT_PARALLEL_LIMIT="${PUEUE_LIGHT_PARALLEL_LIMIT:-4}"
 
 [ -f "$SOURCE_UNIT" ] || { echo "missing unit template: $SOURCE_UNIT" >&2; exit 1; }
 if [ -z "$PUEUED_BIN" ]; then
@@ -61,7 +63,11 @@ if [ -n "$PUEUE_BIN" ] && [ -x "$PUEUE_BIN" ]; then
     fi
     sleep 0.2
   done
+  "$PUEUE_BIN" group add heavy >/dev/null 2>&1 || true
+  "$PUEUE_BIN" parallel -g heavy "$HEAVY_PARALLEL_LIMIT" >/dev/null 2>&1 || true
+  "$PUEUE_BIN" group add light >/dev/null 2>&1 || true
+  "$PUEUE_BIN" parallel -g light "$LIGHT_PARALLEL_LIMIT" >/dev/null 2>&1 || true
   "$PUEUE_BIN" status --json >/dev/null 2>&1 || true
 fi
 
-echo "enabled and started $UNIT_NAME (parallel=$PARALLEL_LIMIT)"
+echo "enabled and started $UNIT_NAME (default=$PARALLEL_LIMIT, heavy=$HEAVY_PARALLEL_LIMIT, light=$LIGHT_PARALLEL_LIMIT)"
