@@ -2263,3 +2263,51 @@ test('routing descriptions advertise Windows power tools only when host is confi
   assert.match(await routeDescription(), /host\/pc_sleep and host\/pc_keep_awake/);
   assert.deepEqual(inner.listCalls, [], 'route descriptions must not start configured servers');
 });
+
+test('parallel batch decrements wall-clock rpcBudgetMs and defers queued waves past budget', async t => {
+  const configPath = await configFile(t, ['dev']);
+  const seenBudgets = [];
+  const executed = [];
+  const inner = {
+    async listServerTools() { return { tools: [{ name: 'exec' }] }; },
+    async callServerTool(_server, tool, args, _signal, metaOverrides) {
+      executed.push(args.tag);
+      seenBudgets.push(metaOverrides?.rpcBudgetMs);
+      if (args.sleepMs) await new Promise(resolve => setTimeout(resolve, args.sleepMs));
+      return { content: [{ type: 'text', text: `ok:${args.tag}\n[exit 0 · 0.1s]` }] };
+    },
+    async close() {},
+  };
+  const broker = new LocalToolBroker({ inner, configPath });
+  const server = createLocalBrokerServer({ broker });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'local-tools-parallel-budget', version: '1.0.0' });
+  t.after(async () => { await client.close(); await server.close(); await broker.shutdown(); });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+
+  // concurrency=1 with 6s budget: wave 1 (tag a) takes 1.3s -> wave 2 (tag b) sees <5s remaining -> DEFERRED_RPC_BUDGET.
+  const { CallToolResultSchema } = await import('@modelcontextprotocol/client');
+  const res = await client.request(
+    {
+      method: 'tools/call',
+      params: {
+        name: 'fallback_dispatch',
+        arguments: {
+          concurrency: 1,
+          calls: [
+            { id: 'a', server: 'dev', tool: 'exec', arguments: { tag: 'a', sleepMs: 1300 } },
+            { id: 'b', server: 'dev', tool: 'exec', arguments: { tag: 'b' } },
+          ],
+        },
+        _meta: { 'webharness/rpc-budget-ms': 6_000 },
+      },
+    },
+    CallToolResultSchema,
+  );
+  assert.equal(res.structuredContent.results[0].status, 'fulfilled');
+  assert.equal(res.structuredContent.results[1].status, 'rejected');
+  assert.equal(res.structuredContent.results[1].error.code, 'DEFERRED_RPC_BUDGET');
+  assert.deepEqual(executed, ['a']);
+  assert.equal(seenBudgets[0], 6_000);
+});

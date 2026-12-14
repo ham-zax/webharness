@@ -53,7 +53,7 @@ test('real 1MCP HTTP and stdio hops preserve gateway tool budgets and call IDs',
     execFileSync(process.execPath, [patch, copy]); // Installer re-runs must be harmless.
     const { SCHEMA_LIMITS } = await import(pathToFileURL(path.join(copy, 'build/core/validation/schemaPolicy.js')));
     assert.equal(SCHEMA_LIMITS.compileMs, 1500);
-    assert.equal(SCHEMA_LIMITS.evaluateMs, 250);
+    assert.equal(SCHEMA_LIMITS.evaluateMs, 1000);
     const cmSource = fs.readFileSync(path.join(copy, 'build/sdk/legacy/client/runtime/clientManager.js'), 'utf8');
     assert.match(cmSource, /if \(isUnknownMessageIdError\(error\)\) \{\s*if \(this\.isShuttingDown\) \{\s*return;\s*\}/);
     const loggerSource = fs.readFileSync(path.join(copy, 'build/logger/logger.js'), 'utf8');

@@ -73,8 +73,8 @@ const patches = [
     'const requested = { callId: gatewayCallId() ?? randomUUID(), requestedServer: args.server, requestedTool: args.toolName };',
     'gatewayCallId', '../../'],
   ['core/validation/schemaPolicy.js',
-    '    compileMs: 250,\n    evaluateMs: 50,',
-    '    compileMs: 1500,\n    evaluateMs: 250,'],
+    ['    compileMs: 250,\n    evaluateMs: 50,', '    compileMs: 1500,\n    evaluateMs: 250,'],
+    '    compileMs: 1500,\n    evaluateMs: 1000,'],
   ['sdk/legacy/client/runtime/clientManager.js',
     `            if (isUnknownMessageIdError(error)) {
                 logger.error('clientManager.client.received.a.response.for.an.unknown.message.id.a605b144');`,
@@ -263,10 +263,12 @@ for (const [file, before, after, name, prefix] of patches) {
   const source = fs.readFileSync(target, 'utf8');
   const importLine = name ? `import { ${name} } from '${prefix}${contextFile}';\n` : '';
   if (source.includes(after) && (!importLine || source.startsWith(importLine))) continue;
-  if (source.split(before).length !== 2 || (importLine && source.includes(importLine))) {
+  const candidates = Array.isArray(before) ? before : [before];
+  const matched = candidates.find(candidate => source.split(candidate).length === 2);
+  if (!matched || (importLine && source.includes(importLine))) {
     throw new Error(`Unexpected source shape in ${file}`);
   }
-  writes.set(target, importLine + source.replace(before, after));
+  writes.set(target, importLine + source.replace(matched, after));
 }
 const contextPath = path.join(build, contextFile);
 if (fs.existsSync(contextPath) && fs.readFileSync(contextPath, 'utf8') !== contextSource) {

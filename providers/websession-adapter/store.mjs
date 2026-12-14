@@ -788,9 +788,9 @@ export class AdapterStore {
     );
     if (shouldVacuum) {
       this.db.exec('VACUUM');
-      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
       vacuumed = true;
     }
+    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
 
     return { operationsDeleted, capabilitiesDeleted, pairingCodesDeleted, vacuumed };
   }

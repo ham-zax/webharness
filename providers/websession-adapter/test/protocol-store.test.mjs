@@ -2907,6 +2907,19 @@ test('AdapterStore.pruneExpired deletes aged terminal operations, cascaded chunk
     assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM capabilities WHERE id = ?').get(oldCap.id).c, 0);
     assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM capabilities WHERE id = ?').get(activeCap.id).c, 1);
     assert.equal(store.db.prepare('SELECT COUNT(*) AS c FROM capabilities WHERE id = ?').get(permCap.id).c, 1);
+
+    // Even when nothing is deleted (no VACUUM), pruneExpired still truncates the WAL file.
+    const freshOp = store.submitOperation(activeCap.id, 'fresh-wal-1', '{"tool":"dev_read"}', 'h-wal', {
+      tool: 'dev_read', policyClass: 'automatic', sourceProfile: 'json-post-v1',
+    }).operation;
+    store.claimQueued(freshOp.id);
+    store.completeOperation(freshOp.id, 'w'.repeat(40_000));
+    const walPath = join(stateDir, 'operations.sqlite-wal');
+    assert.ok(statSync(walPath).size > 0, 'expected non-empty WAL before checkpoint');
+    const noopPrune = store.pruneExpired({ retentionDays: 14, now, vacuum: 'auto' });
+    assert.equal(noopPrune.operationsDeleted, 0);
+    assert.equal(noopPrune.vacuumed, false);
+    assert.equal(statSync(walPath).size, 0, 'WAL must be truncated even without VACUUM');
   } finally {
     store.close();
     rmSync(stateDir, { recursive: true, force: true });

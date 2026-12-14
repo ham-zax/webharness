@@ -2,8 +2,18 @@ import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { resolveUserCwd } from './boundary.mjs';
 
-const MAX_PATCH_BYTES = 256 * 1024;
+export const DEFAULT_MAX_PATCH_BYTES = 48 * 1024;
+export const MAX_PATCH_BYTES = 256 * 1024;
+const MIN_PATCH_BYTES = 1024;
 const MAX_GIT_OUTPUT_BYTES = 8 * 1024 * 1024;
+
+function normalizeMaxPatchBytes(value) {
+  if (value === undefined) return DEFAULT_MAX_PATCH_BYTES;
+  if (!Number.isInteger(value) || value < MIN_PATCH_BYTES || value > MAX_PATCH_BYTES) {
+    throw new Error(`INVALID_ARGUMENT: max_patch_bytes must be an integer from ${MIN_PATCH_BYTES} to ${MAX_PATCH_BYTES}`);
+  }
+  return value;
+}
 
 function abortError() {
   const error = new Error('Operation aborted');
@@ -193,7 +203,8 @@ async function reviewBaseline(gitRoot, signal) {
   return emptyTree.output.trim();
 }
 
-export async function runReviewChanges({ defaultCwd, cwd, paths, rev }, signal) {
+export async function runReviewChanges({ defaultCwd, cwd, paths, rev, max_patch_bytes }, signal) {
+  const patchBudgetBytes = normalizeMaxPatchBytes(max_patch_bytes);
   const resolvedCwd = await resolveUserCwd(defaultCwd, cwd);
   const rootResult = await runGit(resolvedCwd, ['rev-parse', '--show-toplevel'], signal);
   const gitRoot = rootResult.output.trim();
@@ -239,7 +250,7 @@ export async function runReviewChanges({ defaultCwd, cwd, paths, rev }, signal) 
         gitRoot,
         ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', ...diffSpec, ...revPathspec],
         signal,
-        { maxStdoutBytes: MAX_PATCH_BYTES, truncate: true },
+        { maxStdoutBytes: patchBudgetBytes, truncate: true },
       ),
     ]);
     const entries = parseNameStatus(nameStatusResult.output);
@@ -271,7 +282,7 @@ export async function runReviewChanges({ defaultCwd, cwd, paths, rev }, signal) 
       gitRoot,
       ['diff', '--no-color', '--no-ext-diff', '--no-textconv', '--src-prefix=a/', '--dst-prefix=b/', baseline, ...pathspec],
       signal,
-      { maxStdoutBytes: MAX_PATCH_BYTES, truncate: true },
+      { maxStdoutBytes: patchBudgetBytes, truncate: true },
     ),
   ]);
 
@@ -293,7 +304,7 @@ export async function runReviewChanges({ defaultCwd, cwd, paths, rev }, signal) 
   if (!patchTruncated) {
     for (const entry of entries.filter(item => item.status === '??')) {
       const usedBytes = Buffer.byteLength(patch, 'utf8');
-      const remaining = MAX_PATCH_BYTES - usedBytes;
+      const remaining = patchBudgetBytes - usedBytes;
       if (remaining <= 0) {
         patchTruncated = true;
         break;

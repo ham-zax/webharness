@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { loadPolicy } from '../providers/skill-library/policy.mjs';
 import { DEFAULT_MAX_OUTPUT_BYTES } from '../providers/pi-dev/output-limits.mjs';
+import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -674,6 +675,14 @@ export async function renderConfig(options) {
     await atomicWrite(appConfigPath, appConfig);
     await atomicWrite(path.join(oneMcpDir, 'instructions-template.md'), instructionsTemplate);
     await atomicWrite(bridgeEnvPath, bridgeEnv);
+    try {
+      const rev = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+      if (/^[0-9a-f]{40}$/i.test(rev)) {
+        await atomicWrite(path.join(stateDir, 'deployed-revision'), `${rev}\n`);
+      }
+    } catch {
+      // Non-git export or git unavailable; leave deployed-revision untouched.
+    }
   }
 
   return { profile, repoRoot, stateDir, oneMcpDir, configPath, localInnerConfigPath: localInnerConfigPath || null, localInnerAppConfigPath: localInnerAppConfigPath || null, appConfigPath, oneMcpLogFile, localInnerLogFile, bridgeEnvPath, checkOnly };

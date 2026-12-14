@@ -485,6 +485,16 @@ test('review_changes supports unborn repositories and repository-root path selec
   assert.match(result.patch, /staged/);
   assert.match(result.patch, /loose/);
   assert.equal(result.patchTruncated, false);
+
+  // Default inline patch cap is 48 KiB and can be overridden via max_patch_bytes.
+  await fs.writeFile(path.join(root, 'big.txt'), 'a'.repeat(60 * 1024) + '\n');
+  const defaultCapped = await runReviewChanges({ defaultCwd: root, paths: ['big.txt'] });
+  assert.equal(defaultCapped.patchTruncated, true);
+  assert.ok(Buffer.byteLength(defaultCapped.patch, 'utf8') <= 48 * 1024);
+
+  const raisedCap = await runReviewChanges({ defaultCwd: root, paths: ['big.txt'], max_patch_bytes: 128 * 1024 });
+  assert.equal(raisedCap.patchTruncated, false);
+  assert.ok(Buffer.byteLength(raisedCap.patch, 'utf8') > 60 * 1024);
 });
 
 test('review_changes supports read-only rev commit and range inspection', async () => {

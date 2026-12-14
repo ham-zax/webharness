@@ -940,6 +940,8 @@ export class LocalToolBroker {
       }
     } else {
       const workerCount = normalizeBatchConcurrency(concurrency, prepared.length);
+      const batchStartedAt = Date.now();
+      const rpcBudgetMs = currentCall()?.rpcBudgetMs;
       let nextIndex = 0;
 
       const runWorker = async () => {
@@ -955,8 +957,28 @@ export class LocalToolBroker {
             ...(call.id === undefined ? {} : { id: call.id }),
             ...(homogeneous ? {} : { server: call.route.server, tool: call.route.tool }),
           };
+          let stepMetaOverrides = null;
+          if (rpcBudgetMs !== undefined) {
+            if (index < workerCount) {
+              stepMetaOverrides = { rpcBudgetMs };
+            } else {
+              const remainingMs = rpcBudgetMs - (Date.now() - batchStartedAt);
+              if (remainingMs < MIN_RPC_BUDGET_MS) {
+                results[index] = {
+                  ...identity,
+                  status: 'rejected',
+                  error: {
+                    code: 'DEFERRED_RPC_BUDGET',
+                    message: `deferred: parallel batch reached RPC budget (${Math.round(rpcBudgetMs / 1000)}s); re-issue remaining calls`,
+                  },
+                };
+                continue;
+              }
+              stepMetaOverrides = { rpcBudgetMs: remainingMs };
+            }
+          }
           try {
-            results[index] = { ...identity, status: 'fulfilled', result: await this.dispatch(call.route, call.arguments, signal) };
+            results[index] = { ...identity, status: 'fulfilled', result: await this.dispatch(call.route, call.arguments, signal, stepMetaOverrides) };
           } catch (error) {
             if (signal?.aborted) return;
             results[index] = { ...identity, status: 'rejected', error: errorDetails(error) };

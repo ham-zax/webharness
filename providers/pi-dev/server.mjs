@@ -568,6 +568,7 @@ if (pathMode === 'user') {
       cwd: cwdPath.optional(),
       paths: z.array(z.string().min(1)).min(1).max(256).optional().describe('Optional literal paths relative to cwd, or absolute paths inside the selected repository'),
       rev: z.string().min(1).max(256).optional().describe('Optional Git commit or range to inspect read-only instead of the working tree (e.g. "HEAD~3..HEAD" or a commit SHA)'),
+      max_patch_bytes: z.number().int().min(1024).max(262144).optional().describe('Optional inline patch byte cap (default 49152, max 262144)'),
     }),
     annotations: {
       readOnlyHint: true,
@@ -579,7 +580,6 @@ if (pathMode === 'user') {
     const result = await runReviewChanges({ defaultCwd, ...args }, extra.signal);
     return {
       content: [{ type: 'text', text: renderReviewChangesText(result) }],
-      structuredContent: result,
     };
   }));
 

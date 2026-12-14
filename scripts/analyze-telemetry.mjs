@@ -163,6 +163,10 @@ export function analyzeTelemetryRecords(records, { top = 8 } = {}) {
   const nudgedSessions = new Set();
   const adoptedSessions = new Set();
 
+  for (const r of records) {
+    if (typeof r.wake_ms === 'number' && r.wake_ms >= 50) wakeTimes.push(r.wake_ms);
+  }
+
   for (const r of toolCalls) {
     if (r.session) sessions.add(r.session);
     const reqB = Number(r.req_bytes || 0);
@@ -174,7 +178,6 @@ export function analyzeTelemetryRecords(records, { top = 8 } = {}) {
     totalReqTokens += reqT;
     totalResTokens += resT;
     if (typeof r.duration_ms === 'number') durations.push(r.duration_ms);
-    if (typeof r.wake_ms === 'number' && r.wake_ms >= 50) wakeTimes.push(r.wake_ms);
 
     const isErr = Boolean(r.is_error || r.status >= 400 || r.outcome === 'disconnected');
     if (isErr) errorCalls += 1;
@@ -208,9 +211,20 @@ export function analyzeTelemetryRecords(records, { top = 8 } = {}) {
     const perRouteResBytes = Math.round(resB / routes.length);
     const perRouteResTokens = Math.round(resT / routes.length);
 
+    const failedSet = Array.isArray(r.failed_route_indices) && r.failed_route_indices.length > 0
+      ? new Set(r.failed_route_indices)
+      : null;
+
     let callHasSatori = false;
-    for (const rt of routes) {
+    for (let idx = 0; idx < routes.length; idx += 1) {
+      const rt = routes[idx];
       const key = `${rt.server}/${rt.tool}`;
+      const routeErrored = isErr && (failedSet ? failedSet.has(idx) : true);
+      const cmdErrored = isErr && Boolean(rt.cmd) && (
+        failedSet
+          ? failedSet.has(idx)
+          : (routes.length === 1 || (typeof r.exit_code === 'number' && r.exit_code !== 0))
+      );
       if (rt.server === 'satori') {
         satoriCalls += 1;
         callHasSatori = true;
@@ -224,10 +238,10 @@ export function analyzeTelemetryRecords(records, { top = 8 } = {}) {
       if (rt.bin) {
         bump(byBin, rt.bin, cur => ({
           count: (cur?.count || 0) + 1,
-          errors: (cur?.errors || 0) + (isErr ? 1 : 0),
+          errors: (cur?.errors || 0) + (routeErrored ? 1 : 0),
         }));
       }
-      if (isErr && rt.cmd) {
+      if (cmdErrored) {
         const cmdKey = `${rt.repo ? `[${rt.repo}] ` : ''}${rt.cmd}`;
         bump(failingCommands, cmdKey, cur => ({
           count: (cur?.count || 0) + 1,
@@ -237,7 +251,7 @@ export function analyzeTelemetryRecords(records, { top = 8 } = {}) {
       }
       bump(byTool, key, cur => ({
         calls: (cur?.calls || 0) + 1,
-        errors: (cur?.errors || 0) + (isErr ? 1 : 0),
+        errors: (cur?.errors || 0) + (routeErrored ? 1 : 0),
         resBytes: (cur?.resBytes || 0) + perRouteResBytes,
         resTokens: (cur?.resTokens || 0) + perRouteResTokens,
         totalMs: (cur?.totalMs || 0) + Math.round((r.duration_ms || 0) / routes.length),
