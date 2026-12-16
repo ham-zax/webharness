@@ -1,6 +1,9 @@
 import { createHash, randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { pageStyle, renderReview } from './oauth-review.mjs';
+
+const styleHash = createHash('sha256').update(pageStyle).digest('base64');
 
 const endpoint = '/admin/oauth/owner-link';
 const lifetime = 5 * 60_000;
@@ -40,7 +43,7 @@ export function mintOwnerLink(root, externalUrl, input) {
 export function installOwnerLink(router, root, externalUrl, authRouter, oauthFlow) {
   router.all(endpoint, (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'Referrer-Policy': 'strict-origin',
-      'Content-Security-Policy': "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'" });
+      'Content-Security-Policy': `default-src 'none'; style-src 'sha256-${styleHash}'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'` });
     const post = req.method === 'POST';
     if (!post && req.method !== 'GET') return res.sendStatus(405);
     const origin = new URL(externalUrl).origin;
@@ -49,6 +52,7 @@ export function installOwnerLink(router, root, externalUrl, authRouter, oauthFlo
     if (typeof ticket !== 'string' || !ticketPattern.test(ticket)) return res.sendStatus(404);
     const file = filename(root, ticket);
     const action = post ? req.body?.action : undefined;
+    const submittedScopes = req.body?.scopes;
     if (post && !['approve', 'deny'].includes(action)) return res.sendStatus(400);
     let record;
     try {
@@ -65,6 +69,11 @@ export function installOwnerLink(router, root, externalUrl, authRouter, oauthFlo
         return res.status(400).send('The requested scopes do not match the effective grant.');
       }
       if (!post) {
+        if (process.env.WEBHARNESS_ACCESS_OWNER_EMAIL) {
+          return res.type('html').send(renderReview({ client, resource: origin, callback: params.get('redirect_uri'),
+            scopes: validated, durable: process.env.WEBHARNESS_OAUTH_SINGLE_OWNER === '1',
+            action: endpoint, fields: { ticket } }));
+        }
         return res.type('html').send('<!doctype html><meta charset="utf-8"><title>Review access</title><h1>Review connector access</h1>' +
           '<dl><dt>Connector</dt><dd>' + escape(client.client_name || client.client_id) +
           '</dd><dt>Client ID</dt><dd>' + escape(client.client_id) +
@@ -73,13 +82,18 @@ export function installOwnerLink(router, root, externalUrl, authRouter, oauthFlo
           '</dd></dl><form method="post" action="' + endpoint + '"><input type="hidden" name="ticket" value="' + ticket +
           '"><button name="action" value="approve">Approve</button> <button name="action" value="deny">Deny</button></form>');
       }
+      let selected = validated;
+      if (action === 'approve' && process.env.WEBHARNESS_ACCESS_OWNER_EMAIL) {
+        selected = [submittedScopes].flat();
+        if (!selected.length || selected.some(scope => !validated.includes(scope))) return res.sendStatus(400);
+      }
       if (record.expires <= Date.now()) return res.sendStatus(410);
       // Unlink is the single-use claim across concurrent requests and processes.
       try { fs.unlinkSync(file); } catch (error) {
         if (error.code === 'ENOENT') return res.sendStatus(410);
         throw error;
       }
-      const result = await oauthFlow.submitConsent({ authRequestId: createRequest(), action, scopes: validated });
+      const result = await oauthFlow.submitConsent({ authRequestId: createRequest(), action, scopes: selected });
       if (!['approved_redirect', 'denied_redirect'].includes(result.status)) return res.sendStatus(400);
       if (!req.headers.accept?.includes('text/html')) return res.redirect(303, result.redirectUrl);
       const target = escape(result.redirectUrl);

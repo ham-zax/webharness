@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { pageStyle } from './oauth-review.mjs';
 
 const RESOURCE_IDENTITY_SOURCE = `import { AgentConfigManager } from '../core/server/agentConfig.js';
 /**
@@ -61,7 +62,7 @@ export function bindResource(value) {
 }
 `;
 
-const SCOPE_SELECTION_SOURCE = `/**
+const PREVIOUS_SCOPE_SELECTION = `/**
  * Renders the scope section of the consent page. A single-owner deployment shows
  * one full-access decision; every other deployment keeps per-tag checkboxes.
  */
@@ -105,13 +106,60 @@ function singleOwnerOAuthPolicy() {
 }
 `;
 
+// Older single-owner installs offered a blanket grant. With an owner email,
+// keep the durable token policy but never expand a connector's request.
+const SCOPE_SELECTION_SOURCE = PREVIOUS_SCOPE_SELECTION
+  .replace("return process.env.WEBHARNESS_OAUTH_SINGLE_OWNER === '1' ?",
+    "return !process.env.WEBHARNESS_ACCESS_OWNER_EMAIL && singleOwnerOAuthPolicy() ?")
+  .replace('</strong> servers', ' servers</strong>');
+const consentCsp = `const OAUTH_CONSENT_PAGE_CSP_SUFFIX = "style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';";`;
+
 const ownerSignIn = fs.readFileSync(new URL('./oauth-owner-sign-in.html', import.meta.url), 'utf8');
 const ownerScript = ownerSignIn.match(/<script>([\s\S]+?)<\/script>/)[1];
 const ownerScriptHash = createHash('sha256').update(ownerScript).digest('base64');
 const ownerPagePolicy = `default-src 'none'; script-src 'sha256-${ownerScriptHash}'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`;
+const styleHash = createHash('sha256').update(pageStyle).digest('base64');
+const signInPage = ownerSignIn.replace('<main>', `<style>${pageStyle}</style><main><header>WebHarness</header>`)
+  .replace('</main>', `<details><summary>Signing in from another device?</summary>
+  <p>For connectors that request explicit scopes and use S256 PKCE, run <code>webharness approval-link</code> on the host and paste this page’s full address.
+  Open the private link on this device within five minutes. It works once.</p></details></main>`);
+
+function signInPatch(policy, html) {
+  return `        if (!session && req.method === 'GET') {
+            res.set('Content-Security-Policy', ${JSON.stringify(policy)});
+            res.set('Referrer-Policy', 'no-referrer');
+            res.status(401).type('html').send(${JSON.stringify(html)});
+            return;
+        }
+        if (!session) {
+            res
+                .status(401)`;
+}
 
 /** Ordered, shape-qualified patches. Each entry is applied at most once. */
 export const PATCHES = [
+  {
+    id: 'owner-review', file: 'build/sdk/legacy/auth/sdkOAuthServerProvider.js', label: 'owner permission review',
+    upstream: '        const consentPageHtml = this.generateConsentPageHtml(client, authRequestId, scopeTags, availableTags, csrfToken);',
+    patched: `        const consentPageHtml = process.env.WEBHARNESS_ACCESS_OWNER_EMAIL
+            ? renderReview({ client, resource: params.resource, callback: params.redirectUri, scopes: requestedScopes,
+                durable: singleOwnerOAuthPolicy(), action: '/admin/oauth/consent',
+                fields: { auth_request_id: authRequestId, csrf_token: csrfToken } })
+            : this.generateConsentPageHtml(client, authRequestId, scopeTags, availableTags, csrfToken);`,
+  },
+  {
+    id: 'owner-review-import', file: 'build/sdk/legacy/auth/sdkOAuthServerProvider.js', label: 'owner review renderer',
+    upstream: 'export class SDKOAuthServerProvider',
+    patched: "import { renderReview } from '../../../transport/http/routes/oauth-review.mjs';\nexport class SDKOAuthServerProvider",
+  },
+  {
+    id: 'owner-selection-required', file: 'build/auth/oauthAuthorizationFlow.js', label: 'require a permission selection',
+    upstream: '                const selectedScopes = normalizeSubmittedScopes(input.scopes);',
+    patched: `                const selectedScopes = normalizeSubmittedScopes(input.scopes);
+                if (process.env.WEBHARNESS_ACCESS_OWNER_EMAIL && !selectedScopes.length) {
+                    return { status: 'invalid_scope', errorDescription: 'Select at least one permission to approve.' };
+                }`,
+  },
   {
     id: 'access-consent-guard', file: 'build/sdk/legacy/transport/http/server.js', label: 'Cloudflare Access owner verification',
     upstream: 'const consentGuard = createOperatorConsentGuard(adminDomain.adminService, adminEnabled);',
@@ -124,8 +172,19 @@ export const PATCHES = [
   },
   {
     id: 'access-authorize-entry', file: 'build/transport/http/routes/operatorConsentRoutes.js', label: 'protected authorization entry',
-    upstream: "    router.get('/authorize', (req, res) => {",
-    patched: `    if (process.env.MCP_BRIDGE_PROFILE === 'server' && process.env.WEBHARNESS_ACCESS_TEAM) {
+    upstream: `export function createOperatorConsentRoutes(authRouter, oauthRouter, guard) {
+    const router = Router();
+    router.get('/authorize', (req, res) => {`,
+    previous: [`export function createOperatorConsentRoutes(authRouter, oauthRouter, guard) {
+    const router = Router();
+    if (process.env.MCP_BRIDGE_PROFILE === 'server' && process.env.WEBHARNESS_ACCESS_TEAM) {
+        router.all('/authorize', guard, authRouter);
+    }
+    router.get('/authorize', (req, res) => {`],
+    patched: `import { accessSettings } from './webHarnessAccess.mjs';
+export function createOperatorConsentRoutes(authRouter, oauthRouter, guard) {
+    const router = Router();
+    if (accessSettings()) {
         router.all('/authorize', guard, authRouter);
     }
     router.get('/authorize', (req, res) => {`,
@@ -165,15 +224,8 @@ export const PATCHES = [
     upstream: `        if (!session) {
             res
                 .status(401)`,
-    patched: `        if (!session && req.method === 'GET') {
-            res.set('Content-Security-Policy', ${JSON.stringify(ownerPagePolicy)});
-            res.set('Referrer-Policy', 'no-referrer');
-            res.status(401).type('html').send(${JSON.stringify(ownerSignIn)});
-            return;
-        }
-        if (!session) {
-            res
-                .status(401)`,
+    previous: [signInPatch(ownerPagePolicy, ownerSignIn)],
+    patched: signInPatch(`${ownerPagePolicy}; style-src 'sha256-${styleHash}'`, signInPage),
   },
   {
     id: 'constants-non-expiring-session',
@@ -509,8 +561,9 @@ import { bindResource, canonicalResource, sameResource } from '../../../auth/res
     id: 'oauth-provider-consent-helpers',
     file: 'build/sdk/legacy/auth/sdkOAuthServerProvider.js',
     label: 'pinned 1MCP consent helpers',
-    upstream: `const OAUTH_CONSENT_PAGE_CSP_SUFFIX = "style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';";`,
-    patched: `${SCOPE_SELECTION_SOURCE}const OAUTH_CONSENT_PAGE_CSP_SUFFIX = "style-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none';";`,
+    upstream: consentCsp,
+    previous: [PREVIOUS_SCOPE_SELECTION + consentCsp],
+    patched: SCOPE_SELECTION_SOURCE + consentCsp,
   },
   {
     id: 'oauth-provider-durable-registration',
@@ -846,11 +899,18 @@ import { equivalentResources } from '../../../../../auth/resourceIdentity.js';`,
 /** Files this module creates rather than patches. */
 export const CREATED_FILES = [
   {
+    id: 'review-module', file: 'build/transport/http/routes/oauth-review.mjs', label: 'owner review module',
+    content: fs.readFileSync(new URL('./oauth-review.mjs', import.meta.url), 'utf8'),
+  },
+  {
     id: 'access-module', file: 'build/transport/http/routes/webHarnessAccess.mjs', label: 'Cloudflare Access consent module',
+    previousSha256: ['52afd9c143fd2f353b032b329b11530d367532ba4217bdddef36fb35c4701d7c',
+      '970ea04a556e817dd15bcb1ddd4ee030c905856ca5bb45614d408b61d9796945'],
     content: fs.readFileSync(new URL('./oauth-cloudflare-access.mjs', import.meta.url), 'utf8'),
   },
   {
     id: 'owner-link-module', file: 'build/transport/http/routes/webHarnessOwnerLink.mjs', label: 'one-time owner approval',
+    previousSha256: ['a6ae08f8545dd0157caf66c946068cf89c76e0e4e7d33f2c6a4ee599627950eb'],
     content: fs.readFileSync(new URL('./oauth-owner-link.mjs', import.meta.url), 'utf8'),
   },
   {
@@ -911,7 +971,8 @@ export function preflightOAuthPolicyPatches(agentRoot) {
       continue;
     }
     if (!fs.existsSync(target)) continue;
-    if (fs.readFileSync(target, 'utf8') !== entry.content) {
+    const existing = fs.readFileSync(target, 'utf8');
+    if (existing !== entry.content && !entry.previousSha256?.includes(createHash('sha256').update(existing).digest('hex'))) {
       problems.push(`${entry.label}: an existing file differs from the reviewed module; refusing to overwrite (${entry.id})`);
     }
   }
@@ -951,7 +1012,7 @@ export function applyOAuthPolicyPatches(agentRoot, { log = () => {} } = {}) {
 
   for (const entry of CREATED_FILES) {
     const target = path.join(agentRoot, entry.file);
-    if (fs.existsSync(target)) {
+    if (fs.existsSync(target) && fs.readFileSync(target, 'utf8') === entry.content) {
       already.push(entry.id);
       continue;
     }
@@ -968,7 +1029,7 @@ export function applyOAuthPolicyPatches(agentRoot, { log = () => {} } = {}) {
       already.push(entry.id);
       continue;
     }
-    const previousShape = [entry.upstream, ...(entry.previous ?? [])].find(shape => source.includes(shape));
+    const previousShape = [...(entry.previous ?? []), entry.upstream].find(shape => source.includes(shape));
     fs.writeFileSync(target, source.replace(previousShape, entry.patched));
     applied.push(entry.id);
     log(`  patched ${entry.label}`);

@@ -4,7 +4,9 @@ The gate is multi-tenant by design: each app mints its own OAuth client, identif
 
 ## Set up the owner account
 
-1MCP 0.40 requires an administrator to sign in before approving a connector. For an existing bridge, deploy the updated generated config with `just deploy <profile>` using the bridge's current profile. For a fresh install, `webharness setup` already renders the config.
+To approve from a phone or another computer, use [Cloudflare owner sign-in](headless-server.md#browser-routes-behind-access) or the host's admin account. Start in the connector, complete sign-in in the same browser, then check the machine and return address. Clear any permissions you do not want to grant. Choose **Deny** if you did not start the request. A connector with a loopback callback must finish on the device running that connector.
+
+The following steps set up the local administrator. For an existing bridge, deploy the updated generated config with `just deploy <profile>` using the bridge's current profile. For a fresh install, `webharness setup` already renders the config.
 
 Create the first admin once on the bridge host as the same Linux user that runs the bridge. For a custom state directory, point `--config-dir` at its `1mcp` subdirectory.
 
@@ -48,15 +50,17 @@ For a terminal approval, paste the minted link at the prompt:
 read -r -s -p 'One-time approval link: ' approval_link
 printf '\n'
 curl -fsS "$approval_link"
-curl -si --data 'action=approve' "$approval_link"
+# With owner review enabled, include one scopes field per selected group.
+# This example grants only the requested development tools.
+curl -si --data 'action=approve&scopes=tag:dev' "$approval_link"
 unset approval_link
 ```
 
-The POST returns the registered callback in the HTTP 303 `Location` header. Open that callback in the originating connector’s browser session to finish. Use `action=deny` to decline. If the connector starts a new request, mint a new link for that request.
+The POST returns the registered callback in the HTTP 303 `Location` header. Open that callback in the originating connector’s browser session to finish. Use `action=deny` to decline. If the connector starts a new request, mint a new link for that request. Without `WEBHARNESS_ACCESS_OWNER_EMAIL`, workstation approval grants the entire recorded request regardless of submitted checkboxes.
 
 ## Cross-device approval
 
-A hosted connector registers an HTTPS callback on its own platform, so approval works from any browser:
+A hosted connector registers an HTTPS callback on its own platform. With [Cloudflare Access](headless-server.md#browser-routes-behind-access), the phone or desktop browser signs in at `/authorize` and submits the decision to `/oauth/consent`. Both requests require the same owner identity. Without Access, the browser follows the admin sign-in flow below.
 
 ```text
 web client   -> POST /register          platform callback registered

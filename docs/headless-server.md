@@ -48,6 +48,8 @@ Machine B has no browser, and web connectors (ChatGPT, Claude, Gemini) register 
 
 ### Browser routes behind Access
 
+Both `personal` and `server` support email sign-in. Keep the existing profile, port, and unrelated tunnel routes. Use a separate Access application for each machine, with both paths below in that application. Keep protocol traffic outside the interactive login.
+
 | Path | Cloudflare Access | Routed to |
 |---|---|---|
 | `/authorize`, `/oauth/consent` | **Protected (owner email OTP only)** | `http://127.0.0.1:3050` |
@@ -57,20 +59,29 @@ Never apply Access to the whole hostname—interactive login on `/mcp`, `/regist
 
 ### One-time Cloudflare Zero Trust setup (on Machine A browser)
 
-1. Open **Cloudflare Zero Trust** -> **Settings** -> **Authentication** -> confirm **One-time PIN** is enabled as a login method (built-in, free, no external IdP required).
+1. In your Cloudflare Zero Trust organization, enable [One-time PIN](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/one-time-pin/) as a login method.
 2. Go to **Access** -> **Applications** -> **Add an application** -> **Self-hosted**.
 3. Name it (e.g. `WebHarness Machine B Approval`) and set **Session Duration** to `720h` (30 days—this only governs browser approval logins, not MCP tokens).
 4. Add these paths for the public hostname in that same application:
    - `mcp-server.example.com` with path `authorize`
    - `mcp-server.example.com` with path `oauth/consent`
-5. Add an **Allow** policy:
-   - Include -> **Emails** -> `your-owner-email@example.com` (exact email that will receive the OTP).
-   - Authentication -> **One-time PIN** (selected).
+5. Select **One-time PIN** as the application's only login method. Set the **Allow** policy's single **Include** rule to **Emails** with `owner@example.com` replaced by your exact address. Check for other Allow or Bypass policies. A second Include rule for the login method would allow other addresses to qualify. See [Cloudflare policy rules](https://developers.cloudflare.com/cloudflare-one/access-controls/policies/).
 6. Save the application and copy two values from its **Overview** tab:
    - **Team domain prefix (`teamName`)**: the `<team>` part of `<team>.cloudflareaccess.com`.
    - **Application Audience (`AUD`) Tag**: the 64-character hex string.
 
-Set `WEBHARNESS_ACCESS_TEAM` and `WEBHARNESS_ACCESS_AUD` to those same values in a user-systemd drop-in for `mcp-dev-bridge.service` under `[Service]` as `Environment=` assignments. Run `systemctl --user daemon-reload` before restarting the bridge. Use an Access application whose policy admits only the owner.
+**Before upgrading an existing Access deployment**, add the owner email to the bridge service. Use the same address as the Cloudflare Allow policy. Keep existing team and audience values for this machine. For a new installation, create `~/.config/systemd/user/mcp-dev-bridge.service.d/46-webharness-owner.conf` outside the checkout and replace all three example values.
+
+```ini
+[Service]
+Environment=WEBHARNESS_ACCESS_TEAM=your-team
+Environment=WEBHARNESS_ACCESS_AUD=replace-with-the-application-audience
+Environment=WEBHARNESS_ACCESS_OWNER_EMAIL=owner@example.com
+```
+
+Run `systemctl --user daemon-reload` before restarting the bridge. Partial Access configuration prevents startup. The bridge checks the signed email on review and submission, ignoring letter case only. Lists, domains and wildcards are invalid. The bridge cannot control who receives an email from Cloudflare.
+
+Setting only the owner email enables the permission picker while preserving local admin sign-in and workstation approval. Email OTP requires both the team and audience plus the corresponding Cloudflare application. Existing grants and token lifetimes are unchanged.
 
 ### Configure `~/.cloudflared/config.yml` on Machine B
 
@@ -101,11 +112,15 @@ Validate and restart on Machine B, then verify from Machine A before connecting 
 ```bash
 # On Machine B:
 cloudflared tunnel ingress validate
-./bin/webharness restart
+# Reload the tunnel using its service manager if you changed its ingress rules.
+systemctl --user daemon-reload
+./bin/webharness restart --wait
 
 # From Machine A:
 curl -sS -o /dev/null -w "health=%{http_code}\n" https://mcp-server.example.com/health/ready      # expect 200
 curl -sS -o /dev/null -w "authorize=%{http_code}\n" https://mcp-server.example.com/authorize  # expect Access redirect or denial
+curl -sS -o /dev/null -w "consent=%{http_code}\n" https://mcp-server.example.com/oauth/consent # expect Access redirect or denial
+curl -fsS https://mcp-server.example.com/.well-known/oauth-authorization-server # expect JSON
 ```
 
 ### How the Email OTP approval flow works (Machine A -> Machine B)
@@ -113,12 +128,23 @@ curl -sS -o /dev/null -w "authorize=%{http_code}\n" https://mcp-server.example.c
 1. In ChatGPT, Claude, or Gemini on **Machine A's browser**, add a new custom MCP app pointing to `https://mcp-server.example.com/mcp`.
 2. The AI platform calls `POST /register` (unguarded) and redirects Machine A's browser to `https://mcp-server.example.com/authorize?...`.
 3. **Cloudflare Access intercepts `/authorize`** and displays an email login prompt on Machine A.
-4. Enter your allowlisted email (`your-owner-email@example.com`). Cloudflare immediately emails a **6-digit One-Time PIN (OTP)** to that inbox.
+4. Enter the exact owner email from the Allow policy. Check that inbox for the PIN.
 5. Paste the 6-digit code in Machine A's browser. Cloudflare issues a signed Access JWT cookie and forwards the request through Tunnel B.
 6. `cloudflared` on Machine B validates the JWT (`teamName` + `audTag`). The bridge independently checks the assertion signature, issuer, audience, expiry, and user identity, then displays consent at `/authorize`.
-7. Click **Approve** (`POST /oauth/consent`). 1MCP returns Machine A's browser to the AI platform's registered HTTPS callback, and the platform exchanges the code at `POST /token`.
+7. Check the connector, machine hostname and return address. Requested groups start selected. Clear any you do not need. Choose **Deny** to cancel, or leave at least one selected and choose **Approve**. The bridge verifies the signed owner identity again on `POST /oauth/consent`. The browser returns to the registered HTTPS callback and the platform exchanges the code at `POST /token`.
 
-Zero browser on Machine B, zero SSH tunnel, and zero URL rewriting. Because `server` sets `WEBHARNESS_OAUTH_SINGLE_OWNER=1` and `auth.sessionTtl = 525600`, issued tokens last **365 days** with rolling 365-day refresh authority until revoked.
+### Verify a phone or second computer
+
+Start a fresh connection from the connector in a private browser window on each device. Keep the original tab open while checking email. Confirm that the browser returns to the connector and that only the selected groups are available. Repeat with **Deny** and confirm the new connection is declined. This flow approves a connector on the target machine. It does not sign you into the host operating system.
+
+| Symptom | What to check |
+|---|---|
+| The browser shows the admin password form | Verify the hostname, bridge profile, team and audience. An owner email alone leaves admin sign-in active. |
+| Cloudflare accepts the PIN but WebHarness returns 403 | Compare the signed-in address with the bridge owner setting. Check that both paths use the same Access application and its audience matches the tunnel and bridge. Restart the connection after a bridge restart. |
+| Discovery or token exchange shows an HTML login | Restrict the interactive Access application to the two approval paths. |
+| You need to verify who can sign in | Inspect the application's effective policies in Cloudflare. A login prompt or redirect alone cannot prove an email restriction. |
+
+The Cloudflare browser session and connector grant expire independently. See [token lifetime and revocation](oauth-clients.md#lifetime-and-revocation) for profile differences.
 
 *(Note: Clients using loopback redirects like `http://127.0.0.1:PORT/callback` must run on the same machine as the browser; use hosted web connectors for cross-device approval.)*
 

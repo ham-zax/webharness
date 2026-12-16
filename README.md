@@ -110,6 +110,7 @@ Generated state and OAuth sessions live outside Git under `${XDG_STATE_HOME:-$HO
 
 - [Bells, Whistles, Cost Savings & Extensions](docs/extending.md) — cut token/subscription costs, enable add-ons, add custom MCPs, debug, and extend
 - [Getting Started](docs/getting-started.md) — Cloudflare setup, profiles, and first run
+- [Approve from a phone or another computer](docs/headless-server.md#browser-routes-behind-access) — configure Cloudflare email PINs and one owner address for `personal` or `server`. **Before upgrading an existing Access deployment**, set `WEBHARNESS_ACCESS_OWNER_EMAIL` on the bridge.
 - [Headless Server](docs/headless-server.md) — separate Linux/ARM64 server, existing Cloudflare domain setup, and Machine A -> Machine B Email OTP approval
 - [Operations](docs/operations.md) — lifecycle, safe restarts, connector policy, browsers, `pueued`, and `justfile`
 - [Configuration](docs/configuration.md) — `.env` variables, profiles, output caps, and idle tuning

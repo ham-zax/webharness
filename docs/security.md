@@ -25,7 +25,7 @@ Use only on a dedicated development host where unrestricted shell authority is i
 
 Trusted-owner authority on a separate Linux machine. Dev uses user paths and unrestricted execution. Local exposes persistent Terminal and owner-added stdio servers, plus the hidden Dev recovery mirror; Browser and Host providers are absent. The Linux account is the authority boundary, and a Local grant includes the selected downstream operation's full authority.
 
-Use a separate tunnel, public origin, and OAuth state for each computer. 1MCP 0.40 uses an admin session for OAuth consent. Protect the browser-facing authorization and admin routes with owner-only Cloudflare Access, or reach them through an SSH local forward. See [Headless Server](headless-server.md) for ingress rules and [OAuth clients](oauth-clients.md#set-up-the-owner-account) for bootstrap.
+Use a separate tunnel, public origin, Access application and OAuth state for each computer. On both `server` and `personal`, [Cloudflare owner sign-in](headless-server.md#browser-routes-behind-access) protects `/authorize` and `/oauth/consent`. The bridge checks the signed identity against one configured address on both requests. Keep admin routes private. The [admin account](oauth-clients.md#set-up-the-owner-account) and single-use workstation links are separate approval methods. Anyone holding a valid workstation link can decide that request without an email challenge.
 
 ## `personal` — Personal Workstation
 
