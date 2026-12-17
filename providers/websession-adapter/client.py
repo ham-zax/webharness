@@ -7,6 +7,7 @@ Environment:
   WS_CWD           optional default remote working directory (overrides session file)
   WS_WAIT          initial POST wait=N seconds, 0..90 (default 15)
   WS_TURN_ID       optional monotonically increasing turn number
+  WS_OPERATION_KEY optional unique key to retain before starting a single call
   WS_MAX_OUTPUT    display limit in UTF-8 bytes, default 4096 (0 prints everything)
   WH_SESSION_FILE  optional session file path, default ~/.wh/session.json (mode 0600)
 
@@ -26,7 +27,7 @@ Usage:
   client.py llist [SERVER] [QUERY] [--limit N] | lschema SERVER[/TOOL] [TOOL]
   client.py lcall SERVER[/TOOL] [TOOL] [JSON|@FILE|-] | lbatch SERVER[/TOOL] [TOOL] [JSON|@FILE|-] [--concurrency N]
   client.py pull REMOTE_TMP_PATH [LOCAL_PATH]
-  client.py call [--unwrap] TOOL [JSON|@FILE|-]
+  client.py call [--unwrap] TOOL [JSON|@FILE|-] | recover ORIGINAL_KEY
   client.py sh COMMAND... | sh - | sh < script.sh
 """
 
@@ -63,7 +64,7 @@ USAGE = (
     "rg PATTERN [PATH]|edit [JSON|@FILE|-]|write PATH|review [PATH...]|"
     "batch [--seq] [JSON|@FILE|-]|pipe [JSON|@FILE|-]|llist [SERVER]|lschema SERVER/TOOL|"
     "lcall SERVER/TOOL [JSON|@FILE|-]|lbatch SERVER/TOOL [JSON|@FILE|-]|pull /tmp/REMOTE [LOCAL]|"
-    "call TOOL [JSON|@FILE|-]|sh COMMAND|sh -"
+    "call TOOL [JSON|@FILE|-]|recover ORIGINAL_KEY|sh COMMAND|sh -"
 )
 
 
@@ -565,7 +566,7 @@ class _KeepAlivePool:
             conn = http.client.HTTPConnection(phost, pport, timeout=TIMEOUT_SECONDS)
         return conn, True, proxy_auth
 
-    def request(self, url, cap=None, method="GET", body=None, idempotent_submission=True, accept="application/json"):
+    def request(self, url, cap=None, method="GET", body=None, idempotent_submission=True, accept="application/json", operation_key=None):
         parts = urllib.parse.urlsplit(url)
         scheme = parts.scheme.lower()
         host = parts.hostname
@@ -579,13 +580,15 @@ class _KeepAlivePool:
         headers = {"Accept": accept, "User-Agent": USER_AGENT, "Connection": "keep-alive"}
         if cap:
             headers["Authorization"] = "Bearer " + cap
+        if operation_key is not None:
+            headers["Idempotency-Key"] = operation_key
         payload = None
         if body is not None:
             payload = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
             headers["Content-Length"] = str(len(payload))
             if idempotent_submission:
-                headers["Idempotency-Key"] = uuid.uuid4().hex
+                headers.setdefault("Idempotency-Key", uuid.uuid4().hex)
                 if os.environ.get("WS_TURN_ID") is not None:
                     headers["X-Turn-Id"] = os.environ["WS_TURN_ID"]
 
@@ -690,14 +693,15 @@ class _KeepAlivePool:
 _HTTP_POOL = _KeepAlivePool()
 
 
-def request(url, cap=None, method="GET", body=None, idempotent_submission=True, accept="application/json"):
+def request(url, cap=None, method="GET", body=None, idempotent_submission=True, accept="application/json", operation_key=None):
     return _HTTP_POOL.request(
-        url, cap=cap, method=method, body=body, idempotent_submission=idempotent_submission, accept=accept
+        url, cap=cap, method=method, body=body, idempotent_submission=idempotent_submission,
+        accept=accept, operation_key=operation_key,
     )
 
 
-def request_json(url, cap=None, method="GET", body=None, idempotent_submission=True):
-    content_type, raw = request(url, cap, method, body, idempotent_submission=idempotent_submission)
+def request_json(url, cap=None, method="GET", body=None, idempotent_submission=True, operation_key=None):
+    content_type, raw = request(url, cap, method, body, idempotent_submission=idempotent_submission, operation_key=operation_key)
     if "json" not in content_type:
         text = raw[:200].decode("utf-8", "replace")
         message = "expected JSON from %s but got %s: %s" % (url, content_type or "no content type", text)
@@ -825,17 +829,44 @@ def apply_client_cwd(tool, arguments, cwd):
     return arguments
 
 
+def validate_operation_key(key):
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", key):
+        fail("operation key must contain 1 to 64 ASCII letters, digits, dots, underscores or hyphens")
+    return key
+
+
+def recover_operation(key):
+    deadline = time.monotonic() + POLL_SECONDS
+    receipt = request_json(
+        base_url() + "/v1/calls/by-key", capability(),
+        idempotent_submission=False, operation_key=validate_operation_key(key),
+    )
+    status_url = receipt.get("status_url") if isinstance(receipt, dict) else None
+    if not isinstance(status_url, str) or not status_url:
+        fail("invalid operation recovery receipt")
+    data = operation_snapshot(request_json(status_url, idempotent_submission=False))
+    return resolve_operation(data, deadline)
+
+
 def call(tool, arguments, wait_override=None):
     arguments = apply_client_cwd(tool, arguments, sticky_cwd())
     initial_wait = effective_wait() if wait_override is None else wait_override
     deadline = time.monotonic() + POLL_SECONDS
-    data = operation_snapshot(request_json(
-        base_url() + ("/v1/calls?wait=%d" % initial_wait),
-        capability(),
-        "POST",
-        {"version": 1, "tool": tool, "arguments": arguments},
-    ), submission=True)
-    return resolve_operation(data, deadline)
+    cap = capability()
+    base = base_url()
+    key = validate_operation_key(os.environ.get("WS_OPERATION_KEY", uuid.uuid4().hex))
+    try:
+        data = operation_snapshot(request_json(
+            base + ("/v1/calls?wait=%d" % initial_wait),
+            cap,
+            "POST",
+            {"version": 1, "tool": tool, "arguments": arguments},
+            operation_key=key,
+        ), submission=True)
+        return resolve_operation(data, deadline)
+    except (SystemExit, KeyboardInterrupt):
+        print("Original operation key: %s; use recover with that key instead of submitting again." % key, file=sys.stderr)
+        raise
 
 
 def load_json_source(spec, default_empty_object=False):
@@ -1719,6 +1750,8 @@ def main(argv):
         cmd_lbatch(rest)
     elif command == "pull":
         cmd_pull(rest)
+    elif command == "recover" and len(rest) == 1:
+        print(render_output(recover_operation(rest[0]), output_limit()))
     elif command == "call":
         limit = output_limit()
         unwrap = False

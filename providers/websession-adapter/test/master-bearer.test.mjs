@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -96,7 +96,7 @@ async function reservePort() {
   return port;
 }
 
-async function startToolFixture(t) {
+async function startToolFixture(t, { toolName = 'fixture_read', onCall } = {}) {
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST') {
       res.writeHead(200).end();
@@ -118,9 +118,10 @@ async function startToolFixture(t) {
       };
     } else if (message.method === 'tools/list') {
       result = {
-        tools: [{ name: 'fixture_read', description: 'Read.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } }],
+        tools: [{ name: toolName, description: 'Fixture.', inputSchema: { type: 'object' }, annotations: { readOnlyHint: !onCall } }],
       };
     } else if (message.method === 'tools/call') {
+      if (onCall && !await onCall(message.params.arguments, req)) return;
       result = { content: [{ type: 'text', text: 'fixture result' }] };
     } else {
       res.writeHead(200, { 'content-type': 'application/json' });
@@ -158,6 +159,74 @@ async function startAdapterServer(t, stateDir, port, mcpUrl) {
   await once(child.stdout, 'data', { signal: AbortSignal.timeout(10000) });
   return child;
 }
+
+test('a dropped initial POST receipt is recovered by its original key without dispatching again', { timeout: 15000 }, async t => {
+  const stateDir = freshState(t);
+  const store = new AdapterStore(stateDir);
+  const issuer = store.issueMainCapability(120);
+  const other = store.issueMainCapability(120);
+  store.close();
+  const attempts = new Map();
+  let entered;
+  let release;
+  const fixture = await startToolFixture(t, { toolName: 'fixture_write', async onCall(args, req) {
+    const mode = args.mode;
+    attempts.set(mode, (attempts.get(mode) || 0) + 1);
+    const go = await new Promise(resolve => { entered(); release = resolve; });
+    if (!go) return false;
+    writeFileSync(join(stateDir, mode), 'fixture marker');
+    if (mode === 'unknown') {
+      req.socket.destroy();
+      return false;
+    }
+    return true;
+  } });
+  t.after(() => release?.(false));
+  const port = await reservePort();
+  await startAdapterServer(t, stateDir, port, `http://127.0.0.1:${fixture.address().port}/mcp`);
+  const base = `http://127.0.0.1:${port}`;
+  const recover = (key, token = issuer.token) => fetch(`${base}/v1/calls/by-key`, {
+    headers: { authorization: `Bearer ${token}`, 'idempotency-key': key },
+  });
+
+  for (const mode of ['completed', 'unknown']) {
+    const key = `before-dispatch-${mode}`;
+    assert.equal((await recover(key)).status, 404);
+    assert.equal(attempts.get(mode), undefined);
+    const reached = new Promise(resolve => { entered = resolve; });
+    const controller = new AbortController();
+    const lostReply = fetch(`${base}/v1/calls?wait=10`, {
+      method: 'POST', signal: controller.signal,
+      headers: { authorization: `Bearer ${issuer.token}`, 'content-type': 'application/json', 'idempotency-key': key },
+      body: JSON.stringify({ version: 1, tool: 'fixture_write', arguments: { mode } }),
+    }).catch(error => error);
+    await reached;
+    controller.abort();
+    assert.equal((await lostReply).name, 'AbortError');
+
+    const recovered = await recover(key);
+    assert.equal(recovered.status, 200);
+    assert.equal(recovered.headers.get('cache-control'), 'no-store');
+    const running = await recovered.json();
+    assert.equal(running.state, 'running');
+    assert.ok(running.operation_id && running.status_url);
+    assert.equal((await recover(key, other.token)).status, 404);
+
+    release(true);
+    const done = await (await fetch(running.status_url + '?wait=5')).json();
+    const again = await (await recover(key)).json();
+    for (const snapshot of [done, again]) {
+      assert.equal(snapshot.operation_id, running.operation_id);
+      assert.equal(snapshot.status_url, running.status_url);
+      assert.equal(snapshot.state, mode === 'completed' ? 'completed' : 'unknown_outcome');
+    }
+    assert.equal(again.result, undefined, 'receipt lookup never includes result content');
+    if (mode === 'completed') assert.match(done.result, /fixture result/);
+    else assert.equal(done.result, undefined);
+    assert.equal(readFileSync(join(stateDir, mode), 'utf8'), 'fixture marker');
+    assert.equal(attempts.get(mode), 1);
+  }
+});
 
 test('the master bearer authenticates /v1/calls directly and keeps the exchange working', async t => {
   const stateDir = freshState(t);

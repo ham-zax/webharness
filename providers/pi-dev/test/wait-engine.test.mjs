@@ -15,7 +15,8 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
   const label = 'build-key';
   const createdAt = '2026-11-29T11:59:00Z';
   const calls = [];
-  let status = { Running: {} };
+  const runIdentity = { kind: 'enqueue', timestamp: '2026-11-29T11:59:00.000000001Z' };
+  let status = { Running: { enqueued_at: runIdentity.timestamp } };
   let removed = false;
   const source = new LocalWaitSources({
     defaultCwd: root,
@@ -31,8 +32,8 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
   const engine = new WaitEngine({ store, sources: { pueue_task: source } });
   const condition = { kind: 'pueue_task', label, tail_lines: 1 };
   assert.equal((await engine.run({ name: 'build', condition, hold_seconds: 0 })).status, 'pending');
-  assert.deepEqual((await store.read('build')).baseline, { taskId: 0, createdAt, label, tailLines: 1 });
-  status = { Done: { result: { Failed: 2 } } };
+  assert.deepEqual((await store.read('build')).baseline, { taskId: 0, createdAt, label, tailLines: 1, runIdentity });
+  status = { Done: { enqueued_at: runIdentity.timestamp, result: { Failed: 2 } } };
   // A new client/engine instance opens the same wait state after idle completion.
   const resumed = new WaitEngine({
     store: new WaitStore({ stateDir: path.join(root, 'state') }),
@@ -51,7 +52,7 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
   assert.deepEqual(await engine.run({ name: 'build', hold_seconds: 0 }), result);
   assert.equal(calls.length, probesAfterCompletion, 'terminal reattachment reads the original record without probing again');
 
-  status = { Running: {} };
+  status = { Running: { enqueued_at: runIdentity.timestamp } };
   assert.equal((await engine.run({ name: 'removed', condition, hold_seconds: 0 })).status, 'pending');
   removed = true;
   const gone = await engine.run({ name: 'removed', hold_seconds: 0 });
@@ -59,6 +60,45 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
   assert.equal(gone.code, 'WAIT_SOURCE_ERROR');
   assert.equal(gone.evidence, 'pueue_task=0 missing (cleaned or removed)');
   assert.deepEqual(await engine.run({ name: 'removed', hold_seconds: 0 }), gone);
+});
+
+test('Pueue exit is durable before an optional tail blocks or loses the reply', async t => {
+  const root = await mkdtemp(path.join(os.tmpdir(), 'wait-engine-pueue-exit-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const stateDir = path.join(root, 'state');
+  const store = new WaitStore({ stateDir });
+  const when = '2026-11-29T11:59:00.000000100Z';
+  const task = { id: 4, created_at: when, label: 'finished-fixture',
+    status: { Done: { enqueued_at: when, result: { Failed: 7 } } } };
+  const controller = new AbortController();
+  const probes = [];
+  let dropFirstTail = true;
+  const source = new LocalWaitSources({
+    defaultCwd: root,
+    async execFileImpl(_file, args) {
+      probes.push(args[3]);
+      if (args[3] === '0') return { stdout: JSON.stringify({ 4: { task } }) };
+      const persisted = await new WaitStore({ stateDir }).read('fixture');
+      assert.equal(persisted.status, 'matched');
+      assert.equal(persisted.details.pueueResult, 'Failed(7)');
+      assert.equal(persisted.completionEvidencePending, true);
+      if (dropFirstTail) {
+        dropFirstTail = false;
+        controller.abort();
+      }
+      throw new Error('fixture log is unavailable');
+    },
+  });
+  const engine = new WaitEngine({ store, sources: { pueue_task: source } });
+  const first = await engine.run({ name: 'fixture', condition: { kind: 'pueue_task', task_id: 4, tail_lines: 2 }, hold_seconds: 0 }, controller.signal);
+  assert.equal(first.details.pueueResult, 'Failed(7)');
+  assert.doesNotMatch(first.evidence, /tail_status/);
+  const fresh = new WaitEngine({ store: new WaitStore({ stateDir }), sources: { pueue_task: source } });
+  const recovered = await fresh.run({ name: 'fixture', hold_seconds: 0 });
+  assert.equal(recovered.details.pueueResult, 'Failed(7)');
+  assert.match(recovered.evidence, /tail_status=unavailable/);
+  assert.deepEqual(await fresh.run({ name: 'fixture', hold_seconds: 0 }), recovered);
+  assert.deepEqual(probes, ['0', '2', '2'], 'recovery may read logs but must not recheck the original exit');
 });
 
 function abortableDelay(ms, signal) {
@@ -907,7 +947,7 @@ test('pending pueue_task wait reports elapsed time, live state, and incremental 
         id: 166,
         group: 'default',
         label: 'eval',
-        status: { Running: { start: runStart } },
+        status: { Running: { enqueued_at: runStart, start: runStart } },
         created_at: createdAt,
       };
       const linesArg = Number(args[3]);

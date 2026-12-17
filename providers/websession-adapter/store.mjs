@@ -609,6 +609,15 @@ export class AdapterStore {
     `).get(id);
   }
 
+  findEnhancedCall(principalId, clientNonce) {
+    const row = this.db.prepare(`
+      SELECT id FROM operations
+      WHERE principal_id = ? AND client_nonce = ?
+        AND source_profile = 'json-post-v1' AND batch_index IS NULL
+    `).get(principalId, clientNonce);
+    return row ? this.getOperation(row.id) : undefined;
+  }
+
   getOperationChunk(id, chunkNumber) {
     return this.db.prepare(`
       SELECT c.*,

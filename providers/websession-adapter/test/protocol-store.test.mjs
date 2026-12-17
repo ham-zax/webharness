@@ -867,6 +867,33 @@ test('exact interaction_capacity_exceeded error after dispatch is never replayed
   }
 });
 
+test('the caller-selected key is durable before an enhanced call is dispatched', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-receipt-before-dispatch-'));
+  const core = new OperationCore({ stateDir, mcpUrl: 'http://127.0.0.1:9/mcp', callbackUrl: 'http://127.0.0.1:9/callback' });
+  try {
+    const issued = core.store.issueMainCapability(120);
+    const key = 'known-before-dispatch';
+    const parsed = parseRequest({ version: 1, tool: 'fixture_write', arguments: { path: '/tmp/fixture' } });
+    const submitted = core.submit(issued.token, key, parsed, 'json-post-v1', null, { deferSchedule: true });
+    const separate = new AdapterStore(stateDir);
+    try {
+      const receipt = separate.findEnhancedCall(separate.resolveCapability(issued.token).id, key);
+      assert.equal(receipt.id, submitted.operation.id);
+      assert.equal(receipt.state, 'queued');
+      assert.equal(receipt.dispatch_started_ms, null);
+      const scoped = core.lookupEnhancedCall(issued.token, key);
+      assert.equal(scoped.operation.id, receipt.id);
+      assert.equal(scoped.continuationToken, submitted.continuationToken);
+      assert.equal(separate.getOperation(receipt.id).dispatch_started_ms, null);
+    } finally {
+      separate.close();
+    }
+  } finally {
+    await core.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test('a dropped edit response retains the original unresolved operation without replay', async t => {
   const stateDir = mkdtempSync(join(tmpdir(), 'websession-drop-write-'));
   const beforePath = join(stateDir, 'drop-before.txt');

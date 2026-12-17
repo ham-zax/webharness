@@ -338,7 +338,10 @@ test('trusted-dev exposes structured exec alongside Bash and minimal schemas', a
     assert.match(bash.description, /use dev\/exec for literal argv/i);
     assert.deepEqual(Object.keys(bash.inputSchema.properties).sort(), ['command', 'cwd', 'detach', 'timeout_seconds']);
     const read = listed.tools.find(x => x.name === 'read');
-    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['limit', 'mode', 'offset', 'path', 'rev', 'symbol', 'tail', 'targets']);
+    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['byte_range', 'limit', 'mode', 'offset', 'path', 'rev', 'symbol', 'tail', 'targets']);
+    const byteRange = read.inputSchema.properties.byte_range;
+    assert.deepEqual(Object.keys(byteRange.properties).sort(), ['offset', 'revision']);
+    assert.deepEqual(byteRange.required, ['offset']);
     const edit = listed.tools.find(x => x.name === 'edit');
     assertEditV2Schema(edit);
     assert.match(edit.inputSchema.properties.targets.items.properties.path.description, /workspace root/i);

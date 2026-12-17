@@ -812,6 +812,14 @@ export class OperationCore {
     };
   }
 
+  lookupEnhancedCall(capabilityToken, clientNonce) {
+    const principal = this.store.resolveCapability(capabilityToken);
+    if (!principal) return { unauthorized: true };
+    const operation = this.store.findEnhancedCall(principal.id, clientNonce);
+    if (!operation) return { notFound: true };
+    return { operation, continuationToken: this.store.continuationToken(operation.id) };
+  }
+
   readOperation(operationId, continuationToken) {
     if (!this.store.continuationMatches(operationId, continuationToken)) return undefined;
     return this.store.getOperation(operationId);

@@ -129,6 +129,24 @@ function pueueTextField(key, value) {
   return ` ${key}=${value.replace(/\s+/g, ' ').trim().slice(0, 128)}`;
 }
 
+function pueueRunIdentity(status) {
+  if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
+  const [state] = Object.keys(status);
+  const data = status[state];
+  for (const [kind, timestamp] of [['enqueue', data?.enqueued_at], ['start', data?.start]]) {
+    if (typeof timestamp === 'string' && TIMER_ZONE_RE.test(timestamp) && Number.isFinite(Date.parse(timestamp))) {
+      // Compare the wire value, not Date.parse's millisecond-truncated value.
+      return { kind, timestamp };
+    }
+  }
+  return null;
+}
+
+function samePueueRun(expected, current) {
+  return expected != null && current != null
+    && expected.kind === current.kind && expected.timestamp === current.timestamp;
+}
+
 function pueuePendingState(status, nowMs) {
   if (typeof status === 'string') return { state: status.toLowerCase(), runElapsed: null };
   if (status && typeof status === 'object') {
@@ -558,7 +576,7 @@ export class LocalWaitSources {
   }
 
   async checkPueue(baseline, signal, armedTask) {
-    const { taskId, tailLines, createdAt, label } = baseline;
+    const { taskId, tailLines, createdAt, label, runIdentity } = baseline;
     const task = armedTask !== undefined ? armedTask : await this.pueueTaskById(taskId, signal);
     const header = `pueue_task=${taskId}`;
     if (!task) {
@@ -575,19 +593,36 @@ export class LocalWaitSources {
       };
     }
     if (!task.status) throw waitError('WAIT_SOURCE_ERROR', `pueue log returned invalid data for task ${taskId}`);
+    if (!runIdentity) {
+      return { status: 'failed', code: 'WAIT_SOURCE_ERROR', baseline,
+        evidence: `${header} has no original run identity; arm a new wait only after verifying the intended run` };
+    }
+    if (!samePueueRun(runIdentity, pueueRunIdentity(task.status))) {
+      return { status: 'failed', code: 'WAIT_SOURCE_ERROR', baseline,
+        evidence: `${header} run changed or is no longer identifiable; not following its replacement` };
+    }
     const done = task.status.Done;
-    // Arm with metadata only. The engine checks the persisted identity before fetching any tail.
-    if (!done || (armedTask !== undefined && tailLines > 0)) return { status: 'pending', baseline };
+    if (!done) return { status: 'pending', baseline };
     const result = pueueResult(done.result);
-    let evidence = `${header} result=${result}${pueueDuration(done)}`
+    const evidence = `${header} result=${result}${pueueDuration(done)}`
       + pueueTextField('group', task.group) + pueueTextField('label', task.label);
+    throwIfAborted(signal);
+    return { status: 'matched', baseline, evidence, details: { pueueResult: result },
+      ...(tailLines > 0 ? { completionEvidencePending: true } : {}) };
+  }
+
+  async completionEvidence(record, signal) {
+    const { taskId, tailLines, createdAt, label, runIdentity } = record.baseline;
+    let evidence = record.evidence;
     if (tailLines > 0) {
       try {
         const logs = await this.probePueue(['log', '--json', '--lines', String(tailLines), String(taskId)], signal);
         const entry = logs[String(taskId)];
         if (!entry || typeof entry.output !== 'string') throw new Error('log entry missing');
         if (entry.task?.id !== taskId || entry.task.created_at !== createdAt
-            || (entry.task.label ?? null) !== label) {
+            || (entry.task.label ?? null) !== label
+            || !samePueueRun(runIdentity, pueueRunIdentity(entry.task.status))
+            || !entry.task.status.Done || pueueResult(entry.task.status.Done.result) !== record.details?.pueueResult) {
           throw new Error('task identity changed');
         }
         evidence = await appendTail(evidence, entry.output, tailLines);
@@ -598,7 +633,7 @@ export class LocalWaitSources {
       }
     }
     throwIfAborted(signal);
-    return { status: 'matched', baseline, evidence, details: { pueueResult: result } };
+    return evidence;
   }
 
   async arm(condition, signal) {
@@ -649,7 +684,9 @@ export class LocalWaitSources {
       if (task && (typeof task.created_at !== 'string' || !task.created_at)) {
         throw waitError('WAIT_SOURCE_ERROR', `pueue returned invalid created_at for task ${taskId}`);
       }
-      const baseline = { taskId, createdAt: task?.created_at ?? null, label: task?.label ?? null, tailLines };
+      const runIdentity = pueueRunIdentity(task?.status);
+      const baseline = { taskId, createdAt: task?.created_at ?? null, label: task?.label ?? null, tailLines,
+        ...(runIdentity ? { runIdentity } : {}) };
       return this.checkPueue(baseline, signal, task);
     }
     if (validated.kind === 'timer') {
@@ -830,7 +867,7 @@ export class LocalWaitSources {
     throwIfAborted(signal);
 
     if (condition.kind === 'pueue_task') {
-      const { taskId, createdAt, label, tailLines = DEFAULT_TAIL_LINES } = baseline;
+      const { taskId, createdAt, label, runIdentity, tailLines = DEFAULT_TAIL_LINES } = baseline;
       if (!validTaskId(taskId)) return null;
       const fetchLines = tailLines > 0 ? Math.min(tailLines, PENDING_TAIL_LINES) : 0;
       const logs = await this.probePueue(
@@ -840,8 +877,8 @@ export class LocalWaitSources {
       const entry = logs[String(taskId)];
       const task = entry?.task;
       if (!task || typeof task !== 'object' || Array.isArray(task)) return null;
-      if ((createdAt != null && task.created_at !== createdAt)
-          || (label !== undefined && (task.label ?? null) !== label)) {
+      if (task.id !== taskId || task.created_at !== createdAt || (task.label ?? null) !== label
+          || !samePueueRun(runIdentity, pueueRunIdentity(task.status))) {
         return null;
       }
       const { state, runElapsed } = pueuePendingState(task.status, this.now());

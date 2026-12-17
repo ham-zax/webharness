@@ -36,12 +36,22 @@ context and any intervening changes; do not retry from an old snapshot or
 treat an already-present replacement as proof of who wrote it. Direct MCP
 call IDs identify invocation traces, not replay keys or durable result URLs.
 
-On the WebSession HTTP adapter, an accepted mutation has a separate operation
-ID and protected status URL. Poll that original URL to recover a completed
-result or an explicit `unknown_outcome`. Do not reconstruct or log the status
-URL or submit a new mutation when the original result is ambiguous. If the
-receipt itself was lost or the state is unresolved, read back the exact targets
-as above and preserve independent changes.
+On the WebSession HTTP adapter, choose and retain a unique `Idempotency-Key`
+before sending a single `POST /v1/calls` command. The adapter persists it with
+the original operation ID before dispatch. If the first response is lost, use
+`GET /v1/calls/by-key` with that same header and the same active Bearer
+capability. This lookup does not dispatch, change turn ownership, or resubmit
+the command. With the Python client, set `WS_OPERATION_KEY` beforehand when
+the calling process might disappear, then run `client.py recover ORIGINAL_KEY`.
+When the client survives a failed call it also prints its original key.
+
+Poll the returned protected status URL to recover the original completed
+result or an explicit `unknown_outcome`. Do not reconstruct or log that URL
+or put secrets in the key. A missing receipt can mean the operation was never
+accepted, is still in transit, or has expired; it does not establish that a
+write did not occur. If the state remains unresolved, read back the exact
+targets as above and preserve independent changes. This lookup covers single
+authenticated HTTP calls, not direct Dev MCP, Universal GET, or HTTP batches.
 
 ## Invocation diagnostics
 

@@ -185,6 +185,35 @@ test('python client generates a fresh valid runtime idempotency key for each cal
   assert.notEqual(keys[0], keys[1]);
 });
 
+test('python client retains the supplied operation key when the first reply is lost', async (t) => {
+  const { base, requests } = await pythonFixture(t, (entry, base, req, res) => {
+    if (entry.method === 'POST') {
+      req.socket.destroy();
+      return;
+    }
+    if (entry.path === '/v1/calls/by-key') {
+      return { state: 'completed', operation_id: 'op', status_url: `${base}/v1/operations/token/op` };
+    }
+    assert.equal(entry.path, '/v1/operations/token/op');
+    assert.equal(entry.headers.authorization, undefined);
+    return completed('existing result', base);
+  });
+  const key = 'retained.fixture-key';
+  const lost = await runPython(['call', 'echo', '{}'], { WS_BASE: base, WS_OPERATION_KEY: key });
+  assert.equal(lost.status, 2);
+  assert.match(lost.stderr, /submission outcome unknown/);
+  assert.match(lost.stderr, /Original operation key: retained\.fixture-key/);
+  assert.doesNotMatch(lost.stderr, new RegExp(capability));
+  const recovered = await runPython(['recover', key], { WS_BASE: base });
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.equal(recovered.stdout, 'existing result\n');
+  assert.deepEqual(requests.map(entry => [entry.method, entry.path, entry.headers['idempotency-key']]), [
+    ['POST', '/v1/calls', key],
+    ['GET', '/v1/calls/by-key', key],
+    ['GET', '/v1/operations/token/op', undefined],
+  ]);
+});
+
 test('python client preserves an opaque status URL and stops on not_found without resubmitting', async (t) => {
   const statusPath = '/v1/operations/opaque-continuation/opaque-operation';
   const { base, requests } = await pythonFixture(t, (entry, base, req, res) => {

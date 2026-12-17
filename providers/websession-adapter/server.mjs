@@ -228,6 +228,8 @@ async function handleUniversalGet(req, res, parts) {
       'fast_wait_ms: 1900',
       'long_poll_max_seconds: 90',
       `call_url: ${base}/v1/calls`,
+      `call_recovery_url: ${base}/v1/calls/by-key`,
+      'call_recovery: Keep the original Idempotency-Key before POST. After a lost initial receipt, GET call_recovery_url with the same key and Bearer capability. Lookup never dispatches. A missing receipt does not prove nothing ran.',
       `batch_url: ${base}/v1/batch`,
       `cwd_url: ${base}/v1/cwd`,
       'call_body: {"version":1,"tool":"<tool_name>","arguments":{...}}',
@@ -510,6 +512,32 @@ function sendEnhancedOperation(req, res, operation, continuation, statusUrl, con
   }
   if (text) sendPlainBody(res, renderOperation(operation, statusUrl, confirmation, result));
   else sendJson(res, 200, enhancedSnapshot(operation, statusUrl, confirmation, result));
+}
+
+function handleEnhancedCallLookup(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  const authorization = req.headers.authorization || '';
+  const capability = typeof authorization === 'string' && authorization.startsWith('Bearer ')
+    ? parseBearerToken(authorization.slice('Bearer '.length))
+    : null;
+  const rejected = (status, code) => sendJson(res, status, { protocol: 'WEBSESSION-MCP-BRIDGE/1', state: 'rejected', code });
+  if (!capability) return rejected(401, 'authorization_required');
+
+  let nonce;
+  try {
+    nonce = parseClientNonce(req.headers['idempotency-key'] || '');
+  } catch {
+    return rejected(400, 'invalid_idempotency_key');
+  }
+  const recovered = operationCore.lookupEnhancedCall(capability, nonce);
+  if (recovered.unauthorized) return rejected(401, 'authorization_required');
+  if (recovered.notFound) return rejected(404, 'operation_receipt_not_found');
+  const { operation, continuationToken } = recovered;
+  const statusUrl = enhancedStatusUrl(publicBase(req), continuationToken, operation.id);
+  return sendJson(res, 200, {
+    protocol: 'WEBSESSION-MCP-BRIDGE/1', state: operation.state,
+    operation_id: operation.id, status_url: statusUrl,
+  });
 }
 
 async function handleEnhancedCall(req, res, url) {
@@ -1295,6 +1323,15 @@ const server = createServer((req, res) => {
     handleHttpProbe(req, res, url, parts[2]).catch((error) => {
       sendText(res, 400, `WEBSESSION-PROBE/1\nstate: rejected\ncode: invalid_probe_request\nmessage: ${error.message}`);
     });
+    return;
+  }
+
+  if (req.method === 'GET' && url.pathname === '/v1/calls/by-key') {
+    try {
+      handleEnhancedCallLookup(req, res);
+    } catch (error) {
+      sendFailure(res, error);
+    }
     return;
   }
 

@@ -101,6 +101,8 @@ export class WaitEngine {
       lastCheckedAtMs: nowMs,
     };
     delete next.completedAtMs;
+    delete next.completionEvidencePending;
+    if (result.status === 'matched' && result.completionEvidencePending === true) next.completionEvidencePending = true;
     if (result.status === 'pending') {
       next.status = 'pending';
       delete next.evidence;
@@ -206,6 +208,35 @@ export class WaitEngine {
     if (nowMs >= record.deadlineAtMs) return this.persistTimeout(record);
     if (callDeadlineAtMs !== null && nowMs >= callDeadlineAtMs) return record;
     return this.store.write(next);
+  }
+
+  async finishTerminal(record, source, signal, callDeadlineAtMs = null) {
+    // An optional read must never determine whether a verified exit is saved.
+    // Every caller of this method already has the durable terminal record.
+    if (record.completionEvidencePending !== true || signal?.aborted
+        || typeof source?.completionEvidence !== 'function') return publicResult(record);
+    const budgetMs = Math.min(PENDING_PROGRESS_TIMEOUT_MS,
+      callDeadlineAtMs === null ? PENDING_PROGRESS_TIMEOUT_MS : callDeadlineAtMs - this.now());
+    if (budgetMs <= 0) return publicResult(record);
+    const controller = new AbortController();
+    const onCallerAbort = () => controller.abort();
+    signal?.addEventListener('abort', onCallerAbort, { once: true });
+    if (signal?.aborted) onCallerAbort();
+    const timer = setTimeout(() => controller.abort(), budgetMs);
+    try {
+      const evidence = await source.completionEvidence(record, controller.signal);
+      if (!controller.signal.aborted && typeof evidence === 'string') {
+        const next = { ...record, evidence };
+        delete next.completionEvidencePending;
+        record = await this.store.write(next);
+      }
+    } catch {
+      // A subsequent attachment can still return the exit, or retry this bounded log read.
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener('abort', onCallerAbort);
+    }
+    return publicResult(record);
   }
 
   async finishPending(record, source, signal, { allowAbortThrow = true } = {}) {
@@ -411,7 +442,7 @@ export class WaitEngine {
             record = persistence.result;
 
             // The atomic create commit already won. Later request/hold boundaries cannot deny that durable fact.
-            if (TERMINAL_STATUSES.has(record.status)) return publicResult(record);
+            if (TERMINAL_STATUSES.has(record.status)) return this.finishTerminal(record, source, signal, callDeadlineAtMs);
             if (this.now() >= record.deadlineAtMs) {
               record = await this.persistTimeout(record);
               return publicResult(record);
@@ -433,7 +464,10 @@ export class WaitEngine {
         throw new WaitError('WAIT_NOT_FOUND', `wait not found: ${name}`);
       }
 
-      if (TERMINAL_STATUSES.has(record.status)) return publicResult(record);
+      if (TERMINAL_STATUSES.has(record.status)) {
+        if (record.completionEvidencePending !== true) return publicResult(record);
+        return this.finishTerminal(record, this.sourceFor(record.condition), signal, callDeadlineAtMs);
+      }
       const source = this.sourceFor(record.condition);
       if (this.now() >= record.deadlineAtMs) {
         record = await this.persistTimeout(record);
@@ -472,7 +506,7 @@ export class WaitEngine {
         }
 
         record = await this.commitSourceResult(record, operation.result, { signal, callDeadlineAtMs });
-        if (TERMINAL_STATUSES.has(record.status)) return publicResult(record);
+        if (TERMINAL_STATUSES.has(record.status)) return this.finishTerminal(record, source, signal, callDeadlineAtMs);
         if (holdSeconds === 0 || (callDeadlineAtMs !== null && this.now() >= callDeadlineAtMs)) {
           return this.finishPending(record, source, signal);
         }
