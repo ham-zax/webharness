@@ -52,6 +52,11 @@ accepted, is still in transit, or has expired; it does not establish that a
 write did not occur. If the state remains unresolved, read back the exact
 targets as above and preserve independent changes. This lookup covers single
 authenticated HTTP calls, not direct Dev MCP, Universal GET, or HTTP batches.
+Single calls and batch items retain their effective WebSession default working
+directory at admission. A pre-upgrade queued request that would inherit an
+unrecorded default is rejected rather than redirected to today's directory.
+Use the original status receipt where you have it; lookup by key does not
+invent one for older records without a verified single-call admission kind.
 
 ## Invocation diagnostics
 

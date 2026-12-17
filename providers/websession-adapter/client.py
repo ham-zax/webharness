@@ -511,6 +511,27 @@ GET_RETRY_STATUSES = (502, 503, 504)
 GET_MAX_ATTEMPTS = 3
 
 
+def protected_operation_url(url):
+    try:
+        path = urllib.parse.urlsplit(url).path
+    except ValueError:
+        return True
+    return path.startswith(("/v1/operations/", "/v1/s/"))
+
+
+def request_label(url):
+    return "<protected operation endpoint>" if protected_operation_url(url) else url
+
+
+def operation_error_text(data):
+    text = str(data.get("error") or data.get("state", "unknown state"))
+    for key in ("status_url", "chunk_base_url"):
+        value = data.get(key)
+        if isinstance(value, str) and value:
+            text = text.replace(value, "<protected operation endpoint>")
+    return text
+
+
 class _KeepAlivePool:
     def __init__(self):
         self._entries = {}
@@ -567,15 +588,22 @@ class _KeepAlivePool:
         return conn, True, proxy_auth
 
     def request(self, url, cap=None, method="GET", body=None, idempotent_submission=True, accept="application/json", operation_key=None):
-        parts = urllib.parse.urlsplit(url)
-        scheme = parts.scheme.lower()
-        host = parts.hostname
+        label = request_label(url)
+        protected = protected_operation_url(url)
+
+        def request_failure(error):
+            detail = "" if protected else ": %s" % getattr(error, "reason", error)
+            return "request failed for %s%s" % (label, detail)
+
         try:
+            parts = urllib.parse.urlsplit(url)
+            scheme = parts.scheme.lower()
+            host = parts.hostname
             port = parts.port or (443 if scheme == "https" else 80)
         except ValueError as error:
-            fail("request failed for %s: %s" % (url, error))
+            fail(request_failure(error))
         if scheme not in ("http", "https") or not host:
-            fail("request failed for %s: unsupported URL" % url)
+            fail("request failed for %s: unsupported URL" % label)
 
         headers = {"Accept": accept, "User-Agent": USER_AGENT, "Connection": "keep-alive"}
         if cap:
@@ -610,7 +638,7 @@ class _KeepAlivePool:
                 try:
                     conn, use_abs_target, proxy_auth = self._open_conn(scheme, host, port, proxy_url)
                 except (OSError, ValueError, urllib.error.URLError, http.client.HTTPException) as error:
-                    message = "request failed for %s: %s" % (url, getattr(error, "reason", error))
+                    message = request_failure(error)
                     if method == "POST" and idempotent_submission:
                         submission_unknown(message)
                     fail(message)
@@ -633,7 +661,7 @@ class _KeepAlivePool:
                 if method == "GET" and reused:
                     attempt -= 1
                     continue
-                message = "request failed for %s: %s" % (url, getattr(error, "reason", error))
+                message = request_failure(error)
                 if method == "POST" and idempotent_submission:
                     submission_unknown(message)
                 fail(message)
@@ -653,7 +681,7 @@ class _KeepAlivePool:
                         conn.close()
                     except Exception:
                         pass
-                    submission_unknown("HTTP %d from %s" % (response.status, url))
+                    submission_unknown("HTTP %d from %s" % (response.status, label))
                 try:
                     raw_err = response.read()[:300].decode("utf-8", "replace")
                 except (http.client.HTTPException, OSError, TimeoutError, ConnectionError):
@@ -663,7 +691,13 @@ class _KeepAlivePool:
                         conn.close()
                     except Exception:
                         pass
-                fail("HTTP %d from %s: %s" % (response.status, url, raw_err))
+                if protected:
+                    try:
+                        code = json.loads(raw_err).get("code", "")
+                    except (ValueError, AttributeError):
+                        code = ""
+                    raw_err = code if isinstance(code, str) and re.fullmatch(r"[a-z_]{1,64}", code) else "protected response"
+                fail("HTTP %d from %s: %s" % (response.status, label, raw_err))
 
             try:
                 raw = response.read()
@@ -673,7 +707,7 @@ class _KeepAlivePool:
                     conn.close()
                 except Exception:
                     pass
-                message = "request failed for %s: %s" % (url, getattr(error, "reason", error))
+                message = request_failure(error)
                 if method == "POST" and idempotent_submission:
                     submission_unknown(message)
                 fail(message)
@@ -703,8 +737,8 @@ def request(url, cap=None, method="GET", body=None, idempotent_submission=True, 
 def request_json(url, cap=None, method="GET", body=None, idempotent_submission=True, operation_key=None):
     content_type, raw = request(url, cap, method, body, idempotent_submission=idempotent_submission, operation_key=operation_key)
     if "json" not in content_type:
-        text = raw[:200].decode("utf-8", "replace")
-        message = "expected JSON from %s but got %s: %s" % (url, content_type or "no content type", text)
+        text = "protected response" if protected_operation_url(url) else raw[:200].decode("utf-8", "replace")
+        message = "expected JSON from %s but got %s: %s" % (request_label(url), content_type or "no content type", text)
         if method == "POST" and idempotent_submission:
             submission_unknown(message)
         fail(message)
@@ -713,7 +747,7 @@ def request_json(url, cap=None, method="GET", body=None, idempotent_submission=T
     except (ValueError, UnicodeError):
         if method == "POST" and idempotent_submission:
             submission_unknown("invalid JSON submission response")
-        fail("invalid JSON response from %s" % url)
+        fail("invalid JSON response from %s" % request_label(url))
 
 
 def about():
@@ -770,13 +804,13 @@ def resolve_operation(data, deadline):
             fail("unsupported operation state %s; do not resubmit the tool" % data.get("state"))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            fail("operation still %s; poll %s later" % (data.get("state"), data.get("status_url")))
+            fail("operation still %s; recover with the original key or use your saved status URL" % data.get("state"))
         hold = min(MAX_WAIT_SECONDS, int(remaining))
         data = operation_snapshot(request_json(with_wait(data["status_url"], hold)))
         if hold == 0 and data.get("state") not in TERMINAL_STATES:
-            fail("operation still %s; poll %s later" % (data.get("state"), data.get("status_url")))
+            fail("operation still %s; recover with the original key or use your saved status URL" % data.get("state"))
     if data.get("state") != "completed":
-        message = data.get("error") or data.get("state", "unknown state")
+        message = operation_error_text(data)
         if data.get("state") == "unknown_outcome":
             fail("%s; do not retry; check whether the tool ran" % message, 2)
         fail("%s; do not retry a mutating tool without checking its effects" % message)
@@ -1417,11 +1451,11 @@ def resolve_batch_item(snap, deadline):
             return "error", "unsupported operation state %s; do not resubmit the tool" % data.get("state"), 1
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return "error", "operation still %s; poll %s later" % (data.get("state"), data.get("status_url")), 1
+            return "error", "operation still %s; poll the saved private status URL later" % data.get("state"), 1
         hold = min(MAX_WAIT_SECONDS, int(remaining))
         data = operation_snapshot(request_json(with_wait(data["status_url"], hold)))
         if hold == 0 and data.get("state") not in TERMINAL_STATES:
-            return "error", "operation still %s; poll %s later" % (data.get("state"), data.get("status_url")), 1
+            return "error", "operation still %s; poll the saved private status URL later" % data.get("state"), 1
     if data.get("state") != "completed":
         msg = data.get("error") or data.get("state", "unknown state")
         if data.get("state") == "unknown_outcome":

@@ -867,6 +867,72 @@ test('exact interaction_capacity_exceeded error after dispatch is never replayed
   }
 });
 
+test('recovery preserves the admitted cwd of single and sequential calls, even after the preference changes', async t => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-admitted-cwd-'));
+  const { server, events } = startToolFixture(t, [
+    { name: 'dev_edit', inputSchema: { type: 'object' } },
+  ], async (_tool, args, observed) => {
+    observed.push(args.targets[0].path);
+    return { content: [{ type: 'text', text: 'fixture edit' }] };
+  });
+  await once(server, 'listening');
+  const options = { stateDir, mcpUrl: `http://127.0.0.1:${server.address().port}/mcp`, toolTimeoutMs: 5000 };
+  const request = path => parseRequest({ version: 1, tool: 'dev_edit', arguments: {
+    targets: [{ path, edits: [{ oldText: 'before', newText: 'after' }] }],
+  } });
+  let core = new OperationCore(options);
+  try {
+    const issued = core.store.issueMainCapability(120, { defaultCwd: '/workspace/original' });
+    const first = core.submit(issued.token, 'cwd-single', request('single.txt'), 'json-post-v1', null, { deferSchedule: true });
+    core._scheduleSequentialBatch = () => {};
+    const batch = core.submitBatch(issued.token, 'cwd-batch', [request('batch.txt')], null, { sequential: true });
+    const legacy = request('legacy.txt');
+    const unpinned = core.store.submitOperation(issued.id, 'old-cwd', legacy.requestJson, requestHash(legacy.requestJson),
+      { tool: 'dev_edit', sourceProfile: 'json-post-v1' });
+    core.store.updateCapabilityDefaultCwd(issued.id, '/workspace/changed');
+    await core.close();
+    core = new OperationCore(options);
+    core.start();
+    const firstResult = await core.waitForOperation(first.operation.id, 10_000);
+    const batchResult = await core.waitForOperation(batch.submissions[0].operation.id, 10_000);
+    const legacyResult = await core.waitForOperation(unpinned.operation.id, 10_000);
+    assert.equal(firstResult.state, 'completed');
+    assert.equal(batchResult.state, 'completed');
+    assert.equal(legacyResult.state, 'rejected');
+    assert.equal(legacyResult.error_text, 'original_default_cwd_not_recorded');
+    assert.deepEqual(events.sort(), ['/workspace/original/batch.txt', '/workspace/original/single.txt']);
+  } finally {
+    await core.close();
+    server.closeAllConnections();
+    server.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
+test('rejected single nonce conflicts do not advance the turn and batch items are not single receipts', async () => {
+  const stateDir = mkdtempSync(join(tmpdir(), 'websession-admission-boundary-'));
+  const core = new OperationCore({ stateDir, mcpUrl: 'http://127.0.0.1:9/mcp' });
+  core._schedule = () => {};
+  core._scheduleSequentialBatch = () => {};
+  const request = path => parseRequest({ version: 1, tool: 'dev_read', arguments: { path } });
+  try {
+    const cap = core.store.issueMainCapability(120);
+    const first = core.submit(cap.token, 'stable', request('old.txt'), 'json-post-v1', 1);
+    assert.deepEqual(core.submit(cap.token, 'stable', request('new.txt'), 'json-post-v1', 2), { nonceConflict: true });
+    assert.equal(core.store.isCurrentTurn(cap.id, 1), true);
+    assert.equal(core.lookupEnhancedCall(cap.token, 'stable').operation.id, first.operation.id);
+    for (const sequential of [false, true]) {
+      const batch = core.submitBatch(cap.token, `fixture-${sequential}`, [request('item.txt')], 1, { sequential });
+      assert.deepEqual(core.lookupEnhancedCall(cap.token, batch.submissions[0].operation.client_nonce), { notFound: true });
+    }
+    core.store.revokeCapability(cap.id);
+    assert.deepEqual(core.lookupEnhancedCall(cap.token, 'stable'), { unauthorized: true });
+  } finally {
+    await core.close();
+    rmSync(stateDir, { recursive: true, force: true });
+  }
+});
+
 test('the caller-selected key is durable before an enhanced call is dispatched', async () => {
   const stateDir = mkdtempSync(join(tmpdir(), 'websession-receipt-before-dispatch-'));
   const core = new OperationCore({ stateDir, mcpUrl: 'http://127.0.0.1:9/mcp', callbackUrl: 'http://127.0.0.1:9/callback' });
@@ -1696,7 +1762,6 @@ test('file-scoped dev writes/edits overlap for disjoint paths, serialize FIFO on
     assert.equal(core._tails.size, 0);
     assert.equal(core._fileActive.size, 0);
     assert.equal(core._filePathTails.size, 0);
-    assert.equal(core._scheduledDefaultCwd.size, 0);
   } finally {
     releaseWrites.resolve();
     await core.close();
@@ -1704,7 +1769,7 @@ test('file-scoped dev writes/edits overlap for disjoint paths, serialize FIFO on
   }
 });
 
-test('queued file-scoped writes freeze defaultCwd at schedule time so mid-flight cwd changes cannot create a TOCTOU race', async t => {
+test('queued file-scoped writes use the original default cwd after a preference change', async t => {
   const stateDir = mkdtempSync(join(tmpdir(), 'websession-cwd-toctou-'));
   const bashEntered = deferred();
   const releaseBash = deferred();
@@ -1761,7 +1826,6 @@ test('queued file-scoped writes freeze defaultCwd at schedule time so mid-flight
       'toctou operations did not finish',
     );
     assert.deepEqual(seenWrites.sort(), ['/tmp/dir1/a.txt', '/tmp/dir2/a.txt']);
-    assert.equal(core._scheduledDefaultCwd.size, 0);
   } finally {
     releaseBash.resolve();
     await core.close();

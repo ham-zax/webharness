@@ -136,6 +136,16 @@ export function applyDefaultCwd(tool, rawArguments, defaultCwd) {
   return updated;
 }
 
+function admittedDefaultCwd(operation) {
+  if (operation?.admitted_cwd_json == null) return undefined;
+  try {
+    const value = JSON.parse(operation.admitted_cwd_json);
+    return value === null || (typeof value === 'string' && posix.isAbsolute(value)) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export const MAX_TOOL_ERROR_BYTES = 16 * 1024;
 
 function boundedError(error, maxBytes = MAX_TOOL_ERROR_BYTES) {
@@ -352,7 +362,6 @@ export class OperationCore {
     this._tails = new Map();
     this._fileActive = new Map();
     this._filePathTails = new Map();
-    this._scheduledDefaultCwd = new Map();
     this._readOnlyTools = new Set([
       'dev_read',
       'dev_list_directory',
@@ -490,7 +499,24 @@ export class OperationCore {
     parsedRequest,
     sourceProfile,
     turnId = null,
-    { deferSchedule = false, requestHashOverride, batchId = null, batchIndex = null, stopOnError = null } = {},
+    { deferSchedule = false, ...admission } = {},
+  ) {
+    let result;
+    this.store.db.exec('BEGIN IMMEDIATE');
+    try {
+      result = this._admit(capabilityToken, clientNonce, parsedRequest, sourceProfile, turnId, admission);
+      this.store.db.exec(result.operation ? 'COMMIT' : 'ROLLBACK');
+    } catch (error) {
+      this.store.db.exec('ROLLBACK');
+      throw error;
+    }
+    if (!deferSchedule && result.operation?.state === 'queued') this._schedule(result.operation.id);
+    return result;
+  }
+
+  _admit(
+    capabilityToken, clientNonce, parsedRequest, sourceProfile, turnId,
+    { requestHashOverride, batchId = null, batchIndex = null, stopOnError = null, submissionKind = 'single' } = {},
   ) {
     if (!this.mcpUrl) throw new Error('adapter MCP URL is unavailable');
     const principal = this.store.resolveCapability(capabilityToken);
@@ -509,6 +535,8 @@ export class OperationCore {
       batchId,
       batchIndex,
       stopOnError,
+      submissionKind,
+      admittedCwd: principal.defaultCwd,
     });
     if (
       !submitted.operation
@@ -517,10 +545,10 @@ export class OperationCore {
       || submitted.operation.batch_id !== batchId
       || submitted.operation.batch_index !== batchIndex
       || submitted.operation.stop_on_error !== stopOnError
+      || (submitted.operation.submission_kind !== null && submitted.operation.submission_kind !== submissionKind)
     ) {
       return { nonceConflict: true };
     }
-    if (!deferSchedule && submitted.operation.state === 'queued') this._schedule(submitted.operation.id);
 
     const response = {
       operation: submitted.operation,
@@ -550,14 +578,14 @@ export class OperationCore {
         const itemHash = sequential
           ? requestHash(`${parsedItems[index].requestJson}|seq:${stopOnError ? 1 : 0}:${index}:${parsedItems.length}`)
           : undefined;
-        const submitted = this.submit(
+        const submitted = this._admit(
           capabilityToken,
           `batch.${nonceHash}.${index}`,
           parsedItems[index],
           'json-post-v1',
           turnId,
           {
-            deferSchedule: true,
+            submissionKind: 'batch_item',
             requestHashOverride: itemHash,
             batchId,
             batchIndex: sequential ? index : null,
@@ -900,7 +928,7 @@ export class OperationCore {
     return Boolean(baseTool && FILE_SCOPED_DEV_TOOLS.has(baseTool));
   }
 
-  _extractFileScopedPaths(operation, defaultCwdOverride = undefined) {
+  _extractFileScopedPaths(operation) {
     if (!operation) return null;
     let parsedArgs;
     try {
@@ -908,10 +936,7 @@ export class OperationCore {
     } catch {
       return null;
     }
-    const effectiveCwd = defaultCwdOverride !== undefined
-      ? defaultCwdOverride
-      : this.store.activeCapabilityById(operation.principal_id)?.defaultCwd;
-    const effectiveArgs = applyDefaultCwd(operation.tool, parsedArgs, effectiveCwd);
+    const effectiveArgs = applyDefaultCwd(operation.tool, parsedArgs, admittedDefaultCwd(operation));
     let paths = null;
     if (operation.tool === 'dev_write') {
       paths = extractSingleFileScopedPaths('write', effectiveArgs);
@@ -982,13 +1007,9 @@ export class OperationCore {
   _schedule(operationId) {
     if (this._active.has(operationId)) return this._active.get(operationId);
     const operation = this.store.getOperation(operationId);
-    const scheduledDefaultCwd = operation
-      ? (this.store.activeCapabilityById(operation.principal_id)?.defaultCwd ?? null)
-      : null;
-    if (operation) this._scheduledDefaultCwd.set(operationId, scheduledDefaultCwd);
     const concurrent = this._isConcurrentOperation(operation);
     const fileScopedPaths = !concurrent && this._isFileScopedDevMutation(operation)
-      ? this._extractFileScopedPaths(operation, scheduledDefaultCwd)
+      ? this._extractFileScopedPaths(operation)
       : null;
     const execution = concurrent
       ? Promise.resolve().then(() => this._run(operationId))
@@ -997,7 +1018,6 @@ export class OperationCore {
         : this._enqueueLanes(this._mutationLaneKeys(operation), () => this._run(operationId));
     this._active.set(operationId, execution);
     execution.catch(() => {}).finally(() => {
-      this._scheduledDefaultCwd.delete(operationId);
       if (this._active.get(operationId) === execution) this._active.delete(operationId);
     });
     return execution;
@@ -1026,10 +1046,15 @@ export class OperationCore {
     }
 
     const request = JSON.parse(operation.request_json);
-    const effectiveDefaultCwd = this._scheduledDefaultCwd.has(operationId)
-      ? this._scheduledDefaultCwd.get(operationId)
-      : principal.defaultCwd;
-    const requestArguments = applyDefaultCwd(operation.tool, request.arguments, effectiveDefaultCwd);
+    const admittedCwd = admittedDefaultCwd(operation);
+    // Legacy queued operations did not retain the capability default. If an operation
+    // would inherit it, recovery cannot safely infer the original target from today's value.
+    if (admittedCwd === undefined
+        && applyDefaultCwd(operation.tool, request.arguments, '/__webharness_missing_admitted_cwd__') !== request.arguments) {
+      this.store.rejectOperation(operationId, 'original_default_cwd_not_recorded');
+      return;
+    }
+    const requestArguments = applyDefaultCwd(operation.tool, request.arguments, admittedCwd);
     let dispatchStarted = false;
     let result;
     try {

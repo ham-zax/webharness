@@ -226,6 +226,7 @@ test('python client preserves an opaque status URL and stops on not_found withou
   const run = await runPython(['call', 'echo', '{}'], { WS_BASE: base });
   assert.equal(run.status, 1);
   assert.match(run.stderr, /HTTP 404.*not_found/);
+  assert.doesNotMatch(run.stderr, /opaque-continuation|opaque-operation/);
   assert.deepEqual(requests.map(entry => [entry.method, entry.path]), [
     ['POST', '/v1/calls'], ['GET', statusPath],
   ]);
@@ -586,14 +587,16 @@ test('python client stops on unsupported states and warns about unknown outcomes
   assert.equal(requests.length, 2);
 });
 
-test('python client includes submission time in its polling budget and retains the recovery URL', async (t) => {
+test('python client includes submission time in its polling budget and reports the key without logging the URL', async (t) => {
   const { base, requests } = await pythonFixture(t, () => ({
     state: 'running', status_url: `${base}/v1/operations/token/op`,
   }));
   const setup = 'import time\nclock = iter([0.0, 91.0])\ntime.monotonic = lambda: next(clock)';
   const run = await runPython(['call', 'echo', '{}'], { WS_BASE: base }, setup);
   assert.equal(run.status, 1, run.stderr);
-  assert.match(run.stderr, /operation still running; poll http:\/\/127\.0\.0\.1:/);
+  assert.match(run.stderr, /operation still running; recover with the original key/);
+  assert.match(run.stderr, /Original operation key: [a-f0-9]{32}/);
+  assert.doesNotMatch(run.stderr, /\/v1\/operations\/token\/op/);
   assert.equal(requests.length, 1);
 });
 

@@ -134,6 +134,8 @@ export class AdapterStore {
         batch_index INTEGER,
         stop_on_error INTEGER,
         step_outcome TEXT,
+        submission_kind TEXT,
+        admitted_cwd_json TEXT,
         UNIQUE(principal_id, client_nonce),
         FOREIGN KEY(principal_id) REFERENCES capabilities(id)
       );
@@ -186,6 +188,8 @@ export class AdapterStore {
       ['batch_index', 'INTEGER'],
       ['stop_on_error', 'INTEGER'],
       ['step_outcome', 'TEXT'],
+      ['submission_kind', 'TEXT'],
+      ['admitted_cwd_json', 'TEXT'],
     ];
     for (const [name, definition] of migrations) {
       if (!operationColumns.includes(name)) this.db.exec(`ALTER TABLE operations ADD COLUMN ${name} ${definition}`);
@@ -546,14 +550,16 @@ export class AdapterStore {
       INSERT INTO operations (
         id, principal_id, client_nonce, request_hash, request_json, tool, policy_class, source_profile,
         state, confirmation_hash, confirmation_expires_ms, created_ms, updated_ms, turn_id,
-        batch_id, batch_index, stop_on_error
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        batch_id, batch_index, stop_on_error, submission_kind, admitted_cwd_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(principal_id, client_nonce) DO NOTHING
     `).run(
       id, principalId, clientNonce, requestHash, requestJson,
       options.tool || 'read', options.policyClass || 'automatic', options.sourceProfile || 'unknown',
       state, confirmationHash, confirmationExpiresMs, now, now, options.turnId ?? null,
       options.batchId ?? null, options.batchIndex ?? null, options.stopOnError ?? null,
+      options.submissionKind ?? null,
+      options.admittedCwd === undefined ? null : JSON.stringify(options.admittedCwd),
     );
 
     let row;
@@ -613,7 +619,7 @@ export class AdapterStore {
     const row = this.db.prepare(`
       SELECT id FROM operations
       WHERE principal_id = ? AND client_nonce = ?
-        AND source_profile = 'json-post-v1' AND batch_index IS NULL
+        AND source_profile = 'json-post-v1' AND submission_kind = 'single'
     `).get(principalId, clientNonce);
     return row ? this.getOperation(row.id) : undefined;
   }
