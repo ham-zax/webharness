@@ -648,7 +648,7 @@ export function extractOutline(text, totalBytes = Buffer.byteLength(text, 'utf8'
   return renderOutline({ text, totalBytes });
 }
 
-async function readFilePage({ pathMode, defaultCwd, workspaceRoot, path, tail }, signal) {
+async function readFilePage({ pathMode, defaultCwd, workspaceRoot, path, tail, raw = false }, signal) {
   const policy = await resolveFilePolicy({ pathMode, workspaceRoot, defaultCwd });
   let target;
   try {
@@ -670,7 +670,8 @@ async function readFilePage({ pathMode, defaultCwd, workspaceRoot, path, tail },
     if (tail !== undefined) return { tailText: await readTailPage(target, path, tail, signal) };
     requireRegularReadFile(await fs.stat(target), path);
     const buffer = await fs.readFile(target, { signal });
-    return { text: decodeReadText(buffer), totalBytes: buffer.length };
+    const text = decodeReadText(buffer);
+    return raw ? { buffer } : { text, totalBytes: buffer.length };
   } catch (error) {
     throw modelFacingPathError(error, target, path);
   }
@@ -921,7 +922,7 @@ async function readOneDetail({ pathMode, defaultCwd, workspaceRoot, path, offset
   let output = page.content;
   let continuation = null;
   if (page.firstLineExceedsLimit) {
-    output = `[Line ${start + 1} exceeds the 16384-byte read limit; ${totalBytes} bytes total. Use exec with rg or a structured extractor for this line.]`;
+    output = `[Line ${start + 1} exceeds the 16384-byte read limit; ${totalBytes} bytes total. For exact continuation, start a single-file read with byte_range={offset:0}.]`;
     continuation = `line ${start + 1} exceeds ${READ_PAGE_BYTES}-byte limit`;
   } else if (page.truncated || (limit !== undefined && start + limit < lines.length)) {
     const shownCount = page.truncated ? page.outputLines : selected.length;
@@ -1039,12 +1040,43 @@ async function readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offse
   return { content: [{ type: 'text', text: output }] };
 }
 
+const READ_BYTE_RANGE_BYTES = 8192;
+
+async function readByteRange(args, { offset, revision }, signal) {
+  if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && revision === undefined)
+      || (revision !== undefined && (typeof revision !== 'string' || !/^sha256:[a-f0-9]{64}$/.test(revision)))) {
+    throw new Error('INVALID_ARGUMENT: byte_range needs a nonnegative offset and the original revision for continuation');
+  }
+  const { buffer } = await readFilePage({ ...args, raw: true }, signal);
+  throwIfAborted(signal);
+  const currentRevision = `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
+  if (revision !== undefined && revision !== currentRevision) {
+    throw new Error('READ_REVISION_CHANGED: file differs from the original byte_range revision; restart at offset 0');
+  }
+  if (offset > buffer.length) {
+    throw new Error('INVALID_ARGUMENT: byte_range offset is beyond the end of the file');
+  }
+  const end = Math.min(offset + READ_BYTE_RANGE_BYTES, buffer.length);
+  const partial = end < buffer.length;
+  const next = partial ? ` next_offset=${end}` : '';
+  const data = buffer.subarray(offset, end).toString('base64');
+  const text = `[byte_range encoding=base64 offset=${offset} end=${end} total_bytes=${buffer.length} revision=${currentRevision} partial=${partial}${next}]\n${data}`;
+  return { content: [{ type: 'text', text }] };
+}
+
 export async function runRead({
   pathMode = 'workspace', defaultCwd, workspaceRoot, path, offset, limit, defaultLines,
-  mode = 'lines', tail, rev, symbol, targets
+  mode = 'lines', tail, rev, symbol, targets, byteRange
 }, signal) {
   if ((path === undefined) === (targets === undefined)) {
     throw new Error('INVALID_ARGUMENT: read requires either path or targets, not both');
+  }
+  if (byteRange !== undefined) {
+    if (!byteRange || typeof byteRange !== 'object' || Array.isArray(byteRange)
+        || targets !== undefined || mode !== 'lines' || [offset, limit, tail, rev, symbol].some(value => value !== undefined)) {
+      throw new Error('INVALID_ARGUMENT: byte_range requires a single working-tree path and cannot be combined with line options');
+    }
+    return readByteRange({ pathMode, defaultCwd, workspaceRoot, path }, byteRange, signal);
   }
   validateReadPage({ mode, offset, limit, tail, rev, symbol });
   if (targets !== undefined) {

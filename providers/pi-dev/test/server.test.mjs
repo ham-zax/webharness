@@ -1692,8 +1692,12 @@ test('import_file tool description names the configured host (ARM vs WSL vs cust
   });
 });
 
-test('pending wait over MCP renders elapsed time and incremental companion-log output across resumes', async () => {
-  const { defaultCwd, env } = await userFixture();
+test('pending wait over MCP renders elapsed time and incremental companion-log output across resumes', async t => {
+  const { defaultCwd, stateDir, env } = await userFixture();
+  t.after(async () => {
+    await fs.rm(defaultCwd, { recursive: true, force: true });
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
   const logPath = path.join(defaultCwd, 'eval.log');
   await fs.writeFile(logPath, '1/6 done\n2/6 done\n');
   await withClient(env, async client => {
@@ -1705,7 +1709,7 @@ test('pending wait over MCP renders elapsed time and incremental companion-log o
         hold_seconds: 0,
       },
     }));
-    assert.match(first, /^pending eval-progress deadline=\S+ elapsed=\d+s resume_required=true /);
+    assert.match(first, /^pending eval-progress deadline=\S+ elapsed=\d+s resume_required=true no_model_push=true poll_again_with=name-only wait/);
     assert.match(first, /\n--- progress ---\n1\/6 done\n2\/6 done$/);
 
     await fs.appendFile(logPath, '3/6 done\n');
@@ -1713,7 +1717,7 @@ test('pending wait over MCP renders elapsed time and incremental companion-log o
       name: 'wait',
       arguments: { name: 'eval-progress', hold_seconds: 0 },
     }));
-    assert.match(second, /^pending eval-progress deadline=\S+ elapsed=\d+s resume_required=true /);
+    assert.match(second, /^pending eval-progress deadline=\S+ elapsed=\d+s resume_required=true no_model_push=true poll_again_with=name-only wait/);
     assert.match(second, /\n--- new output ---\n3\/6 done$/);
     assert.doesNotMatch(second, /1\/6 done/);
 
@@ -1723,6 +1727,52 @@ test('pending wait over MCP renders elapsed time and incremental companion-log o
     }));
     assert.match(third, /log=unchanged/);
     assert.doesNotMatch(third, /--- (progress|new output) ---/);
+  });
+});
+
+test('read byte_range resumes through MCP without mixing file revisions', async t => {
+  const { workspaceRoot, stateDir, env } = await fixture();
+  t.after(async () => {
+    await fs.rm(workspaceRoot, { recursive: true, force: true });
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+  const file = path.join(workspaceRoot, 'source.txt');
+  await withClient(env, async client => {
+    const read = byte_range => client.callTool({ name: 'read', arguments: { path: 'source.txt', byte_range } });
+    for (const length of [8191, 8192, 8193]) {
+      await fs.writeFile(file, 'x'.repeat(length));
+      const result = textOf(await read({ offset: 0 }));
+      assert.match(result, new RegExp(`total_bytes=${length} .*partial=${length > 8192}`));
+      assert.equal(Buffer.from(result.split('\n')[1], 'base64').length, Math.min(8192, length));
+    }
+    const source = Buffer.from('prefix\r\n' + '雪😀'.repeat(2900) + '\nFINAL-MARKER');
+    await fs.writeFile(file, source);
+    let offset = 0;
+    let revision;
+    const chunks = [];
+    for (;;) {
+      const result = await read({ offset, ...(revision ? { revision } : {}) });
+      assert.equal(result.isError, undefined);
+      const [header, encoded] = textOf(result).split('\n');
+      assert.ok(Buffer.byteLength(textOf(result)) < 16384);
+      revision ??= header.match(/revision=(sha256:[a-f0-9]{64})/)?.[1];
+      assert.ok(revision);
+      assert.ok(header.includes(`offset=${offset} `));
+      const chunk = Buffer.from(encoded, 'base64');
+      chunks.push(chunk);
+      const next = header.match(/next_offset=(\d+)/);
+      if (!next) break;
+      assert.equal(Number(next[1]), offset + chunk.length);
+      offset = Number(next[1]);
+    }
+    assert.deepEqual(Buffer.concat(chunks), source);
+    const missingRevision = await read({ offset: 8192 });
+    assert.match(textOf(missingRevision), /INVALID_ARGUMENT/);
+    await fs.writeFile(file, Buffer.concat([Buffer.from('X'), source.subarray(1)]));
+    const changed = await read({ offset: 8192, revision });
+    assert.equal(changed.isError, true);
+    assert.match(textOf(changed), /READ_REVISION_CHANGED/);
+    assert.doesNotMatch(textOf(changed), /encoding=base64/);
   });
 });
 

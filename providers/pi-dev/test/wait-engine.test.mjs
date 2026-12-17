@@ -33,7 +33,12 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
   assert.equal((await engine.run({ name: 'build', condition, hold_seconds: 0 })).status, 'pending');
   assert.deepEqual((await store.read('build')).baseline, { taskId: 0, createdAt, label, tailLines: 1 });
   status = { Done: { result: { Failed: 2 } } };
-  const result = await engine.run({ name: 'build', hold_seconds: 0 });
+  // A new client/engine instance opens the same wait state after idle completion.
+  const resumed = new WaitEngine({
+    store: new WaitStore({ stateDir: path.join(root, 'state') }),
+    sources: { pueue_task: source },
+  });
+  const result = await resumed.run({ name: 'build', hold_seconds: 0 });
   assert.equal(result.status, 'matched');
   assert.match(result.evidence, /^pueue_task=0 result=Failed\(2\).*\n--- tail ---\nlast$/);
   assert.deepEqual(result.details, { pueueResult: 'Failed(2)' });
@@ -42,7 +47,9 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
     ['log', '--json', '--lines', '1', '0'],
     ['log', '--json', '--lines', '0', '0'], ['log', '--json', '--lines', '1', '0'],
   ]);
+  const probesAfterCompletion = calls.length;
   assert.deepEqual(await engine.run({ name: 'build', hold_seconds: 0 }), result);
+  assert.equal(calls.length, probesAfterCompletion, 'terminal reattachment reads the original record without probing again');
 
   status = { Running: {} };
   assert.equal((await engine.run({ name: 'removed', condition, hold_seconds: 0 })).status, 'pending');

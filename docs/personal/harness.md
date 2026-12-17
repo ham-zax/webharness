@@ -53,7 +53,13 @@ For clients without native MCP, use [non-native-ai-mcp-python.md](non-native-ai-
 
 Built-in Dev initialization instructions always enforce: search with `search`, outline large files with `read(mode="outline")`, discover names with `list_directory`, treat `ENOENT`/`EISDIR`/`ENOTDIR` as routing signals, and never conclude filesystem access is gone solely because `exec`/`bash` failed.
 
-For long noninteractive work, submit with `pueue add --label <op_key> --print-task-id -- <cmd>` and wait with `dev/wait` using `condition: {kind: "pueue_task", task_id: <id>}`. Before retrying a submission after disconnect, look up `pueue status "label=<op_key>"` and reuse the existing ID if present. Use one submitter per key. The wait returns the result and up to 8 KiB of log tail.
+For long noninteractive work, submit with `pueue add --label <op_key> --escape --print-task-id -- <argv...>` and wait with `dev/wait` using `condition: {kind: "pueue_task", task_id: <id>}`. Pass each literal argument separately; `--` ends option parsing but does not escape shell syntax. For a deliberate shell script, pass `bash`, `-lc`, and the script as three separate arguments after `--`. After a dropped submission reply, look up `pueue status "label=<op_key>"` before doing anything else and reuse the existing ID if present. Use one submitter per key. The wait returns the result and up to 8 KiB of log tail.
+
+A pending named wait marked `resume_required=true no_model_push=true` is
+poll/resume only. An idle or disconnected client will not be woken by this
+call. Resume with the original name only; do not re-queue the job. Automatic
+notification is separate and requires a push-enabled client and an armed
+`dev/push_watch`; a successful `dev/wait` arm is not a push receipt.
 
 For detached Dev jobs, `file_exists` can also report an exit file's short content and a tail from `companion_log_path`. Set `read_tail_lines` to choose how many lines to include, or 0 to omit the tail.
 

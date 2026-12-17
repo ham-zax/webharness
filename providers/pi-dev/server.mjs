@@ -396,7 +396,7 @@ const readSymbol = z.string().min(1).max(128).optional()
   .describe('Optional identifier to locate and read its definition with 1-based line numbers (accepts a file, directory, or repo path; works with or without rev)');
 
 registerTool('read', {
-  description: 'Read UTF-8 text in pages of at most 16 KiB. offset is a 1-based line and limit is a line count. tail reads the last N lines and cannot be combined with offset, limit, symbol, or outline mode. Optional rev reads read-only at a pinned Git commit/ref; optional symbol locates and reads a named definition with 1-based line numbers (path may be a file, directory, or repo). Truncated results give offset guidance. mode "outline" returns compact structural landmarks (L<line>: <symbol>) instead of full lines; targets reads up to 20 files in one call and reports runtime errors per file. A directory path without symbol is refused with EISDIR; use list_directory instead.' + (readDefaultLines ? ` In lines mode without limit or tail, at most ${readDefaultLines} lines.` : ''),
+  description: 'Read UTF-8 text in pages of at most 16 KiB. offset is a 1-based line and limit is a line count. tail reads the last N lines and cannot be combined with offset, limit, symbol, or outline mode. Optional rev reads read-only at a pinned Git commit/ref; optional symbol locates and reads a named definition with 1-based line numbers (path may be a file, directory, or repo). Truncated results give offset guidance. For exact recovery, byte_range returns bounded base64 pages with a content revision and next offset. mode "outline" returns compact structural landmarks (L<line>: <symbol>) instead of full lines; targets reads up to 20 files in one call and reports runtime errors per file. A directory path without symbol is refused with EISDIR; use list_directory instead.' + (readDefaultLines ? ` In lines mode without limit or tail, at most ${readDefaultLines} lines.` : ''),
   inputSchema: z.object({
     path: modelPath.optional(),
     offset: z.number().int().positive().optional(),
@@ -404,6 +404,10 @@ registerTool('read', {
     tail: readTail,
     rev: readRev,
     symbol: readSymbol,
+    byte_range: z.object({
+      offset: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER),
+      revision: z.string().regex(/^sha256:[a-f0-9]{64}$/).optional(),
+    }).optional().describe('Exact base64 byte page: start at offset 0, repeat the returned next_offset and revision. Single working-tree path only; no line, tail, Git or batch options.'),
     mode: z.enum(['lines', 'outline']).optional().describe('lines (default) returns file text; outline returns structural landmarks only'),
     targets: z.array(z.object({
       path: modelPath,
@@ -432,7 +436,8 @@ registerTool('read', {
     symbol: args.symbol,
     defaultLines: readDefaultLines,
     mode: args.mode,
-    targets: args.targets
+    targets: args.targets,
+    byteRange: args.byte_range
   }, extra.signal);
   if (result.content.some(block => block.type !== 'text')) {
     throw new Error('dev.read supports text files only');

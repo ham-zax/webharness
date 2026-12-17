@@ -523,8 +523,8 @@ export class LocalWaitSources {
     return result;
   }
 
-  async pueueTasksForLabel(label, signal) {
-    const args = /^[A-Za-z0-9._:/-]+$/.test(label)
+  async pueueStatusTasks(signal, label = undefined) {
+    const args = typeof label === 'string' && /^[A-Za-z0-9._:/-]+$/.test(label)
       ? ['status', '--json', `label=${label}`]
       : ['status', '--json'];
     const { tasks } = await this.probePueue(args, signal);
@@ -536,9 +536,22 @@ export class LocalWaitSources {
 
   async pueueTaskById(taskId, signal) {
     const logs = await this.probePueue(['log', '--json', '--lines', '0', String(taskId)], signal);
-    const entry = logs[String(taskId)];
-    if (!entry) return null;
-    if (typeof entry !== 'object' || !entry.task || typeof entry.task !== 'object' || Array.isArray(entry.task)) {
+    const key = String(taskId);
+    if (!Object.hasOwn(logs, key)) {
+      // The task may exist before its log is available. Confirm absence in the
+      // task registry before ending the named wait. CLI/JSON errors still fail.
+      const tasks = await this.pueueStatusTasks(signal);
+      if (!Object.hasOwn(tasks, key)) return null;
+      const task = tasks[key];
+      if (!task || typeof task !== 'object' || Array.isArray(task) || task.id !== taskId
+          || typeof task.created_at !== 'string' || !task.created_at || !task.status) {
+        throw waitError('WAIT_SOURCE_ERROR', `pueue status returned invalid data for task ${taskId}`);
+      }
+      return task;
+    }
+    const entry = logs[key];
+    if (!entry || typeof entry !== 'object' || !entry.task || typeof entry.task !== 'object'
+        || Array.isArray(entry.task) || entry.task.id !== taskId) {
       throw waitError('WAIT_SOURCE_ERROR', `pueue log returned invalid data for task ${taskId}`);
     }
     return entry.task;
@@ -551,11 +564,14 @@ export class LocalWaitSources {
     if (!task) {
       return { status: 'failed', code: 'WAIT_SOURCE_ERROR', baseline, evidence: `${header} missing (cleaned or removed)` };
     }
-    if ((createdAt != null && task.created_at !== createdAt)
-        || (label !== undefined && (task.label ?? null) !== label)) {
+    if (!createdAt) {
+      throw waitError('WAIT_STATE_CORRUPT', `${header} cannot be resumed without its original creation time`);
+    }
+    if (task.created_at !== createdAt || (task.label ?? null) !== label) {
       return {
         status: 'failed', code: 'WAIT_SOURCE_ERROR', baseline,
-        evidence: `${header} replaced (expected created_at=${createdAt}, found created_at=${task.created_at})`,
+        evidence: `${header} replaced (expected created_at=${createdAt}, found created_at=${task.created_at})`
+          + (((task.label ?? null) !== label) ? ' original_label_mismatch=true' : ''),
       };
     }
     if (!task.status) throw waitError('WAIT_SOURCE_ERROR', `pueue log returned invalid data for task ${taskId}`);
@@ -570,7 +586,8 @@ export class LocalWaitSources {
         const logs = await this.probePueue(['log', '--json', '--lines', String(tailLines), String(taskId)], signal);
         const entry = logs[String(taskId)];
         if (!entry || typeof entry.output !== 'string') throw new Error('log entry missing');
-        if (entry.task?.created_at !== undefined && entry.task.created_at !== createdAt) {
+        if (entry.task?.id !== taskId || entry.task.created_at !== createdAt
+            || (entry.task.label ?? null) !== label) {
           throw new Error('task identity changed');
         }
         evidence = await appendTail(evidence, entry.output, tailLines);
@@ -616,7 +633,7 @@ export class LocalWaitSources {
       let taskId = validated.task_id;
       let task;
       if (label !== undefined) {
-        const tasks = await this.pueueTasksForLabel(label, signal);
+        const tasks = await this.pueueStatusTasks(signal, label);
         const matches = Object.entries(tasks).filter(([, candidate]) => candidate?.label === label);
         if (matches.length !== 1) {
           const detail = matches.length === 0 ? 'no pueue task found for label' : 'ambiguous pueue label';
@@ -629,7 +646,7 @@ export class LocalWaitSources {
       } else {
         task = await this.pueueTaskById(taskId, signal);
       }
-      if (task && Object.hasOwn(task, 'created_at') && typeof task.created_at !== 'string') {
+      if (task && (typeof task.created_at !== 'string' || !task.created_at)) {
         throw waitError('WAIT_SOURCE_ERROR', `pueue returned invalid created_at for task ${taskId}`);
       }
       const baseline = { taskId, createdAt: task?.created_at ?? null, label: task?.label ?? null, tailLines };

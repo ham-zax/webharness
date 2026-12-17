@@ -172,11 +172,23 @@ scripts/install-pueued-user.sh
 
 Use `dev/read(path="app.log", tail=50)` to read the last 50 lines, with file text capped at 16 KiB and line-range guidance for reading earlier lines. Set `tail` on individual `targets` to mix tail reads with forward pages in one call. Use a positive integer and omit `offset` and outline mode on tail targets. A batch reports runtime errors beside the relevant paths and returns an MCP error when every target fails.
 
+For exact byte recovery, start a single working-tree file read with
+`byte_range: {offset: 0}`. The header reports the half-open byte range,
+`partial`, and, when needed, `next_offset`. Decode the base64 body of each
+page separately and concatenate the bytes. Continue with
+`byte_range: {offset: next_offset, revision: original_revision}`. A changed
+SHA-256 revision fails without returning a page; discard the old pages and
+restart if you want the new revision. This mode can recover lines longer than
+the normal text-page cap. It accepts UTF-8 sources and does not combine with
+line, tail, Git, or batch arguments. The legacy line-offset mode does not pin
+a working-tree revision; use the byte mode or a pinned Git commit if the file
+may change.
+
 For a shell program, use `just queue bash -lc '<cmd>'` or `pueue add --escape --print-task-id -- bash -lc '<cmd>'`. Pass `bash`, `-lc`, and the script as three arguments. For submissions you may need to recover after a dropped reply, assign a stable operation key with `--label <op_key>`. Inspect `pueue status --json "label=<op_key>"` for the exact label and reuse the existing ID if you find it. A missing label leaves the outcome unknown because completed tasks may have been cleaned. Pueue permits duplicate labels, so avoid concurrent submissions with the same key.
 
 For an immediate state check, `just queue-status <id>` prints a single JSON record with the task's group, label, and status. Outside the WebHarness checkout, use `pueue log --json --lines 0 <id>` for a single task lookup.
 
-Arm `dev/wait` with a name and `condition: {kind: "pueue_task", task_id: 0}`, replacing `0` with the returned ID. You can pass `label` instead of `task_id`. The label must match exactly one task. The wait pins the task ID and its creation time across resumes, polling via `pueue log --json --lines 0 <id>` to avoid full-history status payloads. A matched wait reports the job result, including failures, and bounds log evidence to 8 KiB. Set `tail_lines` to 0 for a result without logs, or 1–100 to control the tail (default 40). Inside `local_fallback_dispatch(..., sequential: true, stop_on_error: true)`, a `dev/wait` that returns `pending`, `timed_out`, `cancelled`, `failed`, or a non-`Success` `pueue_task` result stops subsequent dependent steps cleanly.
+Arm `dev/wait` with a name and `condition: {kind: "pueue_task", task_id: 0}`, replacing `0` with the returned ID. You can pass `label` instead of `task_id`. The label must match exactly one task. The wait pins the task ID, creation time and label across resumes. It normally polls via `pueue log --json --lines 0 <id>`; if that response has no entry, it confirms against the task registry before reporting removal. A command failure or malformed response is not evidence of removal. A matched wait reports the job result, including failures, and bounds log evidence to 8 KiB. Set `tail_lines` to 0 for a result without logs, or 1–100 to control the tail (default 40). Inside `local_fallback_dispatch(..., sequential: true, stop_on_error: true)`, a `dev/wait` that returns `pending`, `timed_out`, `cancelled`, `failed`, or a non-`Success` `pueue_task` result stops subsequent dependent steps cleanly.
 
 For a detached Dev job, pass its exit path to `file_exists` and add `companion_log_path` for the job log. The wait then reports the exit file's short single-line content and the bounded companion tail when available. Use `read_tail_lines` to set the number of lines, including 0 to omit the tail.
 

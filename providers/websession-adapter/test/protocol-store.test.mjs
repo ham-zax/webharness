@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -867,9 +867,13 @@ test('exact interaction_capacity_exceeded error after dispatch is never replayed
   }
 });
 
-test('a dropped connection after a mutation records unknown outcome without replay', async t => {
+test('a dropped edit response retains the original unresolved operation without replay', async t => {
   const stateDir = mkdtempSync(join(tmpdir(), 'websession-drop-write-'));
-  let mutations = 0;
+  const beforePath = join(stateDir, 'drop-before.txt');
+  const afterPath = join(stateDir, 'drop-after.txt');
+  const marker = 'unique-fixture-marker';
+  for (const path of [beforePath, afterPath]) writeFileSync(path, 'original\n');
+  const attempts = new Map();
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST') { res.writeHead(200).end(); return; }
     let body = '';
@@ -879,20 +883,44 @@ test('a dropped connection after a mutation records unknown outcome without repl
     let result;
     if (message.method === 'initialize') result = { protocolVersion: message.params.protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1' } };
     else if (message.method === 'tools/list') result = { tools: CONCURRENCY_TOOLS };
-    else if (message.method === 'tools/call') { mutations += 1; req.socket.destroy(); return; }
+    else if (message.method === 'tools/call') {
+      const path = message.params.arguments.path;
+      assert.ok(path === beforePath || path === afterPath);
+      attempts.set(path, (attempts.get(path) || 0) + 1);
+      if (path === afterPath) writeFileSync(path, readFileSync(path, 'utf8') + marker + '\n');
+      req.socket.destroy();
+      return;
+    }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify(result ? { jsonrpc: '2.0', id: message.id, result } : { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } }));
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { server.closeAllConnections(); server.close(); });
-  const core = new OperationCore({ stateDir, mcpUrl: `http://127.0.0.1:${server.address().port}/mcp`, callbackUrl: 'http://127.0.0.1:9/callback', toolTimeoutMs: 5000 });
+  const options = { stateDir, mcpUrl: `http://127.0.0.1:${server.address().port}/mcp`, callbackUrl: 'http://127.0.0.1:9/callback', toolTimeoutMs: 5000 };
+  let core = new OperationCore(options);
   try {
     const issued = core.store.issueMainCapability(120);
-    const submitted = core.submit(issued.token, 'dropped-write', parseRequest({ version: 1, tool: 'fixture_write', arguments: {} }), 'json-post-v1');
-    const operation = await core.waitForOperation(submitted.operation.id, 10000);
-    assert.equal(mutations, 1);
-    assert.equal(operation.state, 'unknown_outcome');
+    const receipts = [];
+    for (const [nonce, path] of [['drop-before', beforePath], ['drop-after', afterPath]]) {
+      const submitted = core.submit(issued.token, nonce, parseRequest({ version: 1, tool: 'fixture_write', arguments: { path } }), 'json-post-v1');
+      const operation = await core.waitForOperation(submitted.operation.id, 10000);
+      assert.equal(operation.state, 'unknown_outcome');
+      receipts.push([operation.id, core.store.continuationToken(operation.id)]);
+    }
+
+    await core.close();
+    core = new OperationCore(options);
+    for (const [id, continuation] of receipts) {
+      const recovered = core.readOperation(id, continuation);
+      assert.equal(recovered.id, id);
+      assert.equal(recovered.state, 'unknown_outcome');
+      assert.doesNotMatch(recovered.error_text, new RegExp(marker));
+      assert.equal(core.readOperationResult(id, continuation), undefined);
+    }
+    assert.equal(readFileSync(beforePath, 'utf8'), 'original\n');
+    assert.equal(readFileSync(afterPath, 'utf8'), `original\n${marker}\n`);
+    assert.deepEqual([...attempts], [[beforePath, 1], [afterPath, 1]]);
   } finally {
     await core.close();
     rmSync(stateDir, { recursive: true, force: true });

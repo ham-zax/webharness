@@ -29,7 +29,19 @@ unpublished temporary file. Verification is not a power-loss durability promise.
 Keep the intended size/hash outside the serialized content when possible. A
 receipt verifies received content, but cannot reconstruct content that a client
 omitted before transmission. Inspect state after any uncertain mutation result.
-Operation IDs identify invocation traces. They are not replay or idempotency keys.
+Direct Dev edit: if a response is lost, keep the original call ID if it was
+available and read the exact affected ranges from every target. Multi-file
+edits may have partially applied. Compare the result against the intended
+context and any intervening changes; do not retry from an old snapshot or
+treat an already-present replacement as proof of who wrote it. Direct MCP
+call IDs identify invocation traces, not replay keys or durable result URLs.
+
+On the WebSession HTTP adapter, an accepted mutation has a separate operation
+ID and protected status URL. Poll that original URL to recover a completed
+result or an explicit `unknown_outcome`. Do not reconstruct or log the status
+URL or submit a new mutation when the original result is ambiguous. If the
+receipt itself was lost or the state is unresolved, read back the exact targets
+as above and preserve independent changes.
 
 ## Invocation diagnostics
 
