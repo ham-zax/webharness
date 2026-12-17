@@ -122,7 +122,7 @@ Everything below is opt-in and independent of the core bridge. Skip any piece th
 - **Linux browser backend (`browser-fast.json`):** WH Browser’s `config/browser-fast.example.json` ships a starter managed CloakBrowser profile (`x-main`); rename, add, or replace profiles per host without modifying tracked files.
 - **Optional CLI accelerators & `pueued.service`:** `scripts/setup-personal-toolbox.sh` (and `--headless` on servers) checks existing binaries first and skips any tool that already meets version requirements, so it never installs duplicates. See [Personal Linux CLI Toolbox](personal/toolbox.md).
 - **Optional `justfile` workflows:** When `just` is installed, run `just host-audit`, `just test-fast`, `just deploy`, or `just update` from the repository root instead of typing multi-step shell commands.
-- **Optional Gemini Web userscript:** `scripts/gemini-auto-continue.user.js` is a standalone browser userscript (Tampermonkey/Violentmonkey) for Gemini Web checkpoints and confirmation cards. Review its default-armed behavior in [Operations](operations.md#per-client-connector-policy-connector-policyyaml) before enabling it.
+- **Optional Gemini Web userscript:** `scripts/gemini-auto-continue.user.js` is a standalone browser userscript (Tampermonkey/Violentmonkey) for opt-in Gemini Web checkpoints. Tool approvals stay manual. Review its scope in [Operations](operations.md#per-client-connector-policy-connector-policyyaml) before enabling it.
 
 ## 6. Generated state
 

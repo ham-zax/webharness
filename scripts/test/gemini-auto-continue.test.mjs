@@ -115,7 +115,7 @@ function createSimulatedDom({ initialPath = '/app/chat-1' } = {}) {
     }
     focus() {}
     click() {
-      this.dispatchEvent(new FakeEvent('click', { bubbles: true, isTrusted: true }));
+      this.dispatchEvent(new FakeEvent('click', { bubbles: true, isTrusted: false }));
     }
   }
 
@@ -338,7 +338,13 @@ function createSimulatedDom({ initialPath = '/app/chat-1' } = {}) {
   };
 }
 
-test('gemini-auto-continue: auto-stopped cap is not reset by Gemini response, and manual send re-arms with wired handshake tag', async () => {
+function pressHud(sim, action, { trusted = true } = {}) {
+  const target = sim.document.querySelector('#wh-auto-continue-hud').querySelector(`[data-act="${action}"]`);
+  assert.ok(target, `HUD action ${action} must exist`);
+  target.dispatchEvent(new sim.FakeEvent('click', { bubbles: true, isTrusted: trusted }));
+}
+
+test('gemini-auto-continue: stopped cap requires explicit re-arm and manual sends do not extend scope', async () => {
   const code = await fs.readFile(scriptPath, 'utf8');
   const sim = createSimulatedDom({ initialPath: '/app/chat-cap' });
   sim.addModelResponse('m0', 'Initial baseline');
@@ -354,8 +360,9 @@ test('gemini-auto-continue: auto-stopped cap is not reset by Gemini response, an
   api.setState({ mode: 'nturns', maxTurns: 1 });
   assert.equal('autoTag' in api.getState(), false, 'autoTag toggle must be removed (wired to Auto)');
 
-  // First tick establishes baseline.
+  // First tick establishes baseline. Only the user's panel action arms a run.
   sim.advanceMs(1500);
+  pressHud(sim, 'toggle');
   // New response arrives -> wait 4s stability -> 5s countdown -> sends automatic turn 1/1 -> hits cap (autoStopped=true, armed=false).
   sim.addModelResponse('m1', 'Step 1 output');
   sim.advanceMs(1500); // stableSince set
@@ -380,16 +387,21 @@ test('gemini-auto-continue: auto-stopped cap is not reset by Gemini response, an
   assert.equal(st.autoStopped, true);
   assert.equal(st.turnsUsed, 1);
 
-  // Actual manual send re-arms and automatically prepends [wh-ac: ...] handshake tag.
   sim.editor.innerText = 'User follow-up prompt';
-  sim.document.dispatchEvent(new sim.FakeEvent('click', { target: sim.sendBtn, isTrusted: true, bubbles: true }));
-  sim.advanceMs(250);
+  const manual = new sim.FakeEvent('click', { target: sim.sendBtn, isTrusted: true, bubbles: true });
+  sim.document.dispatchEvent(manual);
+  assert.equal(manual.defaultPrevented, false, 'a normal send after cap must not be intercepted or re-arm');
+  assert.equal(api.getState().armed, false);
+  assert.equal(sent.length, 1);
 
+  pressHud(sim, 'toggle');
   st = api.getState();
-  assert.equal(st.armed, true, 'actual manual send must re-arm');
+  assert.equal(st.armed, true, 'the user can explicitly re-arm the current chat');
   assert.equal(st.autoStopped, false);
   assert.equal(st.turnsUsed, 0);
-  assert.match(sent.at(-1), /^\[wh-ac: turn=0\/1 mode=nturns allow=on chat=1\/6\]/, 'wired handshake tag must prepend on manual send');
+  sim.document.dispatchEvent(new sim.FakeEvent('click', { target: sim.sendBtn, isTrusted: true, bubbles: true }));
+  sim.advanceMs(250);
+  assert.match(sent.at(-1), /^\[wh-ac: turn=0\/1 mode=nturns allow=off\b/);
 
   // Manually turning Auto OFF prevents tag injection on manual send.
   api.setState({ armed: false });
@@ -402,7 +414,7 @@ test('gemini-auto-continue: auto-stopped cap is not reset by Gemini response, an
 
 test('gemini-auto-continue: Wrap Up guards empty/busy states, works while Auto OFF, and copies turnkey resume wrapper', async () => {
   const code = await fs.readFile(scriptPath, 'utf8');
-  const sim = createSimulatedDom({ initialPath: '/app' });
+  const sim = createSimulatedDom({ initialPath: '/app/wrap-guard' });
   let copied = '';
   sim.windowObj.navigator.clipboard.writeText = async (t) => { copied = t; };
   const sent = [];
@@ -415,14 +427,14 @@ test('gemini-auto-continue: Wrap Up guards empty/busy states, works while Auto O
   const api = sim.windowObj.__whAutoContinue;
 
   // Empty chat -> Wrap Up must refuse instead of sending nonsense
-  api.wrapUp();
+  pressHud(sim, 'wrapUp');
   assert.equal(sent.length, 0, 'Wrap Up must not fire on empty chat');
   assert.equal(api.getState().status, 'Nothing to wrap up yet');
 
   // Add a reply, then manually turn Auto OFF, then click Wrap Up -> must still send and capture [[HANDOFF]]
   sim.addModelResponse('m1', 'Work in progress');
   api.setState({ armed: false });
-  api.wrapUp();
+  pressHud(sim, 'wrapUp');
   sim.advanceMs(600);
   assert.equal(sent.length, 1, 'Wrap Up must send even when Auto is OFF');
   assert.match(sent[0], /## Owed to the user/);
@@ -434,7 +446,8 @@ test('gemini-auto-continue: Wrap Up guards empty/busy states, works while Auto O
   assert.equal(api.getState().handoffReady, true, 'handoff response must be captured even when Auto was OFF');
   assert.equal(api.getState().armed, false, 'Auto must remain OFF after manual handoff');
 
-  await api.copyHandoff(false);
+  pressHud(sim, 'copyHandoff');
+  await Promise.resolve();
   assert.match(copied, /^Continue this task in a fresh chat from the handoff below\./, 'copied handoff must include turnkey resume header');
   assert.match(copied, /### Fresh-Chat Handoff\nhandoff_action: continue\n## Goal\nFinish migration/);
 });
@@ -456,6 +469,7 @@ test('gemini-auto-continue: stable response without sentinel counts once and ren
 
   // Baseline
   sim.advanceMs(1500);
+  pressHud(sim, 'toggle');
 
   // First stable response WITHOUT sentinel.
   sim.addModelResponse('m1', 'Ordinary reply without sentinel');
@@ -506,6 +520,7 @@ test('gemini-auto-continue: no fake ctx meter, ignores pre/code markers, and per
 
   // Baseline tick
   sim.advanceMs(1500);
+  pressHud(sim, 'toggle');
 
   // Add a response whose ONLY handoff/stop/continue markers live inside <pre> and <code> blocks
   const mrCode = sim.document.createElement('model-response');
@@ -549,9 +564,11 @@ test('gemini-auto-continue: no fake ctx meter, ignores pre/code markers, and per
   const api2 = sim2.windowObj.__whAutoContinue;
   assert.equal(api2.getState().chatTurns, 1, 'chatTurns must survive page reload');
   assert.equal(api2.getState().userTouched, false);
+  assert.equal(api2.getState().armed, false, 'reload does not inherit authority');
 
   // Baseline after reload, then a real rendered <h3>Mid-Task Checkpoint</h3>
   sim2.advanceMs(1500);
+  pressHud(sim2, 'toggle');
   const mrCkpt = sim2.document.createElement('model-response');
   const mcCkpt = sim2.document.createElement('message-content');
   mcCkpt.setAttribute('id', 'm2');
@@ -569,7 +586,7 @@ test('gemini-auto-continue: no fake ctx meter, ignores pre/code markers, and per
   sim2.advanceMs(600);
   assert.equal(sentPrompts2.length, 1, 'real rendered Mid-Task Checkpoint heading must auto-continue');
   assert.equal(api2.getState().chatTurns, 2, 'chatTurns must continue incrementing after reload');
-  assert.match(sentPrompts2[0], /^\[wh-ac: turn=1\/5 mode=marker allow=on chat=2\/6\]/, 'telemetry tag must show honest persisted chat turn count without fake ctx=~...');
+  assert.match(sentPrompts2[0], /^\[wh-ac: turn=1\/5 mode=marker allow=off chat=2\/6\]/, 'telemetry tag must show honest persisted chat turn count without fake ctx=~...');
   assert.doesNotMatch(sentPrompts2[0], /ctx=/, 'telemetry tag must not include fake ctx= estimate');
   assert.ok(initialMsg.id === 'm0');
 });
@@ -585,6 +602,7 @@ test('gemini-auto-continue: Status: Done and Auto: OFF still increment chatTurns
 
   // Baseline
   sim.advanceMs(1500);
+  pressHud(sim, 'toggle');
 
   // Reply 1 ends with Status: Done -> must STILL increment chatTurns to 1 and show Auto: Standby
   sim.addModelResponse('m1', 'Task complete.\nStatus: Done');
@@ -607,7 +625,8 @@ test('gemini-auto-continue: Status: Done and Auto: OFF still increment chatTurns
   assert.equal(st.chatTurns, 2, 'replies while Auto OFF must still increment chatTurns');
 
   // Resetting per-chat overrides must keep chatTurns intact
-  api.resetChat();
+  api.setState({ mode: 'marker' });
+  pressHud(sim, 'reset');
   st = api.getState();
   assert.equal(st.chatTurns, 2, 'resetChat must preserve honest chatTurns count');
   assert.equal(st.userTouched, false);
@@ -693,21 +712,20 @@ test('gemini-auto-continue: dynamic 2-turn Wrap Up, durable handoff across reloa
   // Open Settings UI via gear button, adjust timers (countdownSec=0, stableSec=2, allowDelayMs=250)
   const gearBtn = hud.querySelector('[data-act="settings"]');
   assert.ok(gearBtn, 'HUD must render gear settings button');
-  gearBtn.click();
+  pressHud(sim, 'settings');
   assert.equal(api.getState().settingsOpen, true);
   assert.match(hud.innerText, /Timers & Delays/);
   assert.match(hud.innerText, /Send countdown/);
 
-  api.setState({ countdownSec: 0, stableSec: 2, allowDelayMs: 250, wrapUpMaxTurns: 2, settingsOpen: false });
+  api.setState({ countdownSec: 0, stableSec: 2, wrapUpMaxTurns: 2, settingsOpen: false });
   assert.equal(api.getState().countdownSec, 0);
   assert.equal(api.getState().stableSec, 2);
-  assert.equal(api.getState().allowDelayMs, 250);
 
   // Baseline
   sim.advanceMs(1500);
 
   // Trigger Wrap Up -> turn 1 sends WRAP_UP_REQUEST_PROMPT
-  api.wrapUp();
+  pressHud(sim, 'wrapUp');
   sim.advanceMs(600);
   assert.equal(sent.length, 1);
   assert.match(sent[0], /Wrap up this session to the nearest clean checkpoint/);
@@ -739,7 +757,7 @@ test('gemini-auto-continue: dynamic 2-turn Wrap Up, durable handoff across reloa
   assert.equal(simReload.windowObj.__whAutoContinue.getState().handoffMeta.model, 'Neon');
 
   // Click Start New Chat (same-tab) -> clicks /app, restores Neon High, pastes prompt ready for Enter (autoSendHandoff=false)
-  api.startNewChat(false);
+  pressHud(sim, 'startNewChat');
   sim.advanceMs(1200);
   // Flush microtasks from async restoreModelSelection
   await new Promise(r => setImmediate(r));
@@ -772,6 +790,7 @@ test('gemini-auto-continue: Chrome background tab (60s-clamped setInterval) fire
 
   // Establish baseline, then background the tab and clamp all setInterval timers to 60s (Chrome Intensive Throttling).
   sim.advanceMs(1500);
+  pressHud(sim, 'toggle');
   sim.document.hidden = true;
   sim.advanceMs(1500, { clampIntervalMs: 60_000 }); // pushes the 1500ms tick interval out to +60s
 
@@ -795,4 +814,68 @@ test('gemini-auto-continue: Chrome background tab (60s-clamped setInterval) fire
   sim.advanceMs(12_000, { clampIntervalMs: 60_000 }); // total 87s since m2 arrived (~4.1s stability + 80s wait + 0.6s send)
   assert.equal(sent.length, 2, 'AUTO_WAIT: 80 must fire on time in background Chrome tab via one-shot deadline timer');
   assert.match(sent[1], /Inspect the completed Phase 1 report and run Phase 2 isolated ablations\./, 'multiline AUTO_CONTINUE must normalize cleanly');
+});
+
+test('Gemini approvals remain manual with legacy preferences, and navigation cancels current-chat authority', async () => {
+  const sim = createSimulatedDom({ initialPath: '/u/1/app/scope-a' });
+  sim.windowObj.localStorage.setItem('wh_gemini_chat_state_v1', JSON.stringify({
+    '/u/1/app/scope-a': { armed: true, autoAllow: true, mode: 'marker', userTouched: true, updatedAt: Date.now() },
+  }));
+  sim.windowObj.localStorage.setItem('wh_gemini_auto_continue_v1', JSON.stringify({
+    autoStartNewChat: true, autoSendHandoff: true, autoAllow: true,
+  }));
+  const approval = sim.document.createElement('button');
+  approval.innerText = 'Allow';
+  sim.body.append(approval);
+  let approvals = 0;
+  approval.addEventListener('click', () => { approvals += 1; });
+  let sends = 0;
+  sim.sendBtn.addEventListener('click', () => { sends += 1; });
+  sim.addModelResponse('m0', 'Baseline');
+
+  vm.runInNewContext(await fs.readFile(scriptPath, 'utf8'), sim.sandbox);
+  const api = sim.windowObj.__whAutoContinue;
+  api.setState({ armed: true, autoAllow: true, countdownSec: 0, stableSec: 1 });
+  pressHud(sim, 'toggle', { trusted: false });
+  sim.advanceMs(6000);
+  assert.equal(api.getState().armed, false);
+  assert.equal(api.getState().autoAllow, false);
+  assert.equal(api.getState().autoSendHandoff, false);
+  assert.equal(api.getState().autoStartNewChat, false);
+  assert.equal(typeof api.wrapUp, 'undefined');
+  assert.equal(approvals, 0);
+  assert.equal(sends, 0);
+
+  pressHud(sim, 'toggle');
+  sim.addModelResponse('m1', 'Mid-Task Checkpoint');
+  sim.advanceMs(6000);
+  assert.match(api.getState().status, /approve in Gemini/);
+  assert.equal(approvals, 0, 'the script must never click the approval card while armed');
+  assert.equal(sends, 0);
+  approval.innerText = 'Approval handled by the user';
+  sim.editor.addEventListener('input', () => {
+    // The draft was prepared in one account/chat. Its delayed send must not dispatch in another.
+    sim.windowObj.location.pathname = '/u/2/app/scope-a';
+  });
+  sim.advanceMs(6000);
+  assert.equal(approvals, 0);
+  assert.equal(sends, 0);
+  assert.equal(api.getState().armed, false);
+});
+
+test('Gemini does not retry Send when the first response is unconfirmed', async () => {
+  const sim = createSimulatedDom({ initialPath: '/app/unconfirmed-send' });
+  sim.addModelResponse('m0', 'Baseline');
+  let sends = 0;
+  sim.sendBtn.addEventListener('click', () => { sends += 1; });
+  vm.runInNewContext(await fs.readFile(scriptPath, 'utf8'), sim.sandbox);
+  const api = sim.windowObj.__whAutoContinue;
+  api.setState({ countdownSec: 0, stableSec: 1 });
+  sim.advanceMs(1500);
+  pressHud(sim, 'toggle');
+  sim.addModelResponse('m1', 'Mid-Task Checkpoint');
+  sim.advanceMs(8000);
+  assert.equal(sends, 1);
+  assert.equal(api.getState().armed, false);
+  assert.match(api.getState().status, /Send unconfirmed/);
 });

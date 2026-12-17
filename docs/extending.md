@@ -27,7 +27,7 @@ just telemetry              # analyze rotating usage/context/issue telemetry (lo
 just init-connector-policy  # install starter connector-policy.yaml only if missing
 just sync-skills            # sync local Skillshare skills into gitignored skill-library/packs/
 just test-fast              # core bridge/local-tools/skill-library tests (counts + failures only)
-just queue "just test-shell"# run >25s test suites or builds in pueued (survives bridge restarts)
+just queue just test-shell   # run finite noninteractive suites or builds in pueued
 just queue-status           # check queued/running pueue tasks
 just diff                   # structural AST diff via difft (falls back to git diff)
 just loc                    # per-language line/complexity counts via scc
@@ -50,10 +50,7 @@ Just like Claude Code or Codex, WebHarness guides connected agents on startup (i
 Gemini Web enforces stricter tool-annotation gating, frequent "Always ask" confirmation cards, and multi-turn cutoffs. WebHarness mitigates all three:
 
 1. **Read-only tool surface (`connector-policy.yaml`):** Run `just init-connector-policy` once (copy-if-missing, hot-reloads without restart). `wake-proxy` auto-detects Gemini via `User-Agent: Google` (no `?client=gemini` required, though `?client=gemini` works as a backup), hides outer write tools, and applies `compat_annotations: true` to `local_fallback_dispatch` so Gemini can still edit, exec, browse, and run terminals seamlessly—while ChatGPT and Claude inherit `default` (direct read + write tools).
-2. **Confirmation cards & checkpoint continuations (`scripts/gemini-auto-continue.user.js`):** Install this standalone Tampermonkey/Violentmonkey userscript on `https://gemini.google.com/*`:
-   - **Auto-Allow (`autoAllow`):** Automatically clicks pending confirmation cards (`Allow` / `Approve`) so multi-step edits do not stall waiting on clicks.
-   - **Auto-Continue (`armed`):** Detects checkpoint markers (`[[AUTO_CONTINUE]]` / `### Mid-Task Checkpoint`) or runs in `N-Turns` mode to resume multi-step work automatically, while stopping cleanly on `Status: Done|Blocked`, `[[AUTO_STOP]]`, handoff markers, or error banners.
-   - **Safety baseline:** Uses `needsBaseline` on chat switches so opening an old chat never triggers an accidental send. Note that as of `v1.3.0`, both `armed` and `autoAllow` (no tool allowlist) start **ON** on page load unless disarmed in the floating widget—install only in browser profiles where unattended approval is intended.
+2. **Checkpoint continuations:** The optional `scripts/gemini-auto-continue.user.js` starts off. Use the widget to arm it for the current open chat; reloading or navigating disarms it. It pauses for Gemini approval cards and never accepts them. A handoff stays a draft until you review and send it in the destination chat.
 3. **Round-trip & RPC timeout ceilings:** Pair the userscript with `local_fallback_dispatch(calls:[...], sequential:true)` (edit + test + review in 1 turn) and `just queue <cmd>` (`pueued.service`) for suites longer than ~25–45s like `just test-shell`.
 
 ### 4. Pick only the browsers you want
@@ -114,5 +111,5 @@ Add a second headless Linux/ARM server under a subdomain of your existing Cloudf
 ## Correct, debug, and improve WebHarness
 
 1. **Inspect live MCP schemas directly:** `just inspect-dev tools/list`, `just inspect-local tools/list`, `just inspect-mcp tools/list`.
-2. **Verify fast without hitting RPC timeouts:** `just test-fast` (~10s), `just queue "just test-shell"` (33s in `pueued`), `just queue "just test-pidev"`, and `bash tests/publication.sh`.
+2. **Verify fast without hitting RPC timeouts:** `just test-fast` (~10s), `just queue just test-shell`, `just queue just test-pidev`, and `bash tests/publication.sh`.
 3. **Review and ship cleanly:** Check `just diff` and `git diff --check`, stage your files, run `just ship "type(scope): summary"`, then `just deploy` on WSL and `just update` on any headless server.

@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Gemini Auto-Continue (WebHarness)
 // @namespace    https://github.com/webharness
-// @version      1.11.1
-// @description  Auto-continue Gemini Web checkpoints with Chrome background-safe timers, dynamic Wrap-Up handoffs, model restore, settings drawer, and auto-allow.
+// @version      1.12.0
+// @description  Opt-in Gemini Web checkpoint continuation and drafts for manual handoffs. Tool approvals always require the user.
 // @match        https://gemini.google.com/*
 // @grant        none
 // @run-at       document-idle
@@ -11,7 +11,7 @@
 (() => {
   'use strict';
 
-  const VERSION = '1.11.1';
+  const VERSION = '1.12.0';
   const STORE_KEY = 'wh_gemini_auto_continue_v1';
   const CHAT_STORE_KEY = 'wh_gemini_chat_state_v1';
   const HANDOFF_STORE_KEY = 'wh_gemini_handoffs_v1';
@@ -30,16 +30,11 @@
     wrapUpMaxTurns: 2,
     countdownSec: 5,
     stableSec: 4,
-    allowDelayMs: 1000,
     skipBgCountdown: true,
-    autoStartNewChat: false,
-    autoSendHandoff: false,
     restoreModel: true,
     prompt: 'Continue from the checkpoint.',
   };
 
-  const ALLOW_RETRY_MS = 12000;
-  const ALLOW_MAX_ATTEMPTS = 2;
   const ALLOW_LABEL_RE = /^(allow|always allow|allow once|approve)$/i;
 
   const SENTINELS = ['[[AUTO_CONTINUE]]', '### Mid-Task Checkpoint'];
@@ -97,7 +92,7 @@
   // --- Per-chat auto-pruned state store (zero bloat, synchronous) ---
   const normalizePath = (p) => (p || '').replace(/^\/u\/\d+/, '').replace(/\/+$/, '') || '/app';
   const isNewChatPath = (p) => normalizePath(p) === '/app';
-  const chatKeyFor = (p) => { const n = normalizePath(p); return n === '/app' ? null : n; };
+  const chatKeyFor = (p) => isNewChatPath(p) ? null : p.replace(/\/+$/, '');
 
   const readJson = (key) => {
     try {
@@ -131,7 +126,7 @@
     return key ? readChatStore()[key] || null : null;
   };
   const isUserOverride = (ov) => Boolean(
-    ov && (ov.userTouched === true || (ov.userTouched === undefined && ('armed' in ov || 'autoAllow' in ov || 'mode' in ov)))
+    ov && (ov.userTouched === true || (ov.userTouched === undefined && ('mode' in ov)))
   );
   const saveChatOverride = (pathname, snapshot) => {
     const key = chatKeyFor(pathname);
@@ -235,26 +230,20 @@
     const wrapUpMaxTurns = clampInt(g.wrapUpMaxTurns, 1, 3, DEFAULTS.wrapUpMaxTurns);
     const countdownSec = clampInt(g.countdownSec, 0, 60, DEFAULTS.countdownSec);
     const stableSec = clampInt(g.stableSec, 1, 15, DEFAULTS.stableSec);
-    const allowDelayMs = clampInt(g.allowDelayMs, 100, 5000, DEFAULTS.allowDelayMs);
     const skipBgCountdown = typeof g.skipBgCountdown === 'boolean' ? g.skipBgCountdown : DEFAULTS.skipBgCountdown;
-    const autoStartNewChat = typeof g.autoStartNewChat === 'boolean' ? g.autoStartNewChat : DEFAULTS.autoStartNewChat;
-    const autoSendHandoff = typeof g.autoSendHandoff === 'boolean' ? g.autoSendHandoff : DEFAULTS.autoSendHandoff;
     const restoreModel = typeof g.restoreModel === 'boolean' ? g.restoreModel : DEFAULTS.restoreModel;
 
     const savedHandoff = getSavedHandoff(pathname);
     return {
-      armed: hasUserOv && typeof ov?.armed === 'boolean' ? ov.armed : true,
-      autoAllow: hasUserOv && typeof ov?.autoAllow === 'boolean' ? ov.autoAllow : true,
+      // Saved display/preferences (including old armed/autoAllow flags) cannot arm a chat.
+      armed: false,
       mode,
       maxTurns,
       handoffEvery,
       wrapUpMaxTurns,
       countdownSec,
       stableSec,
-      allowDelayMs,
       skipBgCountdown,
-      autoStartNewChat,
-      autoSendHandoff,
       restoreModel,
       prompt,
       collapsed: Boolean(g.collapsed),
@@ -270,7 +259,6 @@
   const state = {
     ...initCfg,
     turnsUsed: 0,
-    allowsClicked: 0,
     compactRequested: false,
     wrapUpRemaining: 0,
     settingsOpen: false,
@@ -279,15 +267,15 @@
     lastHandledKey: '', lastSentCount: 0, stableKey: '', stableSince: 0,
     obsStableKey: '', obsStableSince: 0,
     countdown: 0, countdownEndsAt: 0, countdownTimer: null, countdownDeadlineTimer: null, countdownFire: null, sending: false,
-    autoStopped: false, autoStoppedAllow: false,
-    pendingPrompt: null, pendingAction: null,
+    autoStopped: false,
+    actionEpoch: 0,
+    pendingPrompt: null,
     status: initCfg.handoffText
       ? 'Handoff ready — review & start'
-      : (initCfg.armed ? `Ready (${modeLabel(initCfg.mode)})` : 'Off (saved)'),
+      : 'Off',
     lastRenderSig: '',
   };
 
-  let pendingSameTabBoot = null;
   let bootPollTimer = null;
   let stableWakeTimer = null;
   let pendingSendConfirm = null;
@@ -319,10 +307,7 @@
       wrapUpMaxTurns: state.wrapUpMaxTurns,
       countdownSec: state.countdownSec,
       stableSec: state.stableSec,
-      allowDelayMs: state.allowDelayMs,
       skipBgCountdown: state.skipBgCountdown,
-      autoStartNewChat: state.autoStartNewChat,
-      autoSendHandoff: state.autoSendHandoff,
       restoreModel: state.restoreModel,
       prompt: state.prompt,
       collapsed: state.collapsed,
@@ -331,8 +316,6 @@
   const persistChat = () => {
     state.userTouched = true;
     saveChatOverride(state.url, {
-      armed: state.armed,
-      autoAllow: state.autoAllow,
       mode: state.mode,
       maxTurns: state.maxTurns,
       handoffEvery: state.handoffEvery,
@@ -344,7 +327,7 @@
 
   let releaseWakeLock = null;
   const syncKeepAlive = () => {
-    const active = state.armed || state.autoAllow || state.compactRequested;
+    const active = state.armed || state.compactRequested;
     if (active && !releaseWakeLock && navigator.locks) {
       navigator.locks.request('wh_gemini_keepalive_' + Math.random().toString(36).slice(2), () => new Promise((res) => { releaseWakeLock = res; })).catch(() => {});
     } else if (!active && releaseWakeLock) {
@@ -353,7 +336,6 @@
     }
   };
 
-  const allowAttempts = new WeakMap();
   const h = (tag, attrs = {}, ...kids) => {
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) {
@@ -424,16 +406,16 @@
   const findPendingAllowButtons = () => {
     const found = new Set();
     for (const btn of document.querySelectorAll(SEL.allowPrimary)) {
-      if (isEnabled(btn) && ALLOW_LABEL_RE.test((btn.innerText || '').trim())) found.add(btn);
+      if (isVisible(btn) && ALLOW_LABEL_RE.test((btn.innerText || '').trim())) found.add(btn);
     }
     for (const btn of document.querySelectorAll(SEL.allowDialog)) {
-      if (isEnabled(btn)) found.add(btn);
+      if (isVisible(btn)) found.add(btn);
     }
     if (!found.size) {
       for (const btn of document.querySelectorAll('button, [role="button"]')) {
-        if (!isEnabled(btn) || btn.closest('#wh-auto-continue-hud')) continue;
+        if (!isVisible(btn) || btn.closest('#wh-auto-continue-hud')) continue;
         const lbl = ((btn.innerText || '') + ' ' + (btn.getAttribute('aria-label') || '')).trim();
-        if (/^(allow|always allow|allow once)$/i.test(lbl)) found.add(btn);
+        if (ALLOW_LABEL_RE.test(lbl)) found.add(btn);
       }
     }
     return [...found];
@@ -514,54 +496,29 @@
     state.countdown = 0;
     state.countdownEndsAt = 0;
     state.pendingPrompt = null;
-    state.pendingAction = null;
     if (reason) state.status = reason;
     render(true);
     emitState();
   };
-  const disarm = (reason = 'Off', alsoStopAllow = false, isAutoStop = false) => {
+  const disarm = (reason = 'Off', isAutoStop = false) => {
     clearStabilityWake();
+    state.actionEpoch += 1;
     state.armed = false;
-    state.autoStopped = Boolean(isAutoStop);
-    if (alsoStopAllow) {
-      state.autoStoppedAllow = Boolean(isAutoStop && state.autoAllow);
-      state.autoAllow = false;
-    } else {
-      state.autoStoppedAllow = false;
-    }
+    state.autoStopped = isAutoStop;
+    state.compactRequested = false;
+    state.wrapUpRemaining = 0;
+    state.sending = false;
+    pendingSendConfirm = null;
     syncKeepAlive();
     clearCountdown(reason);
   };
 
+  const currentAction = (epoch) => state.actionEpoch === epoch
+    && state.url === location.pathname && (state.armed || state.compactRequested);
+
   const handlePendingApprovals = () => {
-    const pending = findPendingAllowButtons();
-    if (!pending.length) return false;
-    if (!state.autoAllow) {
-      if (state.armed || state.compactRequested) setStatus('Waiting: Allow prompt');
-      return true;
-    }
-    const now = Date.now();
-    for (const btn of pending) {
-      const rec = allowAttempts.get(btn) || { count: 0, lastAt: 0 };
-      if (rec.count >= ALLOW_MAX_ATTEMPTS) {
-        if (now - rec.lastAt >= ALLOW_RETRY_MS) setStatus('Approval stuck — check tab');
-        continue;
-      }
-      if (now - rec.lastAt < ALLOW_RETRY_MS) continue;
-      allowAttempts.set(btn, { count: rec.count + 1, lastAt: now });
-      setStatus('Auto-allowing...');
-      const delay = document.hidden ? Math.min(300, state.allowDelayMs) : state.allowDelayMs;
-      setTimeout(() => {
-        if (!state.autoAllow || !isEnabled(btn)) return;
-        btn.click();
-        state.allowsClicked += 1;
-        state.stableKey = '';
-        state.stableSince = 0;
-        state.status = `Allowed (#${state.allowsClicked})`;
-        render(true);
-        emitState();
-      }, delay);
-    }
+    if (!findPendingAllowButtons().length) return false;
+    clearCountdown('Waiting: approve in Gemini');
     return true;
   };
 
@@ -586,7 +543,7 @@
 
   const buildTelemetryTag = (nextTurn) => {
     const cadence = state.handoffEvery > 0 ? ` chat=${state.assistantTurnsObserved}/${state.handoffEvery}` : '';
-    return `[wh-ac: turn=${nextTurn}/${state.maxTurns} mode=${state.mode} allow=${state.autoAllow ? 'on' : 'off'}${cadence}]`;
+    return `[wh-ac: turn=${nextTurn}/${state.maxTurns} mode=${state.mode} allow=off${cadence}]`;
   };
 
   const prependTagInPlace = (editor, tag) => {
@@ -597,31 +554,11 @@
     editor.dispatchEvent(new Event('change', { bubbles: true }));
   };
 
-  const insertTagIntoComposer = () => {
-    const editor = queryFirst(SEL.editor);
-    if (!editor) return setStatus('No composer found');
-    const cur = (editor.innerText || '').trim();
-    const tag = buildTelemetryTag(state.turnsUsed);
-    if (!cur) {
-      setEditorText(editor, `${tag} `);
-    } else if (/^\[wh-ac:[^\]]*\]/i.test(cur)) {
-      const firstP = editor.firstElementChild;
-      if (firstP && /^\[wh-ac:[^\]]*\]$/i.test((firstP.textContent || '').trim())) {
-        firstP.textContent = tag;
-        editor.dispatchEvent(new InputEvent('input', { bubbles: true, data: tag, inputType: 'insertText' }));
-      } else {
-        setEditorText(editor, cur.replace(/^\[wh-ac:[^\]]*\]\s*/i, `${tag} `));
-      }
-    } else {
-      prependTagInPlace(editor, tag);
-    }
-    setStatus('Tag inserted');
-  };
-
   let injectingSend = false;
   const interceptManualSend = (e, sendBtn) => {
     if (state.sending || injectingSend) return;
-    if (!state.armed && !state.autoStopped) return;
+    if (!state.armed || state.url !== location.pathname || findPendingAllowButtons().length) return;
+    const epoch = state.actionEpoch;
     const editor = queryFirst(SEL.editor);
     if (!editor) return;
     const cur = (editor.innerText || '').trim();
@@ -630,19 +567,6 @@
     const btn = sendBtn || queryFirst(SEL.sendBtn);
     if (!btn || !isEnabled(btn)) return;
 
-    if (state.autoStopped && !state.armed) {
-      state.autoStopped = false;
-      state.armed = true;
-      if (state.autoStoppedAllow) { state.autoAllow = true; state.autoStoppedAllow = false; }
-      state.turnsUsed = 0;
-      state.compactRequested = false;
-      state.wrapUpRemaining = 0;
-      state.stableKey = '';
-      state.stableSince = 0;
-      syncKeepAlive();
-      setStatus(`Ready (${modeLabel(state.mode)})`);
-    }
-
     if (/^\[wh-ac:/i.test(cur)) return;
 
     e.preventDefault();
@@ -650,23 +574,28 @@
 
     injectingSend = true;
     prependTagInPlace(editor, buildTelemetryTag(state.turnsUsed));
+    const admittedText = editor.innerText;
     setStatus('Sending...');
 
     setTimeout(() => {
-      const liveBtn = queryFirst(SEL.sendBtn);
-      if (liveBtn && isEnabled(liveBtn)) liveBtn.click();
-      else editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      if (currentAction(epoch) && editor === queryFirst(SEL.editor) && editor.innerText === admittedText
+          && !handlePendingApprovals()) {
+        const liveBtn = queryFirst(SEL.sendBtn);
+        if (liveBtn && isEnabled(liveBtn)) liveBtn.click();
+      }
       setTimeout(() => { injectingSend = false; }, 150);
     }, 80);
   };
 
-  const sendPrompt = (promptText = null, { attempt = 1, countTowardCap = true, allowOverwriteDraft = false } = {}) => {
+  const sendPrompt = (promptText = null, { countTowardCap = true } = {}) => {
+    const epoch = state.actionEpoch;
+    if (!currentAction(epoch) || handlePendingApprovals() || isBusy()) return false;
     const rawText = (promptText || state.prompt || DEFAULTS.prompt).trim();
     const nextTurn = countTowardCap ? state.turnsUsed + 1 : state.turnsUsed;
     const textToSend = /^\[wh-ac:/i.test(rawText) ? rawText : `${buildTelemetryTag(nextTurn)} ${rawText}`;
     const editor = queryFirst(SEL.editor);
     if (!editor) { state.sending = false; return disarm('No composer found'); }
-    if (attempt === 1 && !allowOverwriteDraft && (editor.innerText || '').trim().length > 0) {
+    if ((editor.innerText || '').trim().length > 0) {
       state.sending = false;
       return clearCountdown('Paused: draft in box');
     }
@@ -676,13 +605,19 @@
     setEditorText(editor, textToSend);
 
     setTimeout(() => {
+      if (!currentAction(epoch)) return;
+      if (handlePendingApprovals() || isBusy() || editor !== queryFirst(SEL.editor)
+          || (editor.innerText || '').trim() !== textToSend) {
+        state.sending = false;
+        return;
+      }
       const btn = queryFirst(SEL.sendBtn);
-      if (btn && isEnabled(btn)) btn.click();
-      else editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, bubbles: true }));
+      if (!btn || !isEnabled(btn)) return disarm('Could not send — review draft');
+      btn.click();
 
       let confirmDone = false;
       const confirmSubmission = (fromObserver = false) => {
-        if (confirmDone) return;
+        if (confirmDone || !currentAction(epoch)) return;
         const curEditor = queryFirst(SEL.editor);
         const remaining = curEditor ? (curEditor.innerText || '').trim() : '';
         const afterSnap = getLatestResponse();
@@ -692,9 +627,8 @@
           if (fromObserver) return;
           confirmDone = true;
           pendingSendConfirm = null;
-          if (attempt < 2) return sendPrompt(textToSend, { attempt: attempt + 1, countTowardCap, allowOverwriteDraft: true });
-          state.sending = false;
-          return disarm('Send failed (check box)', false, true);
+          // No confirmation is not proof the first Send failed. Do not click again.
+          return disarm('Send unconfirmed — check Gemini', true);
         }
 
         confirmDone = true;
@@ -708,7 +642,7 @@
           state.turnsUsed += 1;
           state.status = `Sent (${state.turnsUsed}/${state.maxTurns})`;
           if (state.turnsUsed >= state.maxTurns && !state.compactRequested) {
-            disarm(`Cap reached (${state.turnsUsed}/${state.maxTurns})`, false, true);
+            disarm(`Cap reached (${state.turnsUsed}/${state.maxTurns})`, true);
           } else {
             render(true);
             emitState();
@@ -725,29 +659,22 @@
     }, 180);
   };
 
-  const startCountdown = (snap, { customPrompt = null, waitSec = null, action = null, label = null, countTowardCap = true, allowOverwriteDraft = false } = {}) => {
+  const startCountdown = (snap, { customPrompt = null, waitSec = null, label = null, countTowardCap = true } = {}) => {
     if (state.countdownTimer || state.countdownDeadlineTimer) return;
     clearStabilityWake();
+    const epoch = state.actionEpoch;
     const delaySec = waitSec != null ? clampInt(waitSec, 5, 600, state.countdownSec) : state.countdownSec;
-    const executeNow = () => {
-      if (action) return action();
-      sendPrompt(customPrompt, { countTowardCap, allowOverwriteDraft });
-    };
 
     if (delaySec === 0 || (document.hidden && state.skipBgCountdown && waitSec == null)) {
-      if (!action && !allowOverwriteDraft) {
-        const editor = queryFirst(SEL.editor);
-        if (editor && (editor.innerText || '').trim().length > 0) {
-          if (snap) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; }
-          return setStatus('Paused: draft in box');
-        }
+      const editor = queryFirst(SEL.editor);
+      if (editor && (editor.innerText || '').trim().length > 0) {
+        if (snap) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; }
+        return setStatus('Paused: draft in box');
       }
-      setStatus(document.hidden ? 'Sending (background)...' : (label ? `${label}...` : 'Sending...'));
-      return executeNow();
+      return sendPrompt(customPrompt, { countTowardCap });
     }
 
     state.pendingPrompt = customPrompt;
-    state.pendingAction = action;
     state.countdownEndsAt = Date.now() + delaySec * 1000;
     state.countdown = delaySec;
     const prefix = label || (waitSec != null ? 'Waiting' : 'Sending in');
@@ -755,15 +682,14 @@
     render(true);
 
     const checkAbort = () => {
-      if (!action && !state.armed && !state.compactRequested) { clearCountdown('Aborted'); return true; }
-      if (isBusy() || findPendingAllowButtons().length) { clearCountdown('Aborted: busy/approval'); return true; }
-      if (!action && !allowOverwriteDraft) {
-        const editor = queryFirst(SEL.editor);
-        if (editor && (editor.innerText || '').trim().length > 0) {
-          if (snap) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; }
-          clearCountdown('Paused: draft in box');
-          return true;
-        }
+      if (!currentAction(epoch)) { clearCountdown('Aborted: chat changed'); return true; }
+      if (handlePendingApprovals()) return true;
+      if (isBusy()) { clearCountdown('Aborted: busy'); return true; }
+      const editor = queryFirst(SEL.editor);
+      if (editor && (editor.innerText || '').trim().length > 0) {
+        if (snap) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; }
+        clearCountdown('Paused: draft in box');
+        return true;
       }
       return false;
     };
@@ -772,10 +698,8 @@
       if (!state.countdownEndsAt) return;
       if (checkAbort()) return;
       const nextPrompt = state.pendingPrompt;
-      const nextAction = state.pendingAction;
       clearCountdown(label ? `${label}...` : 'Sending...');
-      if (nextAction) nextAction();
-      else sendPrompt(nextPrompt, { countTowardCap, allowOverwriteDraft });
+      sendPrompt(nextPrompt, { countTowardCap });
     };
 
     // Single one-shot deadline timer (chain depth < 5) so Chrome's 1-minute Intensive Throttling cannot stall background waits.
@@ -813,9 +737,16 @@
   };
 
   const triggerWrapUp = () => {
+    if (state.url !== location.pathname || isNewChatPath(location.pathname)) return setStatus('Open a chat before wrapping up');
+    if (handlePendingApprovals()) return false;
     if (state.sending || isBusy()) return setStatus('Wait: reply in progress');
-    if (getResponses().length === 0) return setStatus('Nothing to wrap up yet');
+    const baseline = getLatestResponse();
+    if (!baseline.count) return setStatus('Nothing to wrap up yet');
     clearCountdown();
+    state.needsBaseline = false;
+    state.lastHandledKey = baseline.key;
+    state.lastSentCount = baseline.count;
+    if (!state.lastObservedKey) state.lastObservedKey = baseline.key;
     state.compactRequested = true;
     state.wrapUpRemaining = state.wrapUpMaxTurns;
     state.handoffMeta = captureActiveModel();
@@ -824,17 +755,18 @@
     sendPrompt(WRAP_UP_REQUEST_PROMPT, { countTowardCap: false });
   };
 
-  const copyHandoff = async (openNewTab = false) => {
-    const text = buildResumePrompt(state.handoffText || getLatestResponse().text);
+  const copyHandoff = async () => {
+    if (state.url !== location.pathname) return false;
+    const text = buildResumePrompt(state.handoffText);
     if (!text) return false;
-    try { await navigator.clipboard.writeText(text); } catch {}
-    setStatus(openNewTab ? 'Handoff copied -> new tab' : 'Prompt copied');
-    if (openNewTab) window.open('https://gemini.google.com/app', '_blank', 'noopener');
+    try { await navigator.clipboard.writeText(text); }
+    catch { setStatus('Could not copy handoff'); return false; }
+    setStatus('Prompt copied');
     return true;
   };
 
   const applyBootPayload = async (payload) => {
-    if (!payload || !payload.resumePrompt) return false;
+    if (!payload?.resumePrompt || payload.destinationPath !== location.pathname) return false;
     if (location.pathname !== state.url) {
       // Sync SPA chat transition first so a later tick() doesn't overwrite the pasted-handoff status.
       tick();
@@ -848,7 +780,8 @@
     }
 
     const liveEditor = queryFirst(SEL.editor);
-    if (!liveEditor) return setStatus('Handoff ready — composer missing');
+    if (!liveEditor || liveEditor !== editor || location.pathname !== payload.destinationPath
+        || (liveEditor.innerText || '').trim()) return setStatus('Handoff ready — use Copy Prompt');
     setEditorText(liveEditor, payload.resumePrompt);
     const verified = (liveEditor.innerText || '').trim().length > 0;
     if (!verified) {
@@ -856,16 +789,7 @@
       return false;
     }
 
-    if (payload.autoSend) {
-      startCountdown(null, {
-        customPrompt: payload.resumePrompt,
-        label: 'Auto-sending handoff in',
-        countTowardCap: false,
-        allowOverwriteDraft: true,
-      });
-    } else {
-      setStatus('Handoff pasted — press Enter');
-    }
+    setStatus('Handoff pasted — review and send in Gemini');
     return true;
   };
 
@@ -873,44 +797,42 @@
     if (bootPollTimer) { clearInterval(bootPollTimer); bootPollTimer = null; }
     const deadline = Date.now() + 8000;
     bootPollTimer = setInterval(() => {
-      const onFreshApp = isNewChatPath(location.pathname);
+      const onFreshApp = location.pathname === payload.destinationPath;
       const editor = queryFirst(SEL.editor);
       if (onFreshApp && editor && !isBusy() && (editor.innerText || '').trim() === '') {
         clearInterval(bootPollTimer);
         bootPollTimer = null;
-        pendingSameTabBoot = null;
         void applyBootPayload(payload);
         return;
       }
       if (Date.now() > deadline) {
         clearInterval(bootPollTimer);
         bootPollTimer = null;
-        pendingSameTabBoot = null;
         setStatus('New chat timed out — use Copy Prompt');
       }
     }, 200);
   };
 
   const startNewChatWithHandoff = (openNewTab = false) => {
-    const resumePrompt = buildResumePrompt(state.handoffText || getLatestResponse().text);
+    if (state.url !== location.pathname) return false;
+    const resumePrompt = buildResumePrompt(state.handoffText);
     if (!resumePrompt) return setStatus('No handoff staged');
     const captured = state.handoffMeta || captureActiveModel();
     const payload = {
       resumePrompt,
       model: captured?.model || null,
       thinking: captured?.thinking || null,
-      autoSend: state.autoSendHandoff,
+      destinationPath: `${state.url.match(/^\/u\/\d+(?=\/)/)?.[0] ?? ''}/app`,
     };
 
     if (openNewTab) {
       const bootId = writeBootToken(payload);
-      window.open(`https://gemini.google.com/app#wh-boot=${bootId}`, '_blank', 'noopener');
+      window.open(`https://gemini.google.com${payload.destinationPath}#wh-boot=${bootId}`, '_blank', 'noopener');
       setStatus('Opened handoff in new tab');
       return true;
     }
 
     // Same-tab transition: stays strictly inside this tab's memory (zero cross-tab collision).
-    pendingSameTabBoot = payload;
     const newChatBtn = queryFirst(SEL.newChat);
     if (newChatBtn) {
       setStatus('Opening new chat...');
@@ -920,7 +842,7 @@
     }
     // Fallback if sidebar is hidden/collapsed: navigate with short-lived boot token.
     const bootId = writeBootToken(payload);
-    location.href = `https://gemini.google.com/app#wh-boot=${bootId}`;
+    location.href = `https://gemini.google.com${payload.destinationPath}#wh-boot=${bootId}`;
     return true;
   };
 
@@ -929,35 +851,23 @@
     if (!m) return;
     const payload = claimBootToken(m[1]);
     try { history.replaceState(null, '', location.pathname + location.search); } catch {}
-    if (payload) pollForFreshAppComposer(payload);
+    if (payload?.destinationPath === location.pathname && isNewChatPath(location.pathname)) pollForFreshAppComposer(payload);
   };
 
   const tick = () => {
     if (location.pathname !== state.url) {
-      const fromNewChat = isNewChatPath(state.url) && !isNewChatPath(location.pathname);
       state.url = location.pathname;
-      if (fromNewChat) {
-        if (state.userTouched) persistChat();
-        else if (state.assistantTurnsObserved > 0) saveChatProgress(state.url, state.assistantTurnsObserved, state.lastObservedKey);
-      } else {
-        clearCountdown();
-        clearStabilityWake();
-        const cfg = buildChatConfig(location.pathname);
-        Object.assign(state, cfg, {
-          turnsUsed: 0, allowsClicked: 0,
-          compactRequested: false, wrapUpRemaining: 0,
-          autoStopped: false, autoStoppedAllow: false,
-          lastHandledKey: '', lastSentCount: 0, stableKey: '', stableSince: 0,
-          obsStableKey: '', obsStableSince: 0,
-          needsBaseline: !isNewChatPath(location.pathname),
-          status: cfg.handoffText
-            ? 'Handoff ready — review & start'
-            : (cfg.armed ? `Ready (${modeLabel(cfg.mode)})` : (cfg.userTouched ? 'Off (saved)' : 'Off')),
-        });
-        syncKeepAlive();
-        render(true);
-        emitState();
-      }
+      disarm();
+      const cfg = buildChatConfig(location.pathname);
+      Object.assign(state, cfg, {
+        turnsUsed: 0,
+        lastHandledKey: '', lastSentCount: 0, stableKey: '', stableSince: 0,
+        obsStableKey: '', obsStableSince: 0,
+        needsBaseline: !isNewChatPath(location.pathname),
+        status: cfg.handoffText ? 'Handoff ready — review & start' : 'Off',
+      });
+      render(true);
+      emitState();
       return;
     }
 
@@ -996,16 +906,16 @@
       state.obsStableSince = 0;
     }
 
-    if (!state.armed && !state.autoAllow && !state.compactRequested) return;
+    if (!state.armed && !state.compactRequested) return;
     if (hasErrorBanner()) {
       state.compactRequested = false;
       state.wrapUpRemaining = 0;
-      return disarm('Stopped: error banner', true, true);
+      return disarm('Stopped: error banner', true);
     }
     if (handlePendingApprovals()) { state.needsBaseline = false; render(); return; }
     if ((!state.armed && !state.compactRequested) || state.countdownTimer || state.countdownDeadlineTimer || state.sending) return;
     if (state.armed && !state.compactRequested && state.turnsUsed >= state.maxTurns) {
-      return disarm(`Cap reached (${state.turnsUsed}/${state.maxTurns})`, false, true);
+      return disarm(`Cap reached (${state.turnsUsed}/${state.maxTurns})`, true);
     }
     if (busyNow) { state.needsBaseline = false; state.stableKey = ''; state.stableSince = 0; return setStatus('Streaming / running...'); }
 
@@ -1038,14 +948,7 @@
       state.handoffText = body;
       state.handoffMeta = { model: meta.model || null, thinking: meta.thinking || null, action };
       saveHandoffForChat(state.url, { text: body, model: meta.model || null, thinking: meta.thinking || null, action });
-      if (state.autoStartNewChat && action !== 'wait_user') {
-        disarm('Handoff ready — starting new chat', false, wasArmed);
-        return startCountdown(snap, {
-          label: 'Starting new chat in',
-          action: () => startNewChatWithHandoff(false),
-        });
-      }
-      return disarm(action === 'wait_user' ? 'Handoff ready (needs input)' : 'Handoff ready — review & start', false, wasArmed);
+      return disarm(action === 'wait_user' ? 'Handoff ready (needs input)' : 'Handoff ready — review & start', wasArmed);
     }
 
     // Dynamic 1–2 turn Wrap-Up continuation: if Gemini used turn 1 to park background jobs / finish a step, nudge once more for [[HANDOFF]].
@@ -1068,9 +971,9 @@
       if (!state.armed) return setStatus('Wrap-up ended (no handoff)');
     }
 
-    if (sigText.includes(STOP_TOKEN)) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; return disarm(`Stopped: ${STOP_TOKEN}`, false, true); }
+    if (sigText.includes(STOP_TOKEN)) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; return disarm(`Stopped: ${STOP_TOKEN}`, true); }
     const statusMatch = sigText.match(STOP_STATUS_RE);
-    if (statusMatch) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; return disarm(`Stopped: Status ${statusMatch[1]}`, false, true); }
+    if (statusMatch) { state.lastHandledKey = snap.key; state.lastSentCount = snap.count; return disarm(`Stopped: Status ${statusMatch[1]}`, true); }
     if (!state.armed) {
       state.lastHandledKey = snap.key; state.lastSentCount = snap.count;
       return setStatus(state.autoStopped ? 'Standby' : 'Off (saved)');
@@ -1134,7 +1037,6 @@
       secHeader('Timers & Delays'),
       h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Send countdown (s)'), numInput('countdownSec', state.countdownSec, 0, 60)),
       h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Stability wait (s)'), numInput('stableSec', state.stableSec, 1, 15)),
-      h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Allow delay (ms)'), numInput('allowDelayMs', state.allowDelayMs, 100, 5000, '56px')),
       h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Skip countdown in bg'), toggleBtn('skipBgCountdown', state.skipBgCountdown, 'Send immediately when tab is hidden')),
 
       secHeader('Continuation & Wrap-Up'),
@@ -1142,8 +1044,6 @@
       h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Handoff every (0=off)'), numInput('every', state.handoffEvery, 0, 20)),
       h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Wrap-up max turns'), numInput('wrapUpMaxTurns', state.wrapUpMaxTurns, 1, 3)),
       h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Restore model on handoff'), toggleBtn('restoreModel', state.restoreModel, 'Re-select the same model & thinking level in new chat')),
-      h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Auto-start new chat'), toggleBtn('autoStartNewChat', state.autoStartNewChat, 'Automatically click New chat once Wrap Up finishes (default OFF)')),
-      h('div', { style: row() }, h('span', { style: { fontSize: '11px' } }, 'Auto-send after paste'), toggleBtn('autoSendHandoff', state.autoSendHandoff, 'Automatically send pasted handoff after countdown (default OFF)')),
 
       secHeader('Default Continue Prompt'),
       h('input', {
@@ -1162,11 +1062,11 @@
     if (!force && document.activeElement?.closest('#wh-auto-continue-hud input, #wh-auto-continue-hud select')) return;
     const canWrapUp = !state.sending && !isBusy() && getResponses().length > 0;
     const sig = [
-      state.armed, state.autoStopped, state.autoAllow, state.allowsClicked, state.userTouched,
+      state.armed, state.autoStopped, state.userTouched,
       Boolean(state.handoffText), canWrapUp, state.assistantTurnsObserved, state.handoffEvery,
       state.mode, state.turnsUsed, state.maxTurns, state.collapsed, state.settingsOpen,
-      state.countdown, state.status, state.countdownSec, state.stableSec, state.allowDelayMs,
-      state.skipBgCountdown, state.autoStartNewChat, state.autoSendHandoff, state.restoreModel, state.wrapUpMaxTurns,
+      state.countdown, state.status, state.countdownSec, state.stableSec,
+      state.skipBgCountdown, state.restoreModel, state.wrapUpMaxTurns,
     ].join('|');
     if (!force && sig === state.lastRenderSig) return;
     state.lastRenderSig = sig;
@@ -1185,8 +1085,8 @@
     const autoTitle = state.armed
       ? 'Auto-Continue ON (Alt+Shift+A). Click to turn OFF for this chat.'
       : (state.autoStopped
-        ? 'Standby after completion/cap — resumes automatically on your next message (Alt+Shift+A to arm now).'
-        : 'Auto-Continue OFF (saved for this chat). Click to turn ON.');
+        ? 'Standby after completion/cap — click to re-arm explicitly (Alt+Shift+A to arm now).'
+        : 'Auto-Continue OFF. Arm only for this open chat.');
 
     const row = (mt = '0') => ({ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: mt });
     const dot = (color, sz = '8px') => h('span', { style: { width: sz, height: sz, borderRadius: '50%', background: color, display: 'inline-block' } });
@@ -1204,10 +1104,8 @@
     );
 
     const allowRow = h('div', { style: row('5px') },
-      h('button', { dataset: { act: 'allow' }, title: 'Toggle Auto-Allow for MCP confirmation cards (Alt+Shift+L)', style: { all: 'unset', cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '6px', fontSize: '11px', fontWeight: '600' } },
-        dot(state.autoAllow ? '#f59e0b' : '#9aa0a6', '7px'), `Allow: ${state.autoAllow ? 'ON (All)' : 'OFF'}`),
-      h('span', { style: { opacity: '.7', fontSize: '10px' } },
-        `${state.allowsClicked ? `✓${state.allowsClicked} · ` : ''}${state.countdownSec}s / ${state.stableSec}s`)
+      h('span', { style: { fontSize: '11px' } }, 'Tool approvals: manual'),
+      h('span', { style: { opacity: '.7', fontSize: '10px' } }, `${state.countdownSec}s / ${state.stableSec}s`)
     );
 
     const statusRow = state.countdown > 0
@@ -1250,38 +1148,29 @@
   };
 
   const toggleArmed = () => {
-    state.armed = !state.armed;
+    if (state.armed || state.compactRequested) return disarm();
+    if (state.url !== location.pathname || isNewChatPath(location.pathname)) {
+      return setStatus('Open a chat before arming');
+    }
+    state.actionEpoch += 1;
+    state.armed = true;
     state.autoStopped = false;
-    state.autoStoppedAllow = false;
-    if (state.armed) {
-      const snap = getLatestResponse();
-      state.lastHandledKey = snap.key; state.lastSentCount = snap.count; state.stableKey = '';
-      state.needsBaseline = false;
-      state.status = `Ready (${modeLabel(state.mode)})`;
-    } else clearCountdown('Off (saved)');
-    persistChat();
+    state.turnsUsed = 0;
+    const snap = getLatestResponse();
+    state.lastHandledKey = snap.key; state.lastSentCount = snap.count; state.stableKey = '';
+    state.needsBaseline = false;
+    state.status = `Ready (${modeLabel(state.mode)})`;
     syncKeepAlive();
     render(true);
     emitState();
-  };
-
-  const toggleAllow = () => {
-    state.autoAllow = !state.autoAllow;
-    state.autoStoppedAllow = false;
-    persistChat();
-    syncKeepAlive();
-    state.status = state.autoAllow ? 'Auto-Allow ON (All)' : 'Auto-Allow OFF (saved)';
-    render(true);
-    emitState();
-    if (state.autoAllow) tick();
   };
 
   const resetCurrentChat = () => {
+    disarm();
     clearChatUserOverrides(state.url);
     const cfg = buildChatConfig(state.url);
     Object.assign(state, cfg, {
-      autoStopped: false, autoStoppedAllow: false,
-      status: cfg.armed ? `Reset -> Ready (${modeLabel(cfg.mode)})` : 'Reset -> Off',
+      status: 'Reset -> Off',
     });
     syncKeepAlive();
     render(true);
@@ -1292,11 +1181,8 @@
     Object.assign(state, {
       countdownSec: DEFAULTS.countdownSec,
       stableSec: DEFAULTS.stableSec,
-      allowDelayMs: DEFAULTS.allowDelayMs,
       skipBgCountdown: DEFAULTS.skipBgCountdown,
       wrapUpMaxTurns: DEFAULTS.wrapUpMaxTurns,
-      autoStartNewChat: DEFAULTS.autoStartNewChat,
-      autoSendHandoff: DEFAULTS.autoSendHandoff,
       restoreModel: DEFAULTS.restoreModel,
       handoffEvery: DEFAULTS.handoffEvery,
       maxTurns: DEFAULTS.maxTurns,
@@ -1308,28 +1194,27 @@
   };
 
   hud.addEventListener('click', (e) => {
+    if (!e.isTrusted) return;
     const act = e.target.closest('[data-act]')?.dataset.act;
     if (!act) return;
     if (act === 'toggle') toggleArmed();
-    else if (act === 'allow') toggleAllow();
     else if (act === 'settings') { state.settingsOpen = !state.settingsOpen; render(true); }
     else if (act === 'mode') { state.mode = state.mode === 'marker' ? 'nturns' : 'marker'; persistGlobal(); persistChat(); if (state.armed) state.status = `Ready (${modeLabel(state.mode)})`; render(true); emitState(); }
     else if (act === 'collapse') { state.collapsed = !state.collapsed; persistGlobal(); render(true); }
     else if (act === 'cancel') { const s = getLatestResponse(); state.lastHandledKey = s.key; state.lastSentCount = s.count; clearCountdown('Canceled (waiting next)'); }
     else if (act === 'wrapUp') triggerWrapUp();
-    else if (act === 'copyHandoff') copyHandoff(false);
+    else if (act === 'copyHandoff') copyHandoff();
     else if (act === 'startNewChat') startNewChatWithHandoff(Boolean(e.shiftKey));
     else if (act === 'dismissHandoff') { state.handoffText = ''; state.handoffMeta = null; clearHandoffForChat(state.url); state.status = state.armed ? `Ready (${modeLabel(state.mode)})` : (state.autoStopped ? 'Standby' : 'Off (saved)'); render(true); emitState(); }
     else if (act === 'reset') resetCurrentChat();
     else if (act === 'skipBgCountdown') { state.skipBgCountdown = !state.skipBgCountdown; persistGlobal(); render(true); emitState(); }
-    else if (act === 'autoStartNewChat') { state.autoStartNewChat = !state.autoStartNewChat; persistGlobal(); render(true); emitState(); }
-    else if (act === 'autoSendHandoff') { state.autoSendHandoff = !state.autoSendHandoff; persistGlobal(); render(true); emitState(); }
     else if (act === 'restoreModel') { state.restoreModel = !state.restoreModel; persistGlobal(); render(true); emitState(); }
     else if (act === 'clearStore') { writeChatStore({}); state.userTouched = false; state.assistantTurnsObserved = 0; render(true); emitState(); }
     else if (act === 'resetDefaults') resetTimersAndDefaults();
   });
 
   hud.addEventListener('change', (e) => {
+    if (!e.isTrusted) return;
     const act = e.target.dataset?.act;
     if (!act) return;
     if (act === 'cap') { state.maxTurns = clampInt(e.target.value, 1, 50, DEFAULTS.maxTurns); persistGlobal(); persistChat(); }
@@ -1337,7 +1222,6 @@
     else if (act === 'wrapUpMaxTurns') { state.wrapUpMaxTurns = clampInt(e.target.value, 1, 3, DEFAULTS.wrapUpMaxTurns); persistGlobal(); }
     else if (act === 'countdownSec') { state.countdownSec = clampInt(e.target.value, 0, 60, DEFAULTS.countdownSec); persistGlobal(); }
     else if (act === 'stableSec') { state.stableSec = clampInt(e.target.value, 1, 15, DEFAULTS.stableSec); persistGlobal(); }
-    else if (act === 'allowDelayMs') { state.allowDelayMs = clampInt(e.target.value, 100, 5000, DEFAULTS.allowDelayMs); persistGlobal(); }
     else if (act === 'prompt') { state.prompt = e.target.value.trim() || DEFAULTS.prompt; persistGlobal(); persistChat(); }
     render(true);
     emitState();
@@ -1358,9 +1242,8 @@
   }, true);
 
   window.addEventListener('keydown', (e) => {
-    if (!e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return;
+    if (!e.isTrusted || e.repeat || !e.altKey || !e.shiftKey || e.ctrlKey || e.metaKey) return;
     if (e.code === 'KeyA') { e.preventDefault(); toggleArmed(); }
-    else if (e.code === 'KeyL') { e.preventDefault(); toggleAllow(); }
   });
 
   // --- Programmatic bridge for browser-daily / agent / DevTools ---
@@ -1368,7 +1251,7 @@
     version: VERSION,
     url: state.url,
     armed: state.armed,
-    autoAllow: state.autoAllow,
+    autoAllow: false,
     autoStopped: state.autoStopped,
     mode: state.mode,
     modeLabel: modeLabel(state.mode),
@@ -1379,17 +1262,16 @@
     wrapUpRemaining: state.wrapUpRemaining,
     countdownSec: state.countdownSec,
     stableSec: state.stableSec,
-    allowDelayMs: state.allowDelayMs,
     skipBgCountdown: state.skipBgCountdown,
-    autoStartNewChat: state.autoStartNewChat,
-    autoSendHandoff: state.autoSendHandoff,
+    autoStartNewChat: false,
+    autoSendHandoff: false,
     restoreModel: state.restoreModel,
     chatTurns: state.assistantTurnsObserved,
-    allowsClicked: state.allowsClicked,
+    allowsClicked: 0,
     prompt: state.prompt,
     userTouched: state.userTouched,
     handoffReady: Boolean(state.handoffText),
-    handoffMeta: state.handoffMeta,
+    handoffMeta: state.handoffMeta ? { ...state.handoffMeta } : null,
     settingsOpen: state.settingsOpen,
     status: state.status,
     savedChatCount: Object.keys(readChatStore()).length,
@@ -1398,8 +1280,12 @@
   window.__whAutoContinue = {
     getState: getPublicState,
     setState: (patch = {}, { persist = true } = {}) => {
-      if (typeof patch.armed === 'boolean') { state.armed = patch.armed; state.autoStopped = false; }
-      if (typeof patch.autoAllow === 'boolean') { state.autoAllow = patch.autoAllow; state.autoStoppedAllow = false; }
+      // The page-facing API can stop automation, never arm or change an active run.
+      if (patch.armed === false) {
+        disarm();
+        return getPublicState();
+      }
+      if (state.armed || state.compactRequested) return getPublicState();
       if (patch.mode === 'marker' || patch.mode === 'smart') state.mode = 'marker';
       else if (patch.mode === 'nturns' || patch.mode === 'every') state.mode = 'nturns';
       if (patch.maxTurns !== undefined) state.maxTurns = clampInt(patch.maxTurns, 1, 50, state.maxTurns);
@@ -1410,10 +1296,7 @@
       if (patch.wrapUpMaxTurns !== undefined) state.wrapUpMaxTurns = clampInt(patch.wrapUpMaxTurns, 1, 3, state.wrapUpMaxTurns);
       if (patch.countdownSec !== undefined) state.countdownSec = clampInt(patch.countdownSec, 0, 60, state.countdownSec);
       if (patch.stableSec !== undefined) state.stableSec = clampInt(patch.stableSec, 1, 15, state.stableSec);
-      if (patch.allowDelayMs !== undefined) state.allowDelayMs = clampInt(patch.allowDelayMs, 100, 5000, state.allowDelayMs);
       if (typeof patch.skipBgCountdown === 'boolean') state.skipBgCountdown = patch.skipBgCountdown;
-      if (typeof patch.autoStartNewChat === 'boolean') state.autoStartNewChat = patch.autoStartNewChat;
-      if (typeof patch.autoSendHandoff === 'boolean') state.autoSendHandoff = patch.autoSendHandoff;
       if (typeof patch.restoreModel === 'boolean') state.restoreModel = patch.restoreModel;
       if (typeof patch.settingsOpen === 'boolean') state.settingsOpen = patch.settingsOpen;
       if (typeof patch.prompt === 'string' && patch.prompt.trim()) state.prompt = patch.prompt.trim();
@@ -1423,16 +1306,7 @@
       emitState();
       return getPublicState();
     },
-    insertTag: insertTagIntoComposer,
-    wrapUp: triggerWrapUp,
-    handoffNow: triggerWrapUp,
-    compactNow: triggerWrapUp,
-    startNewChat: startNewChatWithHandoff,
     captureActiveModel,
-    restoreModelSelection,
-    resetChat: () => { resetCurrentChat(); return getPublicState(); },
-    clearStore: () => { writeChatStore({}); state.userTouched = false; state.assistantTurnsObserved = 0; render(true); return getPublicState(); },
-    copyHandoff,
   };
 
   syncKeepAlive();
@@ -1457,7 +1331,7 @@
       state.countdownFire();
       return;
     }
-    if (state.armed || state.autoAllow || state.compactRequested) tick();
+    if (state.armed || state.compactRequested) tick();
   });
   setInterval(tick, 1500);
 })();
