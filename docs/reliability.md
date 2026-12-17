@@ -60,8 +60,8 @@ result or an explicit `unknown_outcome`. Do not reconstruct or log that URL
 or put secrets in the key. A missing receipt can mean the operation was never
 accepted, is still in transit, or has expired; it does not establish that a
 write did not occur. If the state remains unresolved, read back the exact
-targets as above and preserve independent changes. This lookup covers single
-authenticated HTTP calls, not direct Dev MCP, Universal GET, or HTTP batches.
+targets as above and preserve independent changes. This HTTP lookup covers single authenticated calls, not Universal GET or HTTP
+batches. Native Dev edit/write has its own optional receipt lookup above.
 Single calls and batch items retain their effective WebSession default working
 directory at admission. A pre-upgrade queued request that would inherit an
 unrecorded default is rejected rather than redirected to today's directory.
