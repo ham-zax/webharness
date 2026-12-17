@@ -64,7 +64,7 @@ async function withClientAt(serverPath, env, fn) {
   });
   const client = new Client({ name: 'pi-dev-test', version: '1.0.0' });
   await client.connect(transport);
-  try { return await fn(client); }
+  try { return await fn(client, transport); }
   finally { await client.close(); }
 }
 
@@ -73,7 +73,7 @@ function withClient(env, fn) {
 }
 
 function assertEditV2Schema(tool) {
-  assert.deepEqual(Object.keys(tool.inputSchema.properties), ['targets', 'diff']);
+  assert.deepEqual(Object.keys(tool.inputSchema.properties), ['targets', 'diff', 'operation_key']);
   assert.deepEqual(tool.inputSchema.required, ['targets']);
   assert.equal(tool.inputSchema.properties.path, undefined);
   assert.equal(tool.inputSchema.properties.edits, undefined);
@@ -328,7 +328,7 @@ test('trusted-dev exposes structured exec alongside Bash and minimal schemas', a
   const { env } = await fixture('unrestricted');
   await withClient(env, async client => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'list_directory', 'read', 'run_script', 'search', 'write']);
+    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'list_directory', 'mutation_status', 'read', 'run_script', 'search', 'write']);
     const exec = listed.tools.find(x => x.name === 'exec');
     assert.match(exec.description, /structured argv/i);
     assert.match(exec.description, /no shell parsing/i);
@@ -380,7 +380,7 @@ test('restricted omits unrestricted Pi exec and bash', async () => {
   const { env } = await fixture('allowlist');
   await withClient(env, async client => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['edit', 'list_directory', 'read', 'run_script', 'search', 'write']);
+    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['edit', 'list_directory', 'mutation_status', 'read', 'run_script', 'search', 'write']);
     assert.equal(listed.tools.find(tool => tool.name === 'run_script').annotations.openWorldHint, false);
     const edit = listed.tools.find(x => x.name === 'edit');
     assertEditV2Schema(edit);
@@ -392,8 +392,8 @@ test('personal user mode exposes file_ops alongside edit with user-path descript
   const { env } = await userFixture();
   await withClient(env, async client => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'file_ops', 'import_file', 'list_directory', 'push_watch', 'read', 'review_changes', 'run_script', 'search', 'wait', 'write']);
-    const readOnly = new Set(['read', 'list_directory', 'search', 'review_changes', 'push_watch']);
+    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'file_ops', 'import_file', 'list_directory', 'mutation_status', 'push_watch', 'read', 'review_changes', 'run_script', 'search', 'wait', 'write']);
+    const readOnly = new Set(['read', 'list_directory', 'search', 'review_changes', 'push_watch', 'mutation_status']);
     const nonDestructive = new Set([...readOnly, 'import_file', 'wait']);
     const external = new Set(['bash', 'exec', 'import_file', 'push_watch', 'run_script', 'wait']);
     for (const tool of listed.tools) {
@@ -1023,7 +1023,7 @@ test('workspace-mode pi-dev loads from a smaller-profile fixture with the Termin
   const { env } = await fixture('unrestricted');
   await withClientAt(path.join(copiedPi, 'server.mjs'), env, async client => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map(tool => tool.name).sort(), ['bash', 'edit', 'exec', 'list_directory', 'read', 'run_script', 'search', 'write']);
+    assert.deepEqual(listed.tools.map(tool => tool.name).sort(), ['bash', 'edit', 'exec', 'list_directory', 'mutation_status', 'read', 'run_script', 'search', 'write']);
   });
 });
 
@@ -1730,6 +1730,49 @@ test('pending wait over MCP renders elapsed time and incremental companion-log o
     }));
     assert.match(third, /log=unchanged/);
     assert.doesNotMatch(third, /--- (progress|new output) ---/);
+  });
+});
+
+test('a lost native edit reply is recoverable after reconnect without applying a second edit', { timeout: 15000 }, async t => {
+  const { workspaceRoot, stateDir, env } = await fixture();
+  t.after(async () => {
+    await fs.rm(workspaceRoot, { recursive: true, force: true });
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+  const file = path.join(workspaceRoot, 'receipt.txt');
+  await fs.writeFile(file, 'before\n');
+  const key = `${Date.now()}.${'1'.repeat(64)}`;
+  const arguments_ = { operation_key: key, targets: [{ path: 'receipt.txt', edits: [{ oldText: 'before', newText: 'after' }] }] };
+  let id;
+  await withClient(env, async (client, transport) => {
+    const forward = transport.onmessage;
+    const dropped = new Promise(resolve => {
+      transport.onmessage = message => {
+        const receipt = message.result?.structuredContent?.receipt;
+        if (receipt?.state === 'completed') {
+          id = receipt.receipt_id;
+          resolve();
+          return; // Drop the first result on the receiving side of the real MCP call.
+        }
+        forward?.(message);
+      };
+    });
+    void client.callTool({ name: 'edit', arguments: arguments_ }).catch(() => {});
+    await dropped;
+  });
+  await withClient(env, async client => {
+    const recovered = await client.callTool({ name: 'mutation_status', arguments: { operation_key: key } });
+    assert.deepEqual(recovered.structuredContent.receipt, {
+      state: 'completed', receipt_id: id, tool: 'edit', details: { targets_applied: 1 },
+    });
+    const duplicate = await client.callTool({ name: 'edit', arguments: arguments_ });
+    assert.equal(duplicate.structuredContent.receipt.receipt_id, id);
+    assert.match(duplicate.content[0]?.text, /no new mutation/);
+    const conflict = await client.callTool({ name: 'edit', arguments: {
+      ...arguments_, targets: [{ path: 'receipt.txt', edits: [{ oldText: 'after', newText: 'wrong' }] }],
+    } });
+    assert.match(textOf(conflict), /OPERATION_KEY_CONFLICT/);
+    assert.equal(await fs.readFile(file, 'utf8'), 'after\n');
   });
 });
 

@@ -29,12 +29,22 @@ unpublished temporary file. Verification is not a power-loss durability promise.
 Keep the intended size/hash outside the serialized content when possible. A
 receipt verifies received content, but cannot reconstruct content that a client
 omitted before transmission. Inspect state after any uncertain mutation result.
-Direct Dev edit: if a response is lost, keep the original call ID if it was
-available and read the exact affected ranges from every target. Multi-file
-edits may have partially applied. Compare the result against the intended
-context and any intervening changes; do not retry from an old snapshot or
-treat an already-present replacement as proof of who wrote it. Direct MCP
-call IDs identify invocation traces, not replay keys or durable result URLs.
+For native Dev `edit` or `write`, keep an optional `operation_key` before
+submitting: Unix milliseconds, a dot, and 32 cryptographically random bytes
+in lowercase hex. Use `dev/mutation_status` with that original private key
+after a disconnect. Lookup never dispatches. A repeated, identical submit
+with that key returns the existing receipt without performing the mutation.
+A changed request conflicts. The same Dev profile and workspace context must
+be used for recovery. A key can start a mutation for one day, and receipts
+are retained for seven days. A missing or unknown receipt does not prove
+that nothing happened. Never put an operation key in a shared log.
+
+For edits without a receipt, keep the original diagnostic call ID if it
+was available and read the exact affected ranges from every target. Edits
+may have partially applied. Compare against the intended context and
+intervening changes; do not retry from an old snapshot or treat an
+already-present replacement as proof of who wrote it. Call IDs are not
+operation keys.
 
 On the WebSession HTTP adapter, choose and retain a unique `Idempotency-Key`
 before sending a single `POST /v1/calls` command. The adapter persists it with

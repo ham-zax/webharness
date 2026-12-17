@@ -51,6 +51,7 @@ import {
   SCRIPT_EXCLUDED_TOOLS,
 } from './script-limits.mjs';
 import { WaitEngine } from './wait-engine.mjs';
+import { OPERATION_KEY_PATTERN, readMutationReceipt, runWithMutationReceipt } from './mutation-receipts.mjs';
 import { LocalWaitSources } from './wait-local.mjs';
 import { createPushWatchSnapshot, renderPushWatchText, resolvePushHostId } from './push-watch.mjs';
 import { waitInputSchema } from './wait-schema.mjs';
@@ -249,7 +250,7 @@ const executionHandlers = new Map();
 const executionToolConfigs = new Map();
 const toolRegistrations = [];
 const shutdownController = new AbortController();
-const READ_ONLY_TOOLS = new Set(['read', 'list_directory', 'search', 'review_changes', 'wait', 'push_watch']);
+const READ_ONLY_TOOLS = new Set(['read', 'list_directory', 'search', 'review_changes', 'mutation_status', 'wait', 'push_watch']);
 function registerTool(name, config, handler) {
   const mutating = !READ_ONLY_TOOLS.has(name);
   if (executionWorker) {
@@ -268,7 +269,7 @@ function registerTool(name, config, handler) {
       mutating,
       rpcBudgetMs: parseRpcBudgetMs(ctx.mcpReq._meta?.[RPC_BUDGET_META]),
     }, context => {
-      if (name === 'wait' || name === 'push_watch') {
+      if (name === 'wait' || name === 'push_watch' || name === 'mutation_status') {
         const maxHoldSeconds = context.rpcBudgetMs !== undefined
           ? Math.max(1, Math.min(45, Math.floor(context.rpcBudgetMs / 1000) - 5))
           : undefined;
@@ -496,6 +497,30 @@ registerTool('search', {
   return { content: [{ type: 'text', text: renderSearchText(result) }] };
 }));
 
+const operationKey = z.string().regex(OPERATION_KEY_PATTERN)
+  .describe('Private operation key: retain a 13-digit Unix millisecond timestamp, then a dot and 32 random bytes as lowercase hex before submission. Use the same key for status; do not resubmit an uncertain mutation with a fresh key.');
+function renderMutationReceipt(receipt) {
+  const id = receipt.receipt_id ? ` receipt_id=${receipt.receipt_id}` : '';
+  const details = receipt.details ? ` ${JSON.stringify(receipt.details)}` : '';
+  return `mutation_state=${receipt.state}${id}${details}`;
+}
+function replyWithExistingReceipt(receipt) {
+  return {
+    ...(receipt.state === 'completed' ? {} : { isError: true }),
+    content: [{ type: 'text', text: `${renderMutationReceipt(receipt)} (original receipt; no new mutation)` }],
+    structuredContent: { receipt },
+  };
+}
+
+registerTool('mutation_status', {
+  description: 'Read the private receipt for an original edit/write operation key. Does not perform or repeat a mutation. A missing receipt does not prove that nothing ran.',
+  inputSchema: z.object({ operation_key: operationKey }),
+  annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+}, async args => invoke(async () => {
+  const receipt = readMutationReceipt(stateDir, pathPolicy, args.operation_key);
+  return { content: [{ type: 'text', text: renderMutationReceipt(receipt) }], structuredContent: { receipt } };
+}));
+
 registerTool('edit', {
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   description: 'Apply disjoint oldText replacements in existing files (unique match by default; pass replace_all=true to replace all occurrences, or start_line/end_line for 1-based inclusive line scoping). Exact oldText always wins; fallback tolerates line endings, trailing whitespace and common Unicode punctuation/spaces. Merge edits sharing a line. Multi-file batches may partially apply; failures report affected paths. Returns +/- counts; diff=true returns diffs.',
@@ -510,14 +535,23 @@ registerTool('edit', {
         end_line: z.number().int().positive().optional().describe('Optional 1-based inclusive end line scoping where oldText is matched'),
       })).min(1)
     })).min(1),
-    diff: z.boolean().optional().describe('Return unified diffs instead of per-file +/- counts')
+    diff: z.boolean().optional().describe('Return unified diffs instead of per-file +/- counts'),
+    operation_key: operationKey.optional(),
   })
 }, async (args, extra) => invoke(async () => {
-  const result = await runEdit({ ...pathPolicy, targets: args.targets }, extra.signal);
+  const outcome = await runWithMutationReceipt({
+    stateDir, pathPolicy, key: args.operation_key, kind: 'edit', intent: args.targets, signal: extra.signal,
+  }, () => runEdit({ ...pathPolicy, targets: args.targets }, extra.signal),
+  result => ({ targets_applied: result.targets.length }));
+  if (outcome.reused) return replyWithExistingReceipt(outcome.receipt);
+  const { result, receipt } = outcome;
   const text = args.diff
     ? result.targets.map(target => renderEditText(target.path, target.diff)).join('\n\n')
     : result.targets.map(target => renderEditSummary(target.path, target.diff)).join('\n');
-  return { content: [{ type: 'text', text }] };
+  return {
+    content: [{ type: 'text', text: receipt ? `${text}\n${renderMutationReceipt(receipt)}` : text }],
+    ...(receipt ? { structuredContent: { receipt } } : {}),
+  };
 }));
 
 registerTool('write', {
@@ -531,11 +565,22 @@ registerTool('write', {
     mode: z.string().regex(/^0?[0-7]{3}$/).optional().describe('Octal permissions such as "755"; default keeps the replaced file mode or uses the umask'),
     mkdir_parents: z.boolean().optional().describe('Create missing parent directories'),
     expected_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional().describe('Expected decoded content size in bytes; checked before saving'),
-    expected_sha256: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/i).optional().describe('Expected decoded content SHA-256; optional sha256: prefix')
+    expected_sha256: z.string().regex(/^(?:sha256:)?[a-f0-9]{64}$/i).optional().describe('Expected decoded content SHA-256; optional sha256: prefix'),
+    operation_key: operationKey.optional(),
   })
 }, async (args, extra) => invoke(async () => {
-  const result = await runWrite({ ...pathPolicy, ...args }, extra.signal);
-  return { content: [{ type: 'text', text: renderWriteText(args.path, result) }], structuredContent: result };
+  const { operation_key: key, ...intent } = args;
+  const outcome = await runWithMutationReceipt({
+    stateDir, pathPolicy, key, kind: 'write', intent, signal: extra.signal,
+  }, () => runWrite({ ...pathPolicy, ...intent }, extra.signal),
+  result => ({ bytes_written: result.bytes_written, sha256: result.sha256, outcome: result.outcome }));
+  if (outcome.reused) return replyWithExistingReceipt(outcome.receipt);
+  const { result, receipt } = outcome;
+  const text = renderWriteText(args.path, result);
+  return {
+    content: [{ type: 'text', text: receipt ? `${text}\n${renderMutationReceipt(receipt)}` : text }],
+    structuredContent: { ...result, ...(receipt ? { receipt } : {}) },
+  };
 }));
 
 if (pathMode === 'user') {

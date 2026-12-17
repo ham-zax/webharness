@@ -367,6 +367,7 @@ export class OperationCore {
       'dev_list_directory',
       'dev_search',
       'dev_review_changes',
+      'dev_mutation_status',
       'dev_push_watch',
       // dev_wait is non-readOnly in pi-dev (arming/cancel writes durable wait state),
       // but stays concurrent here so waits never deadlock behind a running dev_bash/dev_exec.
