@@ -37,6 +37,8 @@ function recordingBroker() {
           return params.snapshot
             ? { snapshot: true, text: 'TUI SCREEN\n' }
             : { text: 'UNREAD OUTPUT\n', cursor: params.cursor ?? 7, nextCursor: 21, baseOffset: 0, endOffset: 21 };
+        case 'session.read':
+          return { text: 'REPLAY PAGE', cursor: params.cursor, nextCursor: 12, endOffset: 12 };
         case 'session.send':
           return { name: params.name, paneDead: false, cols: 80, rows: 24 };
         case 'session.resize':
@@ -71,7 +73,7 @@ async function withInMemoryServer(t, broker, fn, options = {}) {
   return fn(client);
 }
 
-test('Terminal MCP exposes exactly seven public tools with the frozen schemas', async (t) => {
+test('Terminal MCP exposes exactly seven public tools with compatible schemas', async (t) => {
   assert.equal(typeof serverModule.createTerminalMcpServer, 'function');
   const { client: broker, calls } = recordingBroker();
   await withInMemoryServer(t, broker, async (client) => {
@@ -107,20 +109,20 @@ test('Terminal MCP exposes exactly seven public tools with the frozen schemas', 
     assert.match(send.description, /do not.*bypass|must not.*bypass/i);
 
     const read = tools.find((tool) => tool.name === 'terminal_read');
-    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['cursor', 'max_bytes', 'name', 'snapshot']);
+    assert.deepEqual(Object.keys(read.inputSchema.properties).sort(), ['cursor', 'expected_generation', 'max_bytes', 'name', 'peek', 'snapshot']);
     assert.match(read.description, /persisted.*unread|persisted.*position/i);
     assert.match(read.description, /explicit.*cursor.*replay|replay.*cursor/i);
     assert.match(read.description, /snapshot.*without.*advanc|without.*advanc.*snapshot/i);
     assert.match(read.description, /max_bytes/i);
 
     const resize = tools.find((tool) => tool.name === 'terminal_resize');
-    assert.deepEqual(Object.keys(resize.inputSchema.properties).sort(), ['cols', 'name', 'rows']);
+    assert.deepEqual(Object.keys(resize.inputSchema.properties).sort(), ['cols', 'expected_generation', 'name', 'rows']);
 
     const list = tools.find((tool) => tool.name === 'terminal_list');
     assert.match(list.description, /ownership state/i);
 
     const yieldTool = tools.find((tool) => tool.name === 'terminal_yield');
-    assert.deepEqual(Object.keys(yieldTool.inputSchema.properties).sort(), ['name']);
+    assert.deepEqual(Object.keys(yieldTool.inputSchema.properties).sort(), ['expected_generation', 'name']);
     assert.deepEqual(yieldTool.inputSchema.required, ['name']);
     assert.match(yieldTool.description, /reuse.*attached|attached.*reuse/i);
     assert.match(yieldTool.description, /Kitty|frontend/i);
@@ -139,6 +141,23 @@ test('Terminal MCP exposes exactly seven public tools with the frozen schemas', 
     assert.equal(neither.isError, true);
     assert.match(textOf(neither), /requires exactly one of text or key/i);
     assert.equal(calls.length, 0);
+  });
+});
+
+test('MCP peek and generation-guarded input reach only their intended broker operations', async (t) => {
+  const { client: broker, calls } = recordingBroker();
+  await withInMemoryServer(t, broker, async (client) => {
+    const read = (args) => client.callTool({ name: 'terminal_read', arguments: { name: 'demo', ...args } });
+    assert.equal((await read({ peek: true, cursor: 0 })).isError, true);
+    assert.equal((await read({ peek: true, snapshot: true, expected_generation: 'a', cursor: 0 })).isError, true);
+    assert.equal(calls.length, 0);
+    const shown = await read({ peek: true, cursor: 0, expected_generation: 'a' });
+    assert.match(textOf(shown), /REPLAY PAGE\n\[peek generation=a cursor=0 nextCursor=12 endOffset=12\]/);
+    await client.callTool({ name: 'terminal_send', arguments: { name: 'demo', text: 'hello', expected_generation: 'a' } });
+    assert.deepEqual(calls, [
+      { op: 'session.read', params: { name: 'demo', cursor: 0, expectedGeneration: 'a', maxBytes: 16384 } },
+      { op: 'session.send', params: { name: 'demo', text: 'hello', expectedGeneration: 'a' } },
+    ]);
   });
 });
 

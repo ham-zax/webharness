@@ -96,7 +96,8 @@ function renderSession(session) {
     state,
     `pid=${session.panePid}`,
     `${session.cols}x${session.rows}`,
-    `human=${session.humanLease ? 'yes' : 'no'}`,
+    `human=${session.identityUnavailable ? 'unknown' : (session.humanLease ? 'yes' : 'no')}`,
+    ...(session.generation ? [`generation=${session.generation}`] : []),
   ].join(' ');
 }
 
@@ -109,6 +110,7 @@ export function createTerminalMcpServer({ client, frontend } = {}) {
   const server = new McpServer({ name: 'terminal', version: '0.1.0' });
   const name = z.string().min(1).max(64).regex(/^[A-Za-z0-9._-]+$/);
   const dimension = z.number().int().positive().max(1000);
+  const generation = z.string().min(1).max(64);
 
   server.registerTool('terminal_open', {
     description: 'Open one durable model-owned tmux PTY/process in the WebHarness namespace. Sessions survive MCP and broker restarts. This is the required command path when runtime is uncertain, may approach/exceed the model-facing connector request window, must persist, or needs a PTY. After opening long-running work, observe it with Dev wait using terminal_exit or terminal_output across short RPCs; use terminal_read for incremental/final output. Prefer direct Dev exec for bounded work expected comfortably inside the short-RPC window; use Dev bash when that bounded work needs shell syntax. Omit command for an interactive shell. Headless is the default; set present=true only when the human should see the PTY from the start.',
@@ -123,9 +125,9 @@ export function createTerminalMcpServer({ client, frontend } = {}) {
   }, async (args) => invoke(async () => {
     const { present = false, ...openArgs } = args;
     const result = await client.request('session.open', compactParams(openArgs));
-    if (!present) {
-      return textResult(`opened ${result.name} pid=${result.panePid} ${result.cols}x${result.rows}`);
-    }
+    const opened = `opened ${result.name} pid=${result.panePid} ${result.cols}x${result.rows}`
+      + (result.generation ? ` generation=${result.generation}` : '');
+    if (!present) return textResult(opened);
     try {
       await frontendController.ensurePresented(result.name);
     } catch (error) {
@@ -135,18 +137,37 @@ export function createTerminalMcpServer({ client, frontend } = {}) {
         `session ${result.name} is already live headless, but frontend presentation failed: ${message}`,
       );
     }
-    return textResult(`opened ${result.name} pid=${result.panePid} ${result.cols}x${result.rows} presented`);
+    return textResult(`${opened} presented`);
   }));
 
   server.registerTool('terminal_read', {
-    description: 'Read from the persisted unread cursor, advancing only past returned bytes. Explicit cursor replays/repositions. max_bytes defaults to 16384 (max 65536); repeat reads when more output remains. snapshot=true captures a bounded screen without advancing the cursor.',
+    description: 'Read from the persisted unread cursor, advancing past returned bytes. Explicit cursor replays or repositions in legacy mode. For reconnect-safe replay, use peek=true with cursor and expected_generation from terminal_open/list, then advance your cursor only after receiving nextCursor. snapshot=true captures a screen without advancing the cursor. max_bytes defaults to 16384 (max 65536).',
     inputSchema: z.object({
       name,
       cursor: z.number().int().nonnegative().optional(),
       snapshot: z.boolean().optional(),
+      peek: z.boolean().optional(),
+      expected_generation: generation.optional(),
       max_bytes: z.number().int().positive().max(65536).optional(),
+    }).superRefine((args, ctx) => {
+      if (args.peek === true && (args.snapshot === true
+          || args.cursor === undefined || args.expected_generation === undefined)) {
+        ctx.addIssue({ code: 'custom', message: 'peek requires cursor and expected_generation, without snapshot' });
+      } else if (args.peek !== true && args.expected_generation !== undefined) {
+        ctx.addIssue({ code: 'custom', message: 'expected_generation on reads requires peek=true' });
+      }
     }),
   }, async (args) => invoke(async () => {
+    if (args.peek === true) {
+      const result = await client.request('session.read', {
+        name: args.name,
+        cursor: args.cursor,
+        expectedGeneration: args.expected_generation,
+        maxBytes: args.max_bytes ?? DEFAULT_MODEL_READ_MAX_BYTES,
+      });
+      const { text = '', cursor, nextCursor, endOffset } = result;
+      return textResult(`${text}${text ? '\n' : ''}[peek generation=${args.expected_generation} cursor=${cursor} nextCursor=${nextCursor} endOffset=${endOffset}]`);
+    }
     if (args.snapshot === true) {
       const result = await client.request('model.read', { name: args.name, snapshot: true });
       return textResult(formatBoundedSnapshot(
@@ -166,6 +187,7 @@ export function createTerminalMcpServer({ client, frontend } = {}) {
     name,
     text: z.string().optional(),
     key: z.enum(Object.keys(PUBLIC_KEYS)).optional(),
+    expected_generation: generation.optional(),
   }).superRefine((value, ctx) => {
     const hasText = value.text !== undefined;
     const hasKey = value.key !== undefined;
@@ -184,15 +206,16 @@ export function createTerminalMcpServer({ client, frontend } = {}) {
     const params = args.key === undefined
       ? { name: args.name, text: args.text }
       : { name: args.name, key: PUBLIC_KEYS[args.key] };
-    await client.request('session.send', params);
+    await client.request('session.send', compactParams({ ...params, expectedGeneration: args.expected_generation }));
     return textResult(`sent to ${args.name}`);
   }));
 
   server.registerTool('terminal_resize', {
     description: 'Resize an existing WebHarness PTY while the model owns it; changing dimensions may cause terminal applications to observe resize/SIGWINCH behavior. Writable human control blocks model resize.',
-    inputSchema: z.object({ name, cols: dimension, rows: dimension }),
+    inputSchema: z.object({ name, cols: dimension, rows: dimension, expected_generation: generation.optional() }),
   }, async (args) => invoke(async () => {
-    const result = await client.request('session.resize', args);
+    const { expected_generation, ...params } = args;
+    const result = await client.request('session.resize', compactParams({ ...params, expectedGeneration: expected_generation }));
     return textResult(`resized ${result.name} ${result.cols}x${result.rows}`);
   }));
 
@@ -212,24 +235,26 @@ export function createTerminalMcpServer({ client, frontend } = {}) {
 
   server.registerTool('terminal_yield', {
     description: 'Yield a model-owned collaborative Terminal session to human control. Reuse an already attached designated human frontend when present; if none is attached, ensure the configured personal frontend for the exact tmux PTY and then yield. After success, model send/resize/ordinary close is blocked until the human gives control back.',
-    inputSchema: z.object({ name }),
+    inputSchema: z.object({ name, expected_generation: generation.optional() }),
   }, async (args) => invoke(async () => {
+    const params = compactParams({ name: args.name, expectedGeneration: args.expected_generation });
     let result;
     try {
-      result = await client.request('control.take_human', { name: args.name });
+      result = await client.request('control.take_human', params);
     } catch (error) {
-      if (error?.code !== 'HUMAN_CLIENT_NOT_FOUND') throw error;
+      if (error?.code !== 'HUMAN_CLIENT_NOT_FOUND' || args.expected_generation !== undefined) throw error;
       await frontendController.ensurePresented(args.name);
-      result = await client.request('control.take_human', { name: args.name });
+      result = await client.request('control.take_human', params);
     }
     return textResult(`yielded ${result.name} to human control`);
   }));
 
   server.registerTool('terminal_close', {
     description: 'Close a WebHarness Terminal session and end its tmux session and PTY process. Ordinary close requires model ownership; force=true overrides human ownership when closing.',
-    inputSchema: z.object({ name, force: z.boolean().optional() }),
+    inputSchema: z.object({ name, force: z.boolean().optional(), expected_generation: generation.optional() }),
   }, async (args) => invoke(async () => {
-    const result = await client.request('session.close', compactParams(args));
+    const { expected_generation, ...params } = args;
+    const result = await client.request('session.close', compactParams({ ...params, expectedGeneration: expected_generation }));
     return textResult(`closed ${result.name}`);
   }));
 

@@ -355,6 +355,53 @@ test('session generation survives broker restart and changes on same-name reopen
   assert.equal(replacement.ok, true, JSON.stringify(replacement));
   assert.match(replacement.result.generation, /^[0-9a-f-]{36}$/i);
   assert.notEqual(replacement.result.generation, first.result.generation);
+  assert.equal(opened.result.generation, first.result.generation);
+
+  const input = async (id, op, args) => brokerRequest(sandbox.brokerSocket, request(id, op, {
+    name: 'generation', expectedGeneration: first.result.generation, ...args,
+  }));
+  for (const [op, params] of [
+    ['session.send', { text: 'must not reach replacement' }],
+    ['session.resize', { cols: 91, rows: 29 }],
+    ['session.close', { force: true }],
+    ['control.take_human', {}],
+  ]) {
+    const stale = await input(`stale-${op}`, op, params);
+    assert.equal(stale.error.code, 'SESSION_GENERATION_MISMATCH', JSON.stringify(stale));
+  }
+  const listed = await brokerRequest(sandbox.brokerSocket, request('after-stale', 'session.list'));
+  assert.equal(listed.result.sessions[0].generation, replacement.result.generation);
+  assert.equal(listed.result.sessions[0].panePid, replacement.result.panePid);
+  const changed = await input('current-resize', 'session.resize', {
+    expectedGeneration: replacement.result.generation, cols: 91, rows: 29,
+  });
+  assert.equal(changed.ok, true, JSON.stringify(changed));
+  assert.equal(changed.result.cols, 91);
+});
+
+test('stateless transcript replay leaves the legacy unread cursor untouched', async (t) => {
+  const sandbox = await makeSandbox(t);
+  await startBroker(t, sandbox);
+  const name = 'stateless-read';
+  const invoke = (id, op, params = {}) => brokerRequest(sandbox.brokerSocket, request(id, op, { name, ...params }));
+  const opened = await invoke('open', 'session.open', { command: "printf 'REPLAY_MARKER\\n'; exec cat" });
+  assert.equal(opened.ok, true, JSON.stringify(opened));
+  const params = { expectedGeneration: opened.result.generation, cursor: 0, maxBytes: 4096 };
+  let first;
+  await waitFor(async () => {
+    const got = await invoke('peek', 'session.read', params);
+    if (!got.ok || !got.result.text.includes('REPLAY_MARKER')) return false;
+    first = got.result;
+    return true;
+  }, { description: 'stateless read marker' });
+  const replay = await invoke('lost-reply-replay', 'session.read', params);
+  assert.deepEqual(replay.result, first);
+  const unread = await invoke('legacy-first', 'model.read');
+  assert.equal(unread.result.cursor, 0);
+  assert.equal(unread.result.text, first.text);
+  const consumed = await invoke('legacy-next', 'model.read');
+  assert.equal(consumed.result.cursor, first.nextCursor);
+  assert.equal(consumed.result.text, '');
 });
 
 test('same-name reopen starts with fresh transcript and model cursor state', async (t) => {

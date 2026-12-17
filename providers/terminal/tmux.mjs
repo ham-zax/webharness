@@ -660,10 +660,13 @@ export class TmuxBackend {
       ]);
       await this.installTranscriptPipe(name, sessionDir);
       await this.installTranscriptFinalizer(name);
+      const { sessionId } = await this.mutationTarget(name);
+      await this.run(['set-option', '-t', sessionId, '@webharness_generation', generation]);
       await this.writeSessionMetadata(name, {
         version: 2,
         name,
         generation,
+        tmuxGenerationBound: true,
         dataLayout: 'generation',
         cwd: resolvedCwd,
         createdAt: new Date().toISOString(),
@@ -686,14 +689,21 @@ export class TmuxBackend {
     validateSessionName(name);
     await this.ensureStateRoot();
     const info = await this.sessionInfo(name);
+    const prior = await this.readSessionMetadata(name);
+    const target = await this.mutationTarget(name);
+    // After migration a same-name tmux target must prove its incarnation.
+    // Do not rebind an unexpected target to someone else's transcript.
+    if (prior?.tmuxGenerationBound && target.generation !== prior.generation) return info;
     await this.run([
-      'resize-window', '-t', `${name}:0`,
+      'resize-window', '-t', target.windowId,
       '-x', String(info.cols), '-y', String(info.rows),
     ]);
-    const prior = await this.readSessionMetadata(name);
     const generation = typeof prior?.generation === 'string' && prior.generation.length > 0
       ? prior.generation
       : crypto.randomUUID();
+    if (!prior?.tmuxGenerationBound) {
+      await this.run(['set-option', '-t', target.sessionId, '@webharness_generation', generation]);
+    }
     const dataLayout = prior?.dataLayout === 'generation' ? 'generation' : 'legacy-flat';
     const dataDir = dataLayout === 'generation'
       ? this.sessionDataDir(name, generation)
@@ -710,6 +720,7 @@ export class TmuxBackend {
       version: 2,
       name,
       generation,
+      tmuxGenerationBound: true,
       dataLayout,
       recoveredAt: new Date().toISOString(),
     });
@@ -724,25 +735,37 @@ export class TmuxBackend {
     return sessions;
   }
 
-  async send({ name, text, key }) {
+  async mutationTarget(name) {
+    await this.assertSession(name);
+    const format = '#{pane_id}|#{window_id}|#{session_id}|#{@webharness_generation}';
+    const { stdout } = await this.run(['display-message', '-p', '-t', `${name}:0.0`, format]);
+    const [paneId, windowId, sessionId, generation] = stdout.trimEnd().split('|');
+    if (!/^%\d+$/.test(paneId) || !/^@\d+$/.test(windowId) || !/^\$\d+$/.test(sessionId)) {
+      throw new TerminalError('SESSION_STATE_CORRUPT', `tmux target is unavailable for ${name}`);
+    }
+    return { paneId, windowId, sessionId, generation };
+  }
+
+  async send({ name, text, key, paneId }) {
     validateSessionName(name);
+    const target = paneId ?? `${name}:0.0`;
     const hasText = typeof text === 'string';
     const hasKey = typeof key === 'string' && key.length > 0;
     if (hasText === hasKey) {
       throw new TerminalError('INVALID_ARGUMENT', 'session.send requires exactly one of text or key');
     }
     if (hasText) {
-      await this.run(['send-keys', '-l', '-t', `${name}:0.0`, '--', text]);
+      await this.run(['send-keys', '-l', '-t', target, '--', text]);
     } else {
       if (!/^[A-Za-z0-9_+^-]{1,32}$/.test(key)) {
         throw new TerminalError('INVALID_ARGUMENT', 'key contains unsupported tmux key syntax');
       }
-      await this.run(['send-keys', '-t', `${name}:0.0`, key]);
+      await this.run(['send-keys', '-t', target, key]);
     }
-    return this.sessionInfo(name);
+    return paneId ? { name, sent: true } : this.sessionInfo(name);
   }
 
-  async resize({ name, cols, rows }) {
+  async resize({ name, cols, rows, windowId }) {
     validateSessionName(name);
     const resolvedCols = asPositiveInteger(cols, 'cols');
     const resolvedRows = asPositiveInteger(rows, 'rows');
@@ -750,7 +773,7 @@ export class TmuxBackend {
       throw new TerminalError('INVALID_ARGUMENT', 'terminal dimensions must be <= 1000');
     }
     await this.run([
-      'resize-window', '-t', `${name}:0`,
+      'resize-window', '-t', windowId ?? `${name}:0`,
       '-x', String(resolvedCols), '-y', String(resolvedRows),
     ]);
     return this.sessionInfo(name);
@@ -764,9 +787,9 @@ export class TmuxBackend {
     return stdout;
   }
 
-  async closeSession(name) {
+  async closeSession(name, { sessionId } = {}) {
     validateSessionName(name);
-    await this.run(['kill-session', '-t', name]);
+    await this.run(['kill-session', '-t', sessionId ?? name]);
     return { name, closed: true };
   }
 }

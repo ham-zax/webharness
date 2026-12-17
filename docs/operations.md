@@ -172,6 +172,10 @@ scripts/install-pueued-user.sh
 
 Use `dev/read(path="app.log", tail=50)` to read the last 50 lines, with file text capped at 16 KiB and line-range guidance for reading earlier lines. Set `tail` on individual `targets` to mix tail reads with forward pages in one call. Use a positive integer and omit `offset` and outline mode on tail targets. A batch reports runtime errors beside the relevant paths and returns an MCP error when every target fails.
 
+Terminal generations are printed by `terminal_open` and `terminal_list`. On reconnect, pass the trusted `expected_generation` to send, resize, yield or close so a same-name replacement is not affected. Generation-scoped yield requires an attached frontend; an old-generation request never starts a new one. A missing Terminal send acknowledgement is not proof that input was not delivered.
+
+For reconnect-safe transcript paging, use `terminal_read({name, peek:true, cursor:0, expected_generation})` and keep the returned `nextCursor` only after receiving the page. Retrying the same cursor does not advance the legacy unread cursor. If the cursor expired, report the gap and use the returned bounded recovery tail only after verifying the generation. `snapshot:true` remains non-consuming; the default legacy read consumes its cursor before replying.
+
 For exact byte recovery, start a single working-tree file read with
 `byte_range: {offset: 0}`. The header reports the half-open byte range,
 `partial`, and, when needed, `next_offset`. Decode the base64 body of each

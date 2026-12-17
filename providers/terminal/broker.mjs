@@ -275,7 +275,40 @@ export async function createBroker(config = loadConfig()) {
     );
   }
 
+  async function boundSession(name, expectedGeneration) {
+    if (expectedGeneration !== undefined) requireString(expectedGeneration, 'expectedGeneration');
+    const target = await tmux.mutationTarget(name);
+    const state = await tmux.sessionState(name);
+    if (state.metadata.tmuxGenerationBound !== true || state.generation !== target.generation) {
+      throw generationMismatch(name, expectedGeneration ?? state.generation, target.generation);
+    }
+    if (expectedGeneration !== undefined && state.generation !== expectedGeneration) {
+      throw generationMismatch(name, expectedGeneration, state.generation);
+    }
+    return { state, target };
+  }
+
+  async function mutateSession(name, params, callback, { forceClose = false } = {}) {
+    const { state } = await boundSession(name, params.expectedGeneration);
+    await assertModelMayMutate(name, { forceClose });
+    const { target } = await boundSession(name, state.generation);
+    return callback(target);
+  }
+
+  const orderedMutations = new Set([
+    'session.send', 'session.resize', 'session.close', 'lease.acquire_human', 'lease.bind_human',
+    'lease.release_human', 'control.give_model', 'control.take_human',
+  ]);
+
   async function dispatch(request) {
+    if (orderedMutations.has(request.op)) {
+      const name = requireString(request.params.name, 'name');
+      return serializeLifecycle(name, () => dispatchUnlocked(request));
+    }
+    return dispatchUnlocked(request);
+  }
+
+  async function dispatchUnlocked(request) {
     const { op, params } = request;
     switch (op) {
       case 'session.open': {
@@ -290,7 +323,7 @@ export async function createBroker(config = loadConfig()) {
           });
           const state = await tmux.sessionState(name);
           await writeModelCursor(state.dataDir, 0);
-          return session;
+          return { ...session, generation: state.generation };
         });
       }
       case 'session.open_human': {
@@ -312,7 +345,7 @@ export async function createBroker(config = loadConfig()) {
             });
             const state = await tmux.sessionState(name);
             await writeModelCursor(state.dataDir, 0);
-            return { ...session, ...leaseResult(name, lease) };
+            return { ...session, generation: state.generation, ...leaseResult(name, lease) };
           } catch (error) {
             if (leases.get(name)?.leaseId === lease.leaseId) leases.delete(name);
             throw error;
@@ -320,15 +353,28 @@ export async function createBroker(config = loadConfig()) {
         });
       }
       case 'session.list': {
-        const [sessions, clients] = await Promise.all([tmux.listSessions(), tmux.listClients()]);
+        const sessions = await tmux.listSessions();
         const listed = [];
         for (const session of sessions) {
-          const control = await reconcileHumanControl(session.name, clients);
-          listed.push({
-            ...session,
-            humanLease: control.humanHasControl,
-            humanAttached: control.designated !== null,
+          const item = await serializeLifecycle(session.name, async () => {
+            let binding;
+            try {
+              binding = await boundSession(session.name);
+            } catch (error) {
+              if (error.code === 'SESSION_NOT_FOUND') return null;
+              if (!['SESSION_STATE_CORRUPT', 'SESSION_GENERATION_MISMATCH'].includes(error.code)) throw error;
+              return { ...session, identityUnavailable: true };
+            }
+            const current = await tmux.sessionInfo(session.name);
+            const control = await reconcileHumanControl(session.name);
+            return {
+              ...current,
+              generation: binding.state.generation,
+              humanLease: control.humanHasControl,
+              humanAttached: control.designated !== null,
+            };
           });
+          if (item) listed.push(item);
         }
         return { sessions: listed };
       }
@@ -341,23 +387,13 @@ export async function createBroker(config = loadConfig()) {
         const maxBytes = boundedReadLimit(params.maxBytes, config.readMaxBytes);
         const recoveryTailBytes = Math.min(params.recoveryTailBytes || 4096, config.readMaxBytes);
         return serializeLifecycle(name, async () => {
-          await tmux.sessionInfo(name);
-          const beforeState = await tmux.sessionState(name);
-          if (expectedGeneration !== undefined && beforeState.generation !== expectedGeneration) {
-            throw generationMismatch(name, expectedGeneration, beforeState.generation);
-          }
+          const { state: beforeState } = await boundSession(name, expectedGeneration);
           const result = await readTranscript(beforeState.dataDir, {
             cursor: params.cursor === undefined ? 0 : params.cursor,
             maxBytes,
             recoveryTailBytes,
           });
-          const afterState = await tmux.sessionState(name);
-          if (afterState.generation !== beforeState.generation) {
-            throw generationMismatch(name, beforeState.generation, afterState.generation);
-          }
-          if (expectedGeneration !== undefined && afterState.generation !== expectedGeneration) {
-            throw generationMismatch(name, expectedGeneration, afterState.generation);
-          }
+          await boundSession(name, beforeState.generation);
           return result;
         });
       }
@@ -365,13 +401,10 @@ export async function createBroker(config = loadConfig()) {
         const name = requireString(params.name, 'name');
         validateSessionName(name);
         return serializeLifecycle(name, async () => {
-          const beforeState = await tmux.sessionState(name);
+          const { state: beforeState } = await boundSession(name);
           const info = await tmux.sessionInfo(name);
           const transcript = await readTranscriptState(beforeState.dataDir);
-          const afterState = await tmux.sessionState(name);
-          if (afterState.generation !== beforeState.generation) {
-            throw generationMismatch(name, beforeState.generation, afterState.generation);
-          }
+          await boundSession(name, beforeState.generation);
           return {
             name,
             generation: beforeState.generation,
@@ -394,16 +427,18 @@ export async function createBroker(config = loadConfig()) {
         const maxBytes = boundedReadLimit(params.maxBytes, config.readMaxBytes);
         const recoveryTailBytes = Math.min(params.recoveryTailBytes || 4096, config.readMaxBytes);
         return serializeLifecycle(name, async () => {
-          await tmux.sessionInfo(name);
+          const { state } = await boundSession(name);
           if (params.snapshot === true) {
-            return { snapshot: true, text: await tmux.captureScreen(name) };
+            const text = await tmux.captureScreen(name);
+            await boundSession(name, state.generation);
+            return { snapshot: true, text };
           }
           return serializeModelRead(name, async () => {
-            const state = await tmux.sessionState(name);
             const cursor = params.cursor === undefined
               ? await readModelCursor(state.dataDir)
               : params.cursor;
             const result = await readTranscript(state.dataDir, { cursor, maxBytes, recoveryTailBytes });
+            await boundSession(name, state.generation);
             await writeModelCursor(state.dataDir, result.nextCursor);
             return result;
           });
@@ -411,33 +446,31 @@ export async function createBroker(config = loadConfig()) {
       }
       case 'session.send': {
         const name = requireString(params.name, 'name');
-        await assertModelMayMutate(name);
-        return tmux.send({
-          name,
+        return mutateSession(name, params, ({ paneId }) => tmux.send({
+          name, paneId,
           text: params.text,
           key: params.key,
-        });
+        }));
       }
       case 'session.resize': {
         const name = requireString(params.name, 'name');
-        await assertModelMayMutate(name);
-        return tmux.resize({
-          name,
+        return mutateSession(name, params, ({ windowId }) => tmux.resize({
+          name, windowId,
           cols: params.cols,
           rows: params.rows,
-        });
+        }));
       }
       case 'session.close': {
         const name = requireString(params.name, 'name');
-        return serializeLifecycle(name, async () => {
-          await assertModelMayMutate(name, { forceClose: params.force === true });
+        return mutateSession(name, params, async ({ sessionId }) => {
+          const result = await tmux.closeSession(name, { sessionId });
           leases.delete(name);
-          return tmux.closeSession(name);
-        });
+          return result;
+        }, { forceClose: params.force === true });
       }
       case 'lease.acquire_human': {
         const name = requireString(params.name, 'name');
-        await tmux.sessionInfo(name);
+        await boundSession(name, params.expectedGeneration);
         const control = await reconcileHumanControl(name);
         if (control.humanHasControl) {
           throw new TerminalError('HUMAN_HAS_CONTROL', `human already has control of session ${name}`);
@@ -453,7 +486,7 @@ export async function createBroker(config = loadConfig()) {
         if (!Number.isSafeInteger(clientPid) || clientPid <= 0) {
           throw new TerminalError('INVALID_ARGUMENT', 'clientPid must be a positive integer');
         }
-        await tmux.sessionInfo(name);
+        await boundSession(name, params.expectedGeneration);
         const lease = leases.get(name);
         if (!lease || lease.leaseId !== leaseId) {
           throw new TerminalError('LEASE_MISMATCH', `human lease id does not match session ${name}`);
@@ -481,7 +514,7 @@ export async function createBroker(config = loadConfig()) {
       }
       case 'control.give_model': {
         const name = requireString(params.name, 'name');
-        await tmux.sessionInfo(name);
+        const { state } = await boundSession(name, params.expectedGeneration);
         const control = await reconcileHumanControl(name);
         const designated = control.designated;
         if (!designated) {
@@ -502,6 +535,7 @@ export async function createBroker(config = loadConfig()) {
             && control.lease.clientPid !== designated.pid) {
           throw new TerminalError('HUMAN_HAS_CONTROL', `another human lease controls session ${name}`);
         }
+        await boundSession(name, state.generation);
         const client = await tmux.setClientReadOnly({
           name, pid: designated.pid, tty: designated.tty, created: designated.created, readOnly: true,
         });
@@ -517,7 +551,7 @@ export async function createBroker(config = loadConfig()) {
       }
       case 'control.take_human': {
         const name = requireString(params.name, 'name');
-        await tmux.sessionInfo(name);
+        const { state } = await boundSession(name, params.expectedGeneration);
         const control = await reconcileHumanControl(name);
         const designated = control.designated;
         if (!designated) {
@@ -540,14 +574,15 @@ export async function createBroker(config = loadConfig()) {
         if (control.lease) {
           throw new TerminalError('HUMAN_HAS_CONTROL', `human lease already controls session ${name}`);
         }
+        await boundSession(name, state.generation);
         const lease = createHumanLease(`control-take:${name}`, {
           clientPid: designated.pid,
           observed: true,
         });
-        leases.set(name, lease);
         const client = await tmux.setClientReadOnly({
           name, pid: designated.pid, tty: designated.tty, created: designated.created, readOnly: false,
         });
+        leases.set(name, lease);
         return {
           name,
           humanHasControl: true,
