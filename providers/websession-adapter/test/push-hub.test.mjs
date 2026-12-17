@@ -306,6 +306,10 @@ test('server.mjs /v1/push/health and /v1/push/wait enforce loopback/key auth and
 
   const base = `http://127.0.0.1:${port}`;
 
+  const listenerHealth = await fetch(`${base}/health/ready`);
+  assert.equal(listenerHealth.status, 200);
+  assert.equal(await listenerHealth.text(), 'WEBSESSION-ADAPTER/1\nstate: ready\n');
+
   // 1. Direct loopback succeeds without a key.
   const localHealth = await fetch(`${base}/v1/push/health`);
   assert.equal(localHealth.status, 200);

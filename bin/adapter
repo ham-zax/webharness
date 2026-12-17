@@ -279,6 +279,44 @@ adapter_status() {
   return 2
 }
 
+# Informational only. Does not wake, install, repair, authenticate, or check
+# public ingress. Verify the adapter's health marker, not merely any HTTP 200.
+adapter_runtime_summary() {
+  local supervisor="none" unit_state="not_configured" pid="none" readiness="unreachable"
+  local bind_host="" body="" key value
+  if [ -f "$ADAPTER_UNIT_FILE" ] && { ! adapter_custom_instance || [ -n "${WEBSESSION_ADAPTER_UNIT_FILE:-}${WEBSESSION_ADAPTER_UNIT_NAME:-}" ]; }; then
+    supervisor="systemd"
+    unit_state="unknown"
+    while IFS='=' read -r key value; do
+      case "$key" in
+        ActiveState) [[ "$value" =~ ^[a-z_-]+$ ]] && unit_state="$value" ;;
+        MainPID) [[ "$value" =~ ^[1-9][0-9]*$ ]] && pid="$value" ;;
+      esac
+    done <<<"$(timeout 2s systemctl --user show --property=ActiveState --property=MainPID -- "$ADAPTER_UNIT_NAME" 2>/dev/null || true)"
+  elif bridge_pidfile_alive "$ADAPTER_PID_FILE" "${MCP_BRIDGE_ROOT:-$DIR}/providers/websession-adapter/server.mjs"; then
+    supervisor="pidfile"
+    unit_state="process_present"
+    pid="$(cat "$ADAPTER_PID_FILE")"
+  fi
+
+  case "$ADAPTER_HOST" in
+    127.0.0.1) bind_host="$ADAPTER_HOST" ;;
+    ::1|'[::1]') bind_host='[::1]' ;;
+  esac
+  if [ -z "$bind_host" ] || ! [[ "$ADAPTER_PORT" =~ ^[0-9]{1,5}$ ]] \
+      || ! (( 10#$ADAPTER_PORT > 0 && 10#$ADAPTER_PORT <= 65535 )); then
+    readiness="skipped_non_loopback_or_invalid"
+  elif body="$(curl --noproxy '*' --silent --fail --max-time 1 --max-filesize 4096 \
+      "http://$bind_host:$ADAPTER_PORT/health/ready" 2>/dev/null)"; then
+    if [ "$body" = $'WEBSESSION-ADAPTER/1\nstate: ready' ]; then
+      readiness="ready"
+    else
+      readiness="unexpected_response"
+    fi
+  fi
+  printf 'supervisor=%s unit_state=%s pid=%s listener=%s\n' "$supervisor" "$unit_state" "$pid" "$readiness"
+}
+
 adapter_auth_command() {
   local mode="$1"
   local mcp_url
@@ -558,6 +596,7 @@ case "$ACTION" in
   start) adapter_start ;;
   stop) adapter_stop ;;
   status) adapter_status ;;
+  runtime-summary) adapter_runtime_summary ;;
   run) adapter_run ;;
   connect) adapter_connect "${@:2}" ;;
   auth) adapter_auth_command auth ;;
@@ -577,7 +616,7 @@ case "$ACTION" in
     WEBSESSION_ADAPTER_STATE_DIR="$ADAPTER_STATE_DIR" node "$ADAPTER_OPERATOR" prune "${2:-}"
     ;;
   *)
-    echo "usage: bin/adapter start|stop|status|run|connect [--cwd <dir>|--here] [--permanent|--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds|permanent] [--cwd <dir>|--here]|push-key [--rotate]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>|prune [retention-days]" >&2
+    echo "usage: bin/adapter start|stop|status|runtime-summary|run|connect [--cwd <dir>|--here] [--permanent|--ttl <seconds>] [--pair-ttl <seconds>]|auth|auth-status|identity-provision|identity-status|identity-revoke|issue-cap [ttl-seconds|permanent] [--cwd <dir>|--here]|push-key [--rotate]|issue-permanent [--cwd <dir>|--here]|set-master-bearer [bearer]|master-status|revoke-master|revoke-cap <capability-id>|prune [retention-days]" >&2
     exit 2
     ;;
 esac
