@@ -163,6 +163,38 @@ test('read advances across blank lines and handles empty or oversized lines expl
   await assert.rejects(() => runRead({ workspaceRoot, path: 'blank.txt', offset: 3 }), /beyond end of file/);
 });
 
+test('byte_range rejects a same-size in-place edit during one revision read', async (t) => {
+  const workspaceRoot = await tempDir('pi-range-concurrent-');
+  t.after(() => fs.rm(workspaceRoot, { recursive: true, force: true }));
+  const target = path.join(workspaceRoot, 'changes.txt');
+  const size = 256 * 1024;
+  await fs.writeFile(target, Buffer.alloc(size, 0x61));
+  const open = fs.open.bind(fs);
+  let edited = false;
+  t.mock.method(fs, 'open', async (...args) => {
+    const handle = await open(...args);
+    if (args[0] === target) {
+      const read = handle.read.bind(handle);
+      handle.read = async (...readArgs) => {
+        const result = await read(...readArgs);
+        if (!edited && result.bytesRead > 0) {
+          edited = true;
+          await fs.writeFile(target, Buffer.alloc(size, 0x62));
+        }
+        return result;
+      };
+    }
+    return handle;
+  });
+  const read = () => runRead({ workspaceRoot, path: 'changes.txt', byteRange: { offset: 0 } });
+  await assert.rejects(read, { code: 'READ_SOURCE_CHANGED' });
+  assert.equal(edited, true);
+  const page = await read();
+  assert.match(page.content[0].text, /partial=true/);
+  const [, bytes] = page.content[0].text.split('\n');
+  assert.deepEqual(Buffer.from(bytes, 'base64'), Buffer.alloc(8192, 0x62));
+});
+
 test('read on a directory reports EISDIR with the listing recovery route', async () => {
   const workspaceRoot = await tempDir('pi-read-dir-');
   await fs.mkdir(path.join(workspaceRoot, 'ahmed-hamza-workout'));

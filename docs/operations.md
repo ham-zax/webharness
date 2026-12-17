@@ -165,14 +165,14 @@ scripts/install-pueued-user.sh
 | Work | Route |
 | --- | --- |
 | Short commands with a known duration under 15 seconds | Use `dev/exec` for argv or `dev/bash` for shell syntax. |
-| Finite noninteractive work of long or uncertain duration, such as builds, tests, and installs | Queue literal argv with `just queue <argv...>` or `pueue add --escape --print-task-id -- <argv...>`. Capture the task ID and wait with `dev/wait` using `pueue_task`. |
+| Finite noninteractive work of long or uncertain duration, such as builds, tests, and installs | Queue literal argv with `just queue <argv...>` or `pueue add --escape --print-task-id -- <argv...>`. Capture the task ID and wait with `dev/wait` using `pueue_task`. For intentional shell syntax, explicitly queue `bash -c '<program>'` as argv; do not pass a quoted command string as a single executable. |
 | Persistent dev servers | Start with `terminal/terminal_open` and check readiness with `dev/wait` using `http_ready`. Read startup output with `terminal/terminal_read`. |
 | Interactive or human-watched work | Start with `terminal/terminal_open`, observe with `dev/wait`, then inspect with `terminal/terminal_read`. |
 | Long noninteractive work when `pueued` is unavailable | Use `dev/exec` or `dev/bash` with `detach=true`. The job survives RPC disconnect and ends on bridge restart. Watch its exit file with `dev/wait` and read its log. |
 
 Use `dev/read(path="app.log", tail=50)` to read the last 50 lines, with file text capped at 16 KiB and line-range guidance for reading earlier lines. Set `tail` on individual `targets` to mix tail reads with forward pages in one call. Use a positive integer and omit `offset` and outline mode on tail targets. A batch reports runtime errors beside the relevant paths and returns an MCP error when every target fails.
 
-Terminal generations are printed by `terminal_open` and `terminal_list`. On reconnect, pass the trusted `expected_generation` to send, resize, yield or close so a same-name replacement is not affected. Generation-scoped yield requires an attached frontend; an old-generation request never starts a new one. A missing Terminal send acknowledgement is not proof that input was not delivered.
+Terminal generations are printed by `terminal_open` and `terminal_list`. Verify that the active connector advertises the new generation and peek arguments before relying on them; an old provider may ignore unknown arguments. On reconnect, pass the trusted `expected_generation` to send, resize, yield or close so a same-name replacement is not affected. Generation-scoped yield requires an attached frontend; an old-generation request never starts a new one. A missing Terminal send acknowledgement is not proof that input was not delivered.
 
 For reconnect-safe transcript paging, use `terminal_read({name, peek:true, cursor:0, expected_generation})` and keep the returned `nextCursor` only after receiving the page. Retrying the same cursor does not advance the legacy unread cursor. If the cursor expired, report the gap and use the returned bounded recovery tail only after verifying the generation. `snapshot:true` remains non-consuming; the default legacy read consumes its cursor before replying.
 
@@ -183,7 +183,7 @@ page separately and concatenate the bytes. Continue with
 `byte_range: {offset: next_offset, revision: original_revision}`. A changed
 SHA-256 revision fails without returning a page; discard the old pages and
 restart if you want the new revision. This mode can recover lines longer than
-the normal text-page cap. Each request hashes at most 4 MiB from one opened UTF-8 file. Advertise and test byte-range capability on each connector surface before using it; an older schema does not enable it. Byte mode does not combine with
+the normal text-page cap. Each request hashes at most 4 MiB from one opened UTF-8 file. Verify byte-range support on the active connector surface before using it; older providers can ignore unsupported fields. Byte mode does not combine with
 line, tail, Git, or batch arguments. The legacy line-offset mode does not pin
 a working-tree revision; use the byte mode or a pinned Git commit if the file
 may change.

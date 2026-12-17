@@ -1052,13 +1052,16 @@ async function readBoundedExactBytes(target, displayPath, policy, signal) {
   const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   const tooLarge = () => exactReadError('READ_SOURCE_TOO_LARGE', 'byte_range supports files up to 4 MiB');
   try {
-    const stat = await handle.stat();
+    const stat = await handle.stat({ bigint: true });
     requireRegularReadFile(stat, displayPath);
-    if (policy.pathMode === 'workspace' && process.platform === 'linux') {
-      const opened = await fs.realpath(`/proc/self/fd/${handle.fd}`);
-      if (!isWithin(policy.root, opened)) throw exactReadError('READ_SOURCE_CHANGED', 'opened file is no longer in the workspace');
-    }
-    if (stat.size > MAX_BYTE_RANGE_SOURCE_BYTES) throw tooLarge();
+    const verifyOpenedPath = async () => {
+      if (policy.pathMode === 'workspace' && process.platform === 'linux') {
+        const opened = await fs.realpath(`/proc/self/fd/${handle.fd}`);
+        if (!isWithin(policy.root, opened)) throw exactReadError('READ_SOURCE_CHANGED', 'opened file is no longer in the workspace');
+      }
+    };
+    await verifyOpenedPath();
+    if (stat.size > BigInt(MAX_BYTE_RANGE_SOURCE_BYTES)) throw tooLarge();
     const parts = [];
     let total = 0;
     while (true) {
@@ -1070,6 +1073,12 @@ async function readBoundedExactBytes(target, displayPath, policy, signal) {
       if (total > MAX_BYTE_RANGE_SOURCE_BYTES) throw tooLarge();
       parts.push(chunk.subarray(0, bytesRead));
     }
+    const after = await handle.stat({ bigint: true });
+    if (after.size !== BigInt(total) || after.size !== stat.size
+        || after.mtimeNs !== stat.mtimeNs || after.ctimeNs !== stat.ctimeNs) {
+      throw exactReadError('READ_SOURCE_CHANGED', 'file changed while the byte-range revision was read; restart at offset 0');
+    }
+    await verifyOpenedPath();
     throwIfAborted(signal);
     return Buffer.concat(parts, total);
   } finally {
