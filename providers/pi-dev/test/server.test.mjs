@@ -1819,6 +1819,18 @@ test('read byte_range resumes through MCP without mixing file revisions', async 
     assert.equal(changed.isError, true);
     assert.match(textOf(changed), /READ_REVISION_CHANGED/);
     assert.doesNotMatch(textOf(changed), /encoding=base64/);
+
+    const invalid = Buffer.from(source);
+    invalid[0] = 0;
+    await fs.writeFile(file, invalid);
+    assert.match(textOf(await read({ offset: 8192, revision })), /READ_REVISION_CHANGED/);
+    await fs.writeFile(file, Buffer.alloc(4 * 1024 * 1024, 0x61));
+    assert.match(textOf(await read({ offset: 0 })), /total_bytes=4194304 .*partial=true/);
+    await fs.appendFile(file, 'x');
+    const tooLarge = await read({ offset: 0 });
+    assert.equal(tooLarge.isError, true);
+    assert.match(textOf(tooLarge), /READ_SOURCE_TOO_LARGE/);
+    assert.doesNotMatch(textOf(tooLarge), /encoding=base64/);
   });
 });
 

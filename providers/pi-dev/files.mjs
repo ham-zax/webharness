@@ -11,6 +11,7 @@ import {
   canonicalDefaultCwd,
   canonicalWorkspaceRoot,
   createParents,
+  isWithin,
   resolveExistingWorkspacePath,
   resolveNewWorkspacePath,
   resolveWorkspaceEntry,
@@ -668,10 +669,10 @@ async function readFilePage({ pathMode, defaultCwd, workspaceRoot, path, tail, r
   }
   try {
     if (tail !== undefined) return { tailText: await readTailPage(target, path, tail, signal) };
+    if (raw) return { buffer: await readBoundedExactBytes(target, path, policy, signal) };
     requireRegularReadFile(await fs.stat(target), path);
     const buffer = await fs.readFile(target, { signal });
-    const text = decodeReadText(buffer);
-    return raw ? { buffer } : { text, totalBytes: buffer.length };
+    return { text: decodeReadText(buffer), totalBytes: buffer.length };
   } catch (error) {
     throw modelFacingPathError(error, target, path);
   }
@@ -1041,6 +1042,40 @@ async function readTargets({ pathMode, defaultCwd, workspaceRoot, targets, offse
 }
 
 const READ_BYTE_RANGE_BYTES = 8192;
+const MAX_BYTE_RANGE_SOURCE_BYTES = 4 * 1024 * 1024;
+
+function exactReadError(code, message) {
+  return Object.assign(new Error(`${code}: ${message}`), { code });
+}
+
+async function readBoundedExactBytes(target, displayPath, policy, signal) {
+  const handle = await fs.open(target, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const tooLarge = () => exactReadError('READ_SOURCE_TOO_LARGE', 'byte_range supports files up to 4 MiB');
+  try {
+    const stat = await handle.stat();
+    requireRegularReadFile(stat, displayPath);
+    if (policy.pathMode === 'workspace' && process.platform === 'linux') {
+      const opened = await fs.realpath(`/proc/self/fd/${handle.fd}`);
+      if (!isWithin(policy.root, opened)) throw exactReadError('READ_SOURCE_CHANGED', 'opened file is no longer in the workspace');
+    }
+    if (stat.size > MAX_BYTE_RANGE_SOURCE_BYTES) throw tooLarge();
+    const parts = [];
+    let total = 0;
+    while (true) {
+      throwIfAborted(signal);
+      const chunk = Buffer.allocUnsafe(Math.min(64 * 1024, MAX_BYTE_RANGE_SOURCE_BYTES + 1 - total));
+      const { bytesRead } = await handle.read(chunk, 0, chunk.length, null);
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > MAX_BYTE_RANGE_SOURCE_BYTES) throw tooLarge();
+      parts.push(chunk.subarray(0, bytesRead));
+    }
+    throwIfAborted(signal);
+    return Buffer.concat(parts, total);
+  } finally {
+    await handle.close();
+  }
+}
 
 async function readByteRange(args, { offset, revision }, signal) {
   if (!Number.isSafeInteger(offset) || offset < 0 || (offset > 0 && revision === undefined)
@@ -1051,8 +1086,9 @@ async function readByteRange(args, { offset, revision }, signal) {
   throwIfAborted(signal);
   const currentRevision = `sha256:${createHash('sha256').update(buffer).digest('hex')}`;
   if (revision !== undefined && revision !== currentRevision) {
-    throw new Error('READ_REVISION_CHANGED: file differs from the original byte_range revision; restart at offset 0');
+    throw exactReadError('READ_REVISION_CHANGED', 'file differs from the original byte_range revision; restart at offset 0');
   }
+  decodeReadText(buffer);
   if (offset > buffer.length) {
     throw new Error('INVALID_ARGUMENT: byte_range offset is beyond the end of the file');
   }

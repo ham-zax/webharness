@@ -179,7 +179,7 @@ page separately and concatenate the bytes. Continue with
 `byte_range: {offset: next_offset, revision: original_revision}`. A changed
 SHA-256 revision fails without returning a page; discard the old pages and
 restart if you want the new revision. This mode can recover lines longer than
-the normal text-page cap. It accepts UTF-8 sources and does not combine with
+the normal text-page cap. Each request hashes at most 4 MiB from one opened UTF-8 file. Advertise and test byte-range capability on each connector surface before using it; an older schema does not enable it. Byte mode does not combine with
 line, tail, Git, or batch arguments. The legacy line-offset mode does not pin
 a working-tree revision; use the byte mode or a pinned Git commit if the file
 may change.

@@ -159,7 +159,7 @@ test('read advances across blank lines and handles empty or oversized lines expl
   await fs.writeFile(path.join(workspaceRoot, 'long.txt'), 'x'.repeat(20000));
   const long = await runRead({ workspaceRoot, path: 'long.txt' });
   assert.match(long.content[0].text, /Line 1 exceeds.*20000 bytes total/);
-  assert.match(long.content[0].text, /extractor/);
+  assert.match(long.content[0].text, /byte_range=\{offset:0\}/);
   await assert.rejects(() => runRead({ workspaceRoot, path: 'blank.txt', offset: 3 }), /beyond end of file/);
 });
 
