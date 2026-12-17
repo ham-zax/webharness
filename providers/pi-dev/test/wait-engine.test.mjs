@@ -45,8 +45,9 @@ test('Pueue waits pin the resolved task across resumes and retain terminal evide
   assert.deepEqual(result.details, { pueueResult: 'Failed(2)' });
   assert.deepEqual(calls, [
     ['status', '--json', 'label=build-key'], ['log', '--json', '--lines', '0', '0'],
-    ['log', '--json', '--lines', '1', '0'],
+    ['log', '--json', '--lines', '1', '0'], ['log', '--json', '--lines', '0', '0'],
     ['log', '--json', '--lines', '0', '0'], ['log', '--json', '--lines', '1', '0'],
+    ['log', '--json', '--lines', '0', '0'],
   ]);
   const probesAfterCompletion = calls.length;
   assert.deepEqual(await engine.run({ name: 'build', hold_seconds: 0 }), result);

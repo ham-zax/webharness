@@ -5,6 +5,7 @@ import net from 'node:net';
 import { promisify } from 'node:util';
 
 import { resolveUserPath } from './boundary.mjs';
+import { matchesPueueAttempt, pueueRunIdentity, samePueueRun } from './pueue-identity.mjs';
 
 const execFileAsync = promisify(execFile);
 const LOCAL_KINDS = new Set([
@@ -127,24 +128,6 @@ function pueueDuration({ start, end }) {
 function pueueTextField(key, value) {
   if (typeof value !== 'string' || !value.trim()) return '';
   return ` ${key}=${value.replace(/\s+/g, ' ').trim().slice(0, 128)}`;
-}
-
-function pueueRunIdentity(status) {
-  if (!status || typeof status !== 'object' || Array.isArray(status)) return null;
-  const [state] = Object.keys(status);
-  const data = status[state];
-  for (const [kind, timestamp] of [['enqueue', data?.enqueued_at], ['start', data?.start]]) {
-    if (typeof timestamp === 'string' && TIMER_ZONE_RE.test(timestamp) && Number.isFinite(Date.parse(timestamp))) {
-      // Compare the wire value, not Date.parse's millisecond-truncated value.
-      return { kind, timestamp };
-    }
-  }
-  return null;
-}
-
-function samePueueRun(expected, current) {
-  return expected != null && current != null
-    && expected.kind === current.kind && expected.timestamp === current.timestamp;
 }
 
 function pueuePendingState(status, nowMs) {
@@ -582,6 +565,9 @@ export class LocalWaitSources {
     if (!task) {
       return { status: 'failed', code: 'WAIT_SOURCE_ERROR', baseline, evidence: `${header} missing (cleaned or removed)` };
     }
+    if (task.id !== taskId) {
+      throw waitError('WAIT_SOURCE_ERROR', `pueue returned invalid task ID for ${header}`);
+    }
     if (!createdAt) {
       throw waitError('WAIT_STATE_CORRUPT', `${header} cannot be resumed without its original creation time`);
     }
@@ -603,6 +589,9 @@ export class LocalWaitSources {
     }
     const done = task.status.Done;
     if (!done) return { status: 'pending', baseline };
+    if (!Object.hasOwn(done, 'result') || done.result == null) {
+      throw waitError('WAIT_SOURCE_ERROR', `pueue returned invalid completion data for ${header}`);
+    }
     const result = pueueResult(done.result);
     const evidence = `${header} result=${result}${pueueDuration(done)}`
       + pueueTextField('group', task.group) + pueueTextField('label', task.label);
@@ -619,11 +608,14 @@ export class LocalWaitSources {
         const logs = await this.probePueue(['log', '--json', '--lines', String(tailLines), String(taskId)], signal);
         const entry = logs[String(taskId)];
         if (!entry || typeof entry.output !== 'string') throw new Error('log entry missing');
-        if (entry.task?.id !== taskId || entry.task.created_at !== createdAt
-            || (entry.task.label ?? null) !== label
-            || !samePueueRun(runIdentity, pueueRunIdentity(entry.task.status))
-            || !entry.task.status.Done || pueueResult(entry.task.status.Done.result) !== record.details?.pueueResult) {
-          throw new Error('task identity changed');
+        const expected = { id: taskId, createdAt, label, runIdentity };
+        const matches = task => matchesPueueAttempt(expected, task) && task.status.Done
+          && pueueResult(task.status.Done.result) === record.details?.pueueResult;
+        if (!matches(entry.task)) throw new Error('task identity changed');
+        // Pueue snapshots metadata separately from reading its per-ID log.
+        // Verify the same terminal generation again before attributing the bytes.
+        if (entry.output && !matches(await this.pueueTaskById(taskId, signal))) {
+          throw new Error('task identity changed during log retrieval');
         }
         evidence = await appendTail(evidence, entry.output, tailLines);
       } catch (error) {
@@ -876,11 +868,8 @@ export class LocalWaitSources {
       );
       const entry = logs[String(taskId)];
       const task = entry?.task;
-      if (!task || typeof task !== 'object' || Array.isArray(task)) return null;
-      if (task.id !== taskId || task.created_at !== createdAt || (task.label ?? null) !== label
-          || !samePueueRun(runIdentity, pueueRunIdentity(task.status))) {
-        return null;
-      }
+      const expected = { id: taskId, createdAt, label, runIdentity };
+      if (!matchesPueueAttempt(expected, task)) return null;
       const { state, runElapsed } = pueuePendingState(task.status, this.now());
       let summary = `pueue_task=${taskId} state=${state}`
         + (runElapsed !== null ? ` run_elapsed=${runElapsed}s` : '')
@@ -889,9 +878,8 @@ export class LocalWaitSources {
         return { summary };
       }
       const bounded = boundPendingLines(entry.output, fetchLines, PENDING_TAIL_MAX_BYTES);
-      if (bounded.lines.length === 0) {
-        return { summary };
-      }
+      if (bounded.lines.length === 0) return { summary };
+      if (!matchesPueueAttempt(expected, await this.pueueTaskById(taskId, signal))) return null;
       const prevLines = Array.isArray(record.progressState?.lastTailLines)
         ? record.progressState.lastTailLines
         : null;

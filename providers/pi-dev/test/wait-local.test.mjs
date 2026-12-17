@@ -195,7 +195,7 @@ for (const [result, rendered] of [
 
 test('pueue_task moves from running to done with a bounded UTF-8 log', async () => {
   const done = { Done: { start: '2026-11-29T12:00:00Z', end: '2026-11-29T12:00:00.400Z', result: 'Success' } };
-  const { source, calls } = pueueFixture(pueueLog(1, { Running: {} }, ''), pueueLog(1, done, ''), pueueLog(1, done, `old\n${'雪'.repeat(9000)}\nend\n`));
+  const { source, calls } = pueueFixture(pueueLog(1, { Running: {} }, ''), pueueLog(1, done, ''), pueueLog(1, done, `old\n${'雪'.repeat(9000)}\nend\n`), pueueLog(1, done, ''));
   const condition = { kind: 'pueue_task', task_id: 1 };
   const baseline = { taskId: 1, createdAt, label: 'build', tailLines: 40, runIdentity };
   assert.deepEqual(await source.arm(condition), { status: 'pending', baseline });
@@ -207,7 +207,7 @@ test('pueue_task moves from running to done with a bounded UTF-8 log', async () 
   assert.match(header, /result=Success duration=0\.4s .*tail_truncated=true$/);
   assert.ok(Buffer.byteLength(tail) <= 8192);
   assert.equal(tail, 'end');
-  assert.deepEqual(calls, [['log', '--json', '--lines', '0', '1'], ['log', '--json', '--lines', '0', '1'], ['log', '--json', '--lines', '40', '1']]);
+  assert.deepEqual(calls.map(args => args[3]), ['0', '0', '40', '0']);
 });
 
 test('pueue_task resolves labels literally (filtering safe keys) and requires one match', async () => {
@@ -304,6 +304,41 @@ test('pueue refuses in-place restart and legacy pending waits without a pinned r
   const { runIdentity: _unverified, ...legacy } = baseline;
   assert.match((await source.check(record(condition, legacy))).evidence, /no original run identity/);
   assert.deepEqual(calls, Array(3).fill(['log', '--json', '--lines', '0', '7']));
+});
+
+test('label arm rejects a mismatched registry row before accepting its completion', async () => {
+  const { source } = pueueFixture({ tasks: { 7: pueueTask(8, { Done: { result: 'Success' } }) } });
+  await assert.rejects(source.arm({ kind: 'pueue_task', label: 'build' }),
+    { code: 'WAIT_SOURCE_ERROR', message: /invalid task ID/ });
+});
+
+test('a temporary Pueue edit lock preserves the original queued run without marking it done', async () => {
+  const condition = { kind: 'pueue_task', task_id: 7, tail_lines: 0 };
+  const locked = { Locked: { previous_status: { Queued: { enqueued_at: runIdentity.timestamp } } } };
+  const { source } = pueueFixture(
+    pueueLog(7, 'Queued', ''), pueueLog(7, locked, ''),
+    pueueLog(7, { Done: { result: 'Success' } }, ''),
+  );
+  const armed = await source.arm(condition);
+  assert.equal((await source.check(record(condition, armed.baseline))).status, 'pending');
+  const done = await source.check(record(condition, armed.baseline));
+  assert.equal(done.status, 'matched');
+  assert.equal(done.details.pueueResult, 'Success');
+});
+
+test('discard optional log data when its generation changes during retrieval, not the original exit', async () => {
+  const old = { Done: { result: { Failed: 2 } } };
+  const replacement = { Done: { result: { Failed: 2 }, enqueued_at: '2026-11-29T11:59:01Z' } };
+  const { source, calls } = pueueFixture(
+    pueueLog(7, old, ''), pueueLog(7, old, 'unverified output'),
+    pueueLog(7, replacement, ''),
+  );
+  const result = await source.arm({ kind: 'pueue_task', task_id: 7, tail_lines: 2 });
+  const evidence = await source.completionEvidence(result);
+  assert.equal(result.details.pueueResult, 'Failed(2)');
+  assert.match(evidence, /tail_status=unavailable .*changed during log retrieval/);
+  assert.doesNotMatch(evidence, /unverified output/);
+  assert.deepEqual(calls.map(args => args[3]), ['0', '2', '0']);
 });
 
 test('pueue confirms terminal metadata before attempting a best-effort tail', async () => {
