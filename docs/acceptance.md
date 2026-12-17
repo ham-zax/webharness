@@ -29,7 +29,7 @@ Required evidence:
 Use the live MCP connection and exercise each public capability boundary without destructive or consequential work:
 
 - **Dev:** read a known repository file or run a bounded `pwd`/Git inspection.
-- **Local discovery:** confirm the public logical catalog includes `terminal`, `host`, `browser-fast`, and `browser-devtools`, while `dev` remains hidden from ordinary discovery.
+- **Local discovery:** confirm the public logical catalog includes `terminal` and `host`, plus the browser providers when enabled, while `dev` remains hidden from ordinary discovery.
 - **Local Terminal:** open a named shell session through `server="terminal"`, print a harmless marker, and read it back.
 - **Local Host:** load the `host/pc_sleep` schema only; do not invoke sleep during harmless qualification.
 
@@ -49,17 +49,7 @@ This proves the ownership invariant: tmux owns PTY lifetime; MCP/1MCP do not.
 
 ## 5. Local browser discovery
 
-Through Local, confirm the live catalog contains the built-in public logical servers:
-
-```text
-code
-terminal
-host
-browser-fast
-browser-devtools
-```
-
-Load one harmless schema from Terminal, and each Browser server; load the Host schema without invoking it. A GUI launch or website mutation is not required for this discovery check. When browser execution itself changed, separately exercise the target that changed under the operator's normal browser policy.
+With the [WH Browser extension](operations.md#wh-browser) enabled on the personal profile, confirm Local lists `browser-fast`, `browser-devtools` and `browser-daily`. Inspect a harmless schema for Fast and DevTools. Check Daily when Browse is installed. A GUI launch or website mutation is not required for this discovery check. When browser execution itself changed, separately exercise the target that changed under the operator's normal browser policy.
 
 ## 6. Public MCP/OAuth connectivity
 

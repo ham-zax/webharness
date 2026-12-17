@@ -707,6 +707,19 @@ export class LocalToolBroker {
   async dispatch({ server, tool }, args, signal, metaOverrides = null) {
     if (!this.isReadOnlyRoute(server, tool, args)) markMutation('unknown');
     const rpcBudgetMs = metaOverrides?.rpcBudgetMs ?? currentCall()?.rpcBudgetMs;
+    let watchCapMs = null;
+    if (server === 'browser-fast' && tool === 'watch') {
+      signal?.throwIfAborted();
+      // Fast defaults to 30s. Leave invalid values for the provider to reject.
+      const requested = args.timeout_ms === undefined ? 30_000 : args.timeout_ms;
+      if (rpcBudgetMs !== undefined && Number.isSafeInteger(requested) && requested <= 600_000) {
+        const cap = Math.max(1_000, rpcBudgetMs - 3_000);
+        if (requested > cap) {
+          watchCapMs = cap;
+          args = { ...args, timeout_ms: cap };
+        }
+      }
+    }
     let browserDailyBudgetCapMs = null;
     if (server === 'browser-daily' && tool === 'execute' && rpcBudgetMs !== undefined) {
       const cap = Math.max(1_000, rpcBudgetMs - 3_000);
@@ -736,6 +749,10 @@ export class LocalToolBroker {
         if (!signal?.aborted) {
           result = await this.inner.callServerTool(server, tool, args, signal, metaOverrides);
         }
+      }
+      if (watchCapMs !== null && !result?.isError && result?.structuredContent) {
+        const value = { ...result.structuredContent, budget_capped: true, effective_timeout_ms: watchCapMs };
+        result = { ...result, ...jsonResult(value) };
       }
       if (browserDailyBudgetCapMs !== null) {
         result = rewriteBudgetCappedBrowserTimeout(result, browserDailyBudgetCapMs, rpcBudgetMs);

@@ -31,12 +31,12 @@ See [OAuth clients](oauth-clients.md) for client registration and [Getting Start
 |---|---|---|
 | `restricted` | `dev` | Workspace-bounded `read`, `edit`, `write` only (no shell, no Local). |
 | `trusted-dev` | `dev` | Workspace-bounded files + unrestricted `exec`/`bash` as the Linux user (no Local). |
-| `personal` | `dev`, `local` | Full WSL workstation: all 12 Dev tools + Local (`terminal`, `host`, `skill-library`, `browser-fast`, `browser-daily`, `browser-devtools`, owner MCPs, hidden fallback-only `dev` mirror). |
+| `personal` | `dev`, `local` | Full WSL workstation: all 12 Dev tools + Local (`terminal`, `host`, `skill-library`, optional WH Browser extension, owner MCPs, hidden fallback-only `dev` mirror). |
 | `server` | `dev`, `local` | Headless Linux/ARM server: Dev + Local (`terminal`, `skill-library`, owner MCPs, hidden `dev` mirror; no desktop/browser/host). Sets 365-day single-owner OAuth policy. |
 
 ## Browser policy (`browser-fast.json`)
 
-Linux `browser-fast` and `browser-devtools` read `~/.config/mcp-dev-bridge/browser-fast.json` (starter template in `config/browser-fast.example.json`). Personal bootstrap installs V2 `cloakbrowser` / `x-main` only if the file is missing and never overwrites existing files. V2 supports named managed CloakBrowser profiles (`headless`, `humanize`, `humanPreset`, `platform`, `fingerprint`, `timezone`, `locale`, `extensions`, `proxy`, `geoip`). Override per call via `browser_backend="cloakbrowser"|"chrome"` without editing the file; supplying `browser_profile` on Linux requires explicit `browser_backend`. Firefox is unsupported (Chromium-CDP only).
+Linux `browser-fast` and `browser-devtools` read `~/.config/mcp-dev-bridge/browser-fast.json` (starter template in the WH Browser repository at `config/browser-fast.example.json`). Its installer installs V2 `cloakbrowser` / `x-main` only if the file is missing and never overwrites existing files. V2 supports named managed CloakBrowser profiles (`headless`, `humanize`, `humanPreset`, `platform`, `fingerprint`, `timezone`, `locale`, `extensions`, `proxy`, `geoip`). Override per call via `browser_backend="cloakbrowser"|"chrome"` without editing the file; supplying `browser_profile` on Linux requires explicit `browser_backend`. Firefox is unsupported (Chromium-CDP only).
 
 ## Rendering & generated state
 

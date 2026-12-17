@@ -4,6 +4,7 @@
 # scripts/stage-public.sh must consume this exact decision.
 is_public_path() {
   case "$1" in
+    extensions/wh-browser/extension.json | \
     skill-library/README.md | \
     skill-library/policy.example.json | \
     skill-library/packs/anthropic/* | \

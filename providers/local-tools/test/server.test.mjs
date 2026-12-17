@@ -2311,3 +2311,63 @@ test('parallel batch decrements wall-clock rpcBudgetMs and defers queued waves p
   assert.deepEqual(executed, ['a']);
   assert.equal(seenBudgets[0], 6_000);
 });
+
+test('Fast watch respects the remaining connector budget and forwards MCP cancellation', { timeout: 5000 }, async t => {
+  const configPath = await configFile(t, ['browser-fast']);
+  const started = Promise.withResolvers();
+  const cancelled = Promise.withResolvers();
+  const observed = [];
+  const inner = {
+    isServerLive: () => true,
+    listServerTools: async () => ({ tools: [{ name: 'watch' }] }),
+    callServerTool: async (_server, _tool, args, signal) => {
+      observed.push(args.timeout_ms);
+      if (args.selector === '#pending') {
+        started.resolve();
+        return new Promise((_, reject) => signal.addEventListener('abort', () => {
+          cancelled.resolve();
+          reject(signal.reason);
+        }, { once: true }));
+      }
+      if (args.timeout_ms === 0) return { isError: true, content: [{ type: 'text', text: 'invalid timeout' }] };
+      const matched = args.selector === '#done';
+      const value = { matched, timed_out: !matched, tab: args.tab };
+      return { content: [{ type: 'text', text: JSON.stringify(value) }], structuredContent: value };
+    },
+    close: async () => {},
+  };
+  const broker = new LocalToolBroker({ inner, configPath });
+  const server = createLocalBrokerServer({ broker });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'fast-watch-test', version: '1.0.0' });
+  t.after(async () => { await client.close(); await server.close(); await broker.shutdown(); });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  const route = { server: 'browser-fast', tool: 'watch' };
+  const call = (args, signal) => client.callTool({
+    name: 'tool_call', _meta: { [RPC_BUDGET_META]: 25_000 },
+    arguments: { ...route, arguments: { tab: 't', selector: '#waiting', ...args } },
+  }, { signal });
+  const result = await call({});
+  assert.equal(result._meta['webharness/mutation-state'], 'not_applicable');
+  assert.deepEqual(result.structuredContent, {
+    tab: 't', matched: false, timed_out: true, budget_capped: true, effective_timeout_ms: 22_000,
+  });
+  assert.deepEqual(JSON.parse(result.content[0].text), result.structuredContent);
+  const matched = await call({ selector: '#done', timeout_ms: 60_000 });
+  assert.equal(matched.structuredContent.matched, true);
+  assert.equal(matched.structuredContent.timed_out, false);
+  assert.equal(matched.structuredContent.budget_capped, true);
+  assert.equal((await call({ timeout_ms: 300 })).structuredContent.budget_capped, undefined);
+  assert.equal((await call({ timeout_ms: 0 })).isError, true);
+  const args = { tab: 't', selector: '#waiting', timeout_ms: 60_000 };
+  await broker.dispatch(route, args, undefined, { rpcBudgetMs: 8_000 });
+  await broker.dispatch(route, args);
+  assert.deepEqual(observed, [22_000, 22_000, 300, 0, 5000, 60_000]);
+  const controller = new AbortController();
+  const pending = call({ selector: '#pending' }, controller.signal);
+  await started.promise;
+  controller.abort(new Error('cancel-fast-watch'));
+  await assert.rejects(pending, /cancel-fast-watch/);
+  await cancelled.promise;
+});

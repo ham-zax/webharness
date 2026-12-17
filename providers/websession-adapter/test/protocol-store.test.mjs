@@ -1416,6 +1416,15 @@ test('local_fallback_dispatch runs read-only and cross-server routes concurrentl
     const editStart = events.findIndex(e => e.key === 'dev/edit:after' && e.phase === 'start');
     assert.ok(bashEnd !== -1 && editStart > bashEnd, 'same-server dev mutation ran FIFO after dev/bash');
 
+    const fastConcurrent = (tool, args) => core._isConcurrentOperation({
+      tool: 'local_fallback_dispatch',
+      request_json: JSON.stringify({ arguments: { server: 'browser-fast', tool, arguments: args } }),
+    });
+    assert.equal(fastConcurrent('watch', { tab: '1', selector: '#done' }), true);
+    assert.equal(fastConcurrent('inspect', { kind: 'health', tab: '1' }), true);
+    assert.equal(fastConcurrent('inspect', { kind: 'eval', tab: '1' }), false);
+    assert.equal(fastConcurrent('execute', {}), false);
+
     // browser-daily/tabs is concurrent only for list/omitted action; new/close serialize on browser-daily lane.
     assert.equal(core._isConcurrentOperation({ tool: 'local_fallback_dispatch', request_json: JSON.stringify({ arguments: { server: 'browser-daily', tool: 'tabs' } }) }), true);
     assert.equal(core._isConcurrentOperation({ tool: 'local_fallback_dispatch', request_json: JSON.stringify({ arguments: { server: 'browser-daily', tool: 'tabs', arguments: { action: 'list' } } }) }), true);

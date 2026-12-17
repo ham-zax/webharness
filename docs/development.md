@@ -9,9 +9,7 @@ lib/                 shared route-policy, schema-hint, lease, and bridge/connect
 providers/pi-dev/    Dev read/list_directory/search/edit/write/import_file/file_ops/review_changes/exec/Bash/wait/run_script provider
 providers/websession-adapter/ optional HTTP transport, pairing, Python client, operation store
 providers/terminal/  Terminal MCP, broker, tmux/transcript logic
-providers/browser/   Chrome DevTools facade + resource-local child routing
-providers/browser-daily/ optional stdio proxy to user's paired `browse` relay (everyday browser)
-providers/browser-fast/ compact observe/execute facade over Agent Browser on Windows + Linux
+extensions/wh-browser/  optional adapter for the standalone WH Browser CLI
 providers/local-tools/ stable Local tool broker over DirectLocalServerPool
 providers/skill-library/ native read-only policy/catalog/search/reader
 skill-library/       reviewed distributable packs and explicit readable-file policy
@@ -32,8 +30,7 @@ Fresh linked worktrees do not inherit ignored `node_modules`. Install pinned dep
 npm --prefix providers/pi-dev ci --omit=dev
 if [ -f providers/websession-adapter/package.json ]; then npm --prefix providers/websession-adapter ci --omit=dev; fi
 npm --prefix providers/terminal ci --omit=dev
-npm --prefix providers/browser ci --omit=dev
-npm --prefix providers/browser-fast ci --omit=dev
+npm ci --ignore-scripts
 npm --prefix providers/local-tools ci --omit=dev
 npm --prefix providers/skill-library ci --omit=dev
 ```
@@ -60,14 +57,12 @@ bash tests/lifecycle.sh
 (cd providers/pi-dev && npm test)
 if [ -f providers/websession-adapter/package.json ]; then npm --prefix providers/websession-adapter test; fi
 (cd providers/terminal && npm test)
-(cd providers/browser && npm test)
-(cd providers/browser-fast && npm test)
 (cd providers/local-tools && npm test)
 (cd providers/skill-library && npm test)
 ./bin/webharness skills check
 node scripts/check-doc-links.mjs
 bash -n bin/* lib/bridge/*.sh scripts/*.sh tests/*.sh
-node --check scripts/*.mjs providers/pi-dev/*.mjs providers/terminal/*.mjs providers/browser/*.mjs providers/browser-fast/*.mjs providers/local-tools/*.mjs
+node --check scripts/*.mjs providers/pi-dev/*.mjs providers/terminal/*.mjs providers/local-tools/*.mjs
 git diff --check
 ```
 

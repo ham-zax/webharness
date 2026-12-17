@@ -1,0 +1,52 @@
+{
+  "version": 1,
+  "name": "wh-browser",
+  "description": "Local WH Browser providers for the Personal Workstation profile.",
+  "memory": [],
+  "required_artifacts": [],
+  "required_sources": [],
+  "mcp_servers": {
+    "browser-devtools": {
+      "type": "stdio",
+      "command": "$HOME/.local/bin/wh-browser",
+      "protocolVersion": "2026-07-28",
+      "args": [
+        "mcp",
+        "devtools"
+      ],
+      "requestTimeout": 180000,
+      "env": {
+        "WH_BROWSER_NODE": "$NODE_BIN",
+        "HOME": "$HOME"
+      }
+    },
+    "browser-fast": {
+      "type": "stdio",
+      "command": "$HOME/.local/bin/wh-browser",
+      "protocolVersion": "2026-07-28",
+      "args": [
+        "mcp",
+        "fast"
+      ],
+      "requestTimeout": 180000,
+      "env": {
+        "WH_BROWSER_NODE": "$NODE_BIN",
+        "HOME": "$HOME"
+      }
+    },
+    "browser-daily": {
+      "type": "stdio",
+      "command": "$HOME/.local/bin/wh-browser",
+      "protocolVersion": "2026-07-28",
+      "args": [
+        "mcp",
+        "daily"
+      ],
+      "requestTimeout": 180000,
+      "env": {
+        "WH_BROWSER_NODE": "$NODE_BIN",
+        "HOME": "$HOME"
+      }
+    }
+  }
+}

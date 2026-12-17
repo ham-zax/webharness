@@ -63,7 +63,7 @@ Gemini Web enforces stricter tool-annotation gating, frequent "Always ask" confi
 | `browser-fast` | Routine clicks, forms, scraping, logins in an isolated persistent browser | Windows uses `%LOCALAPPDATA%\mcp-dev-bridge\chrome-profile`. Linux reads `~/.config/mcp-dev-bridge/browser-fast.json` (`x-main` is a starter default—customize with `wh-browser profile add <name>`). |
 | `browser-daily` | Driving your own already-open everyday browser (tabs, cookies, extensions) | Completely optional. Inactive until you install and pair `browse` (`curl -fsSL https://opencode.ai/browse/install \| bash`). |
 | `browser-devtools` | Network traces, console logs, Lighthouse, heap snapshots, screenshots | Shares the active Windows MCP profile or Linux CDP endpoint. |
-| `scripts/wh-browser.cjs` | Driving the same browser stack from local CLIs without the MCP bridge | Symlink to `~/.local/bin/wh-browser`, then run `wh-browser profile list` or `wh-browser fast observe ...`. |
+| `wh-browser` | Use the same providers from local shells | [Install the standalone launcher](operations.md#wh-browser), then run `wh-browser profile list`. |
 
 ## How to extend WebHarness
 
@@ -104,7 +104,7 @@ webharness extension disable satori         # unplugs Satori without deleting ~/
 ### Sync private Skillshare skills, site memory, or extensions
 
 - **Starter + private skill library:** WebHarness ships 3 default starter packs (`critical-thinking`, `lateral-thinking`, `anthropic` — 40 skills) so fresh installs work immediately. All other folders under `skill-library/packs/*` and `skill-library/policy.json` are gitignored so personal skills never push publicly. Run `just sync-skills` to mirror `~/.config/skillshare/skills` (or pass `--source DIR`) alongside the starter packs, and validate with `./bin/webharness skills check`. See [Skill Library](skill-library.md).
-- **Site browser memory:** Stage reusable per-host browser mechanics with `providers/browser-fast/browser-memory-author.mjs propose` and `promote` (see [Personal Workstation](personal/harness.md#learning-exact-site-browser-memory)).
+- **Site browser memory:** Stage reusable per-host browser mechanics with `~/repo/wh-browser/providers/browser-fast/browser-memory-author.mjs propose` and `promote` (see [Personal Workstation](personal/harness.md#learning-exact-site-browser-memory)).
 - **Domain extensions:** Package artifact aliases, browser memory, and source mappings behind `webharness extension list|install|remove <name>`.
 
 ### Connect a headless Machine B with Cloudflare Email OTP

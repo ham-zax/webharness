@@ -19,8 +19,7 @@ jobs:
           set -euo pipefail
           npm --prefix providers/pi-dev ci --omit=dev
           npm --prefix providers/terminal ci --omit=dev
-          npm --prefix providers/browser ci --omit=dev
-          npm --prefix providers/browser-fast ci --omit=dev
+          npm ci --ignore-scripts
           npm --prefix providers/local-tools ci --omit=dev
           npm --prefix providers/skill-library ci --omit=dev
           if [ -f providers/websession-adapter/package.json ]; then npm --prefix providers/websession-adapter ci --omit=dev; fi

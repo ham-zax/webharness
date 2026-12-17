@@ -6,7 +6,7 @@ Use this reference for the default managed Linux/WSLg browser path: `browser-fas
 
 ```text
 ChatGPT / workflow
-  -> Local -> browser-fast (observe / execute / inspect)
+  -> Local -> WH Browser extension -> browser-fast (observe / execute / inspect / watch)
        -> Agent Browser: accessibility snapshots, refs, tab/target identity
        -> CloakBrowser runtime: persistent Chromium profile, lifecycle, humanized Playwright input
 ```
@@ -52,13 +52,13 @@ Do not enable automatic ambient cursor motion by default. CloakBrowser keeps it 
 
 ## GUI authentication
 
-Calling `browser-fast.observe` for Linux launches or reuses the headed managed profile when needed. For passwords, MFA, CAPTCHA/challenge responses, or other secrets, keep the visible browser open and let the human complete the step directly. After they finish, observe the page and verify authenticated state without exposing credentials.
+Requesting a snapshot with `browser-fast.observe` for Linux launches or reuses the headed managed profile when needed. For passwords, MFA, CAPTCHA/challenge responses, or other secrets, keep the visible browser open and let the human complete the step directly. After they finish, observe the page and verify authenticated state without exposing credentials.
 
 For requests that explicitly require a window visible on Windows, browser content and desktop projection are separate checks. A browser snapshot or screenshot proves rendered content. Completion requires a host-desktop capture showing the projected window or explicit human confirmation; otherwise report desktop visibility as unverified.
 
 ## CloakBrowser 0.7.3 notes
 
-The repository pins `cloakbrowser@0.7.3` with `playwright-core`. The binary is downloaded once into `~/.cloakbrowser` (signature and checksum verified) for Linux x86_64 or arm64; `scripts/setup-cloakbrowser.sh` pre-downloads it.
+The standalone WH Browser repository pins `cloakbrowser@0.7.3` with `playwright-core`. The binary is downloaded once into `~/.cloakbrowser` (signature and checksum verified) for Linux x86_64 or arm64; `scripts/setup-cloakbrowser.sh` pre-downloads it.
 
 Without a license key the wrapper runs the free Chromium build. A key in `CLOAKBROWSER_LICENSE_KEY` or `~/.cloakbrowser/license.key` (`cloakbrowser login`) selects the newer build; the free key allows one concurrent session, so several live profiles need the keyless build or a paid key. Do not claim the newer build is active without checking.
 

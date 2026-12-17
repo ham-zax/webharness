@@ -169,7 +169,7 @@ Start connector setup in your browser, replace only the `/authorize?...` origin 
 
 To opt into `browser-fast` (and optionally `browser-devtools`) on a headless server via `MCP_LOCAL_SERVERS_FILE`:
 
-1. Install `xvfb`, fonts, Chromium (`npx playwright install chromium`), and `providers/browser-fast` dependencies.
+1. Install `xvfb`, fonts, Chromium (`npx playwright install chromium`), and the standalone WH Browser CLI.
 2. Run persistent user units for `Xvfb :99` and Chromium with `--remote-debugging-port=9222 --remote-debugging-address=127.0.0.1 --user-data-dir=%h/.local/state/mcp-dev-bridge/chrome-profile --no-sandbox --use-gl=angle --use-angle=swiftshader --disable-dev-shm-usage`.
 3. Set `~/.config/mcp-dev-bridge/browser-fast.json` to `{"version":1,"linux":{"browser":"cloakbrowser","cdpPort":9222}}` (V1 external CDP selector).
-4. Register `providers/browser-fast/server.mjs` (and optionally `providers/browser/server.mjs` with `DISPLAY=:99`) in `MCP_LOCAL_SERVERS_FILE`, re-render, and restart. Keep port `9222` loopback-only.
+4. Register the absolute path to `wh-browser` with arguments `["mcp","fast"]` (optionally `["mcp","devtools"]` with `DISPLAY=:99`) in `MCP_LOCAL_SERVERS_FILE`, re-render, and restart. Keep port `9222` loopback-only.

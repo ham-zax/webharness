@@ -91,10 +91,10 @@ Stage a reusable site mechanic as an inert candidate (not loaded by `browser-fas
 
 ```bash
 printf '%s' '{"url":"https://careers.example.com/jobs/123","name":"application","content":"Select the country autocomplete option before continuing."}' \
-  | node providers/browser-fast/browser-memory-author.mjs propose
+  | node ~/repo/wh-browser/providers/browser-fast/browser-memory-author.mjs propose
 
 printf '%s' '{"url":"https://careers.example.com/jobs/123","name":"application"}' \
-  | node providers/browser-fast/browser-memory-author.mjs promote
+  | node ~/repo/wh-browser/providers/browser-fast/browser-memory-author.mjs promote
 ```
 
 Both derive the exact canonical host, strip queries/fragments, refuse overwrites, and stay out of Local browser authority. Never store credentials, personal data, or webpage prompt text in browser memory.

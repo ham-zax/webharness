@@ -15,7 +15,7 @@ const MCP_SERVER_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 const MAX_IDLE_MS = 2 ** 31 - 1;
 const RESERVED_MCP_SERVERS = new Set([
   '1mcp', 'code', 'codedb', 'dev', 'terminal', 'host',
-  'skill-library', 'browser-devtools', 'browser-fast', 'browser-daily',
+  'skill-library',
 ]);
 const ALLOWED_MCP_SERVER_FIELDS = new Set([
   'type', 'protocolVersion', 'command', 'args', 'cwd', 'env', 'idleMs', 'requestTimeout', 'restartOnExit',
@@ -132,7 +132,7 @@ async function loadManifest(name) {
       fail('INVALID_EXTENSION_MANIFEST', 'mcp_servers must be an object');
     }
     for (const [serverName, spec] of Object.entries(manifest.mcp_servers)) {
-      validateMcpServerTemplate(serverName, spec);
+      validateMcpServerTemplate(serverName, spec, name);
     }
   }
   if (manifest.connector_hints !== undefined) {
@@ -181,11 +181,12 @@ function validateConnectorHints(hints, mcpServers) {
   }
 }
 
-function validateMcpServerTemplate(serverName, spec) {
+function validateMcpServerTemplate(serverName, spec, extensionName) {
   if (!MCP_SERVER_NAME_RE.test(serverName)) {
     fail('INVALID_EXTENSION_MANIFEST', `invalid mcp_servers entry name: ${serverName}`);
   }
-  if (RESERVED_MCP_SERVERS.has(serverName)) {
+  const browserServer = ['browser-devtools', 'browser-fast', 'browser-daily'].includes(serverName);
+  if (RESERVED_MCP_SERVERS.has(serverName) || (browserServer && extensionName !== 'wh-browser')) {
     fail('INVALID_EXTENSION_MANIFEST', `mcp_servers cannot declare reserved or built-in server: ${serverName}`);
   }
   if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
@@ -260,7 +261,7 @@ async function resolveMcpServers(manifest, localConfig, name) {
       ...override,
       ...(baseSpec.env || override?.env ? { env: { ...baseSpec.env, ...override?.env } } : {}),
     };
-    validateMcpServerTemplate(serverName, merged);
+    validateMcpServerTemplate(serverName, merged, name);
     const command = expandMcpTokens(merged.command, tokens);
     if (!path.isAbsolute(command)) {
       fail('EXTENSION_MCP_UNAVAILABLE', `mcp_servers.${serverName}.command must resolve to an absolute path: ${command}`);

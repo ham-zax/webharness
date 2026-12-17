@@ -83,22 +83,14 @@ if [ "${PERSONAL_BOOTSTRAP_SKIP_INSTALL:-0}" != "1" ]; then
   echo "== installing pinned Personal Workstation provider dependencies =="
   npm --prefix "$ROOT/providers/pi-dev" ci --omit=dev
   npm --prefix "$ROOT/providers/terminal" ci --omit=dev
-  npm --prefix "$ROOT/providers/browser" ci --omit=dev
-  npm --prefix "$ROOT/providers/browser-fast" ci --omit=dev
   npm --prefix "$ROOT/providers/local-tools" ci --omit=dev
   npm --prefix "$ROOT/providers/skill-library" ci --omit=dev
   if [ -f "$ROOT/providers/websession-adapter/package.json" ]; then
     npm --prefix "$ROOT/providers/websession-adapter" ci --omit=dev
   fi
-
-  echo "== installing pinned Personal Workstation native runtimes =="
-  "$ROOT/scripts/setup-cloakbrowser.sh"
 else
   echo "== skipping toolbox/provider installation by PERSONAL_BOOTSTRAP_SKIP_INSTALL =="
 fi
-
-echo "== converging Personal Workstation browser-fast policy =="
-HOME="$USER_HOME" node "$ROOT/scripts/setup-browser-fast-config.mjs"
 
 POLICY_DIR="$USER_HOME/.config/mcp-dev-bridge"
 POLICY_FILE="$POLICY_DIR/connector-policy.yaml"
@@ -139,8 +131,6 @@ install_user_bin_link() {
   echo "installed $name: $link -> $target"
 }
 install_user_bin_link wsl-term "$ROOT/bin/wsl-term"
-install_user_bin_link wh-browser "$ROOT/scripts/wh-browser.cjs"
-install_user_bin_link agent-browser "$ROOT/providers/browser-fast/agent-browser-cli.mjs"
 case ":$PATH:" in
   *":$USER_BIN_DIR:"*) echo "user bin is already on PATH: $USER_BIN_DIR" ;;
   *) echo "CLIs will be available from the standard user-local bin in future login shells: $USER_BIN_DIR" ;;
@@ -233,7 +223,6 @@ WebHarness Personal Workstation startup is installed and active.
 - WSL does not get launched by Windows through this script.
 - Once this WSL user manager starts, the enabled harness services start automatically.
 - wsl-term: $USER_BIN_DIR/wsl-term
-- wh-browser: $USER_BIN_DIR/wh-browser
-- agent-browser: $USER_BIN_DIR/agent-browser
+- Optional browser providers: install WH Browser, then run bin/webharness extension enable wh-browser.
 - ChatGPT still requires the configured MCP URL/OAuth connection and a client refresh when schemas change.
 EOF

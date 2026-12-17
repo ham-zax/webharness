@@ -196,7 +196,7 @@ async function parseLocalServersConfig(text) {
   return normalized;
 }
 
-async function readEnabledExtensionLocalState(home) {
+async function readEnabledExtensionLocalState(home, isPersonal) {
   const enabledDir = path.join(home, '.config', 'mcp-dev-bridge', 'extensions', 'enabled');
   const emptyHints = { version: 1, tool_descriptions: {}, exploration_nudges: [] };
   let entries;
@@ -211,6 +211,8 @@ async function readEnabledExtensionLocalState(home) {
   const explorationNudges = [];
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+    // The workstation extension must never publish desktop browsers on a server.
+    if (!isPersonal && entry.name === 'wh-browser.json') continue;
     const filePath = path.join(enabledDir, entry.name);
     const rawText = await readOwnedRegularTextFile(filePath, `enabled extension ${entry.name}`, LOCAL_SERVERS_MAX_BYTES);
     let state;
@@ -379,7 +381,7 @@ export async function renderConfig(options) {
       }
     }
     const localServersFile = String(deployment.MCP_LOCAL_SERVERS_FILE ?? '').trim() || null;
-    const { mcpServers: extensionLocalServers, connectorHints } = await readEnabledExtensionLocalState(home);
+    const { mcpServers: extensionLocalServers, connectorHints } = await readEnabledExtensionLocalState(home, isPersonal);
     extensionConnectorHints = connectorHints;
     if (localServersFile) {
       const fileServers = await parseLocalServersConfig(
@@ -552,20 +554,20 @@ export async function renderConfig(options) {
       return mirrored;
     };
     localRendered.mcpServers.dev = mirrorFallbackServer(rendered.mcpServers.dev);
-    if (isPersonal) {
-      for (const key of OWNER_BROWSER_ENV_KEYS) {
-        if (ownerEnv[key] === undefined) continue;
-        localRendered.mcpServers['browser-devtools'].env[key] = ownerEnv[key];
-      }
-      for (const key of OWNER_BROWSER_FAST_ENV_KEYS) {
-        if (ownerEnv[key] === undefined) continue;
-        localRendered.mcpServers['browser-fast'].env[key] = ownerEnv[key];
-      }
-    }
     for (const [name, server] of Object.entries(localOwnerServers)) {
       if (['code', 'codedb'].includes(name)) throw new Error(`MCP_LOCAL_SERVERS_FILE server name is reserved after CodeDB removal: ${name}`);
       if (Object.hasOwn(localRendered.mcpServers, name)) {
         throw new Error(`MCP_LOCAL_SERVERS_FILE cannot replace built-in Local server: ${name}`);
+      }
+      if (isPersonal && ['browser-devtools', 'browser-fast'].includes(name)) {
+        server.env = {
+          XDG_RUNTIME_DIR: runtimeDir, WAYLAND_DISPLAY: 'wayland-0', DISPLAY: ':0',
+          PULSE_SERVER: 'unix:/mnt/wslg/PulseServer', ...server.env,
+        };
+        const keys = name === 'browser-fast' ? OWNER_BROWSER_FAST_ENV_KEYS : OWNER_BROWSER_ENV_KEYS;
+        for (const key of keys) {
+          if (ownerEnv[key] !== undefined) server.env[key] = ownerEnv[key];
+        }
       }
       localRendered.mcpServers[name] = server;
     }

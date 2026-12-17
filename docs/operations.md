@@ -102,19 +102,44 @@ External MCP connectors (not `User-Agent: websession-adapter/*`) are shaped per 
 - Changes hot-reload on the next `initialize` or `tools/list`; transient read/parse errors retain the last-good policy and log `connector_policy_parse_warning`.
 - `clients:` rules run top-to-bottom (first match wins); multiple keys inside `match:` use AND semantics; unknown match keys fail closed. `query_client` is exact case-insensitive (`?client=<value>`); `user_agent` and `client_info` are case-insensitive regexes (substring fallback).
 - Default policy keeps direct read + write tools with honest annotations for ChatGPT/Claude. The starter template matches Gemini automatically via `user_agent: "^Google$"` (with `?client=gemini` as backup), hiding outer write tools and applying `compat_annotations: true` to `local_fallback_dispatch` only for Gemini.
-- Optional `rpc_budget_seconds` (`10..300`) sets a per-client RPC budget forwarded from `wake-proxy` via `x-webharness-rpc-budget-ms` and propagated by patched 1MCP into `_meta["webharness/rpc-budget-ms"]` for Local and Dev: `exec`/`bash` soft-promote to background `jobs/<id>.{log,exit}` after `budget - 3s` (keeping a hard kill cap), `browser-daily/execute` clamps `timeoutMs` to `budget - 3s`, `wait` clamps `hold_seconds` to `budget - 5s`, and sequential `fallback_dispatch` batches defer remaining steps before exhausting the budget.
+- Optional `rpc_budget_seconds` (`10..300`) sets a per-client RPC budget forwarded from `wake-proxy` via `x-webharness-rpc-budget-ms` and propagated by patched 1MCP into `_meta["webharness/rpc-budget-ms"]` for Local and Dev: `exec`/`bash` soft-promote to background `jobs/<id>.{log,exit}` after `budget - 3s` (keeping a hard kill cap), `browser-daily/execute` clamps `timeoutMs` and `browser-fast/watch` clamps `timeout_ms` to the remaining budget minus 3 seconds, `wait` clamps `hold_seconds` to `budget - 5s`, and sequential `fallback_dispatch` batches defer remaining steps before exhausting the budget.
 - Set `log_client_identifiers: true` to log exact client headers (`connector_client_identified`) in wake-proxy logs; `http_completed` records include `matched_rule` and `rpc_budget_seconds`, and `webharness doctor` flags mid-flight client disconnects near the configured budget.
 
 **Optional Gemini Web userscript:** `scripts/gemini-auto-continue.user.js` (Tampermonkey/Violentmonkey) automates checkpoints and confirmation cards. As of `v1.3.0`, both `armed` and `autoAllow` (no allowlist) start ON on page load unless disarmed in the widget—install only where unattended approval is intended.
 
-## Browsers & standalone CLI (`wh-browser`)
+## WH Browser
 
 - **Default target:** Omitted `browser_target` resolves to `windows` on WSL and `linux` elsewhere (override per server via `MCP_BROWSER_DEFAULT_TARGET` in `MCP_OWNER_ENV_FILE` or `MCP_LOCAL_SERVERS_FILE`, not `.env`).
 - **Windows:** Profileless calls share `%LOCALAPPDATA%\mcp-dev-bridge\chrome-profile` across `browser-fast` (Agent Browser `0.45.0`) and `browser-devtools` on an ephemeral loopback `DevToolsActivePort`. Named `browser_profile=<name>` calls isolate under `chrome-profiles\<name>`. Everyday Chrome is never attached or copied.
-- **Linux/WSLg:** `~/.config/mcp-dev-bridge/browser-fast.json` sets the default backend/profile (starter template uses CloakBrowser `x-main`, customizable per host). Override per call with `browser_backend="cloakbrowser"|"chrome"` (supplying `browser_profile` on Linux requires explicit `browser_backend`). Managed CloakBrowser coalesces startup per profile, reuses blank tabs idle for 10m, and runs different tabs concurrently while serializing same-tab work.
+- **Linux/WSLg:** `~/.config/mcp-dev-bridge/browser-fast.json` sets the default backend/profile (starter template uses CloakBrowser `x-main`, customizable per host). Override per call with `browser_backend="cloakbrowser"|"chrome"` (supplying `browser_profile` on Linux requires explicit `browser_backend`). Managed CloakBrowser coalesces startup per profile, reuses blank tabs idle for 10m, and serializes writes on the same tab. Fast watches and health probes can run alongside those writes.
 - **Everyday browser (optional):** `browser-daily` proxies to `browse mcp` (`opencode.ai/browse`) only if you install and pair `browse`.
-- **Standalone CLI:** Symlink `scripts/wh-browser.cjs` to `~/.local/bin/wh-browser` to drive `browser-fast`/`browser-devtools` directly from local shells without the MCP bridge (`wh-browser profile list`, `wh-browser profile add <name>`, `wh-browser proxy set <name> <url>`, `wh-browser open <name> <url>`).
-- **Raw `agent-browser` drop-in:** Symlink `providers/browser-fast/agent-browser-cli.mjs` to `~/.local/bin/agent-browser` to auto-close orphan blank pages on pinned `--cdp` sessions.
+
+Install WH Browser from its own checkout with Node.js 24 or newer. When migrating, finish browser work and run the old `wh-browser all stop` before changing links. Stopping Fast closes its managed browser sessions.
+
+```bash
+cd ~/repo/wh-browser
+npm --prefix providers/browser-fast ci --ignore-scripts
+npm --prefix providers/browser ci --ignore-scripts
+scripts/install.sh
+cd ~/repo/webharness
+bin/webharness extension enable wh-browser
+```
+
+The installer provides `~/.local/bin/wh-browser` and `~/.local/bin/agent-browser` and preserves existing profiles. Check the CLI with `wh-browser fast tools`. Direct MCP clients use the absolute launcher path with arguments `mcp fast`, `mcp devtools`, or `mcp daily`. Reload client sessions after changing their launch commands. Run `bin/webharness extension disable wh-browser` to remove these providers from WebHarness while retaining the CLI.
+
+### Browser waits across connector deadlines
+
+For a short wait use `browser-fast/watch` on an existing tab. With a 25-second RPC budget, a 60-second request is capped at 22 seconds. Both the text and structured result include `budget_capped: true` and `effective_timeout_ms: 22000` when shortened. Check `matched` and `timed_out` for the outcome. Cancelling the MCP request releases that observer and leaves the tab open.
+
+For longer waits, clients with Dev access can run the CLI on the browser host with the same user, `XDG_RUNTIME_DIR`, target and profile. Check `pueue group` first. An operator can provision a dedicated group once with `pueue group add -p 16 watch`. Keep parked watches out of `light` so they cannot occupy its four slots.
+
+```bash
+pueue add -g watch --escape --print-task-id -- \
+  "$HOME/.local/bin/wh-browser" fast watch \
+  '{"tab":"TAB_ID","selector":"[data-state=complete]","extract_attr":"data-state","timeout_ms":300000}'
+```
+
+Replace `TAB_ID` and supply any profile selectors from the original observation. Use the returned task ID with `dev/wait` and `pueue_task` or, on push-enabled connectors, `dev/push_watch`. Read the watch JSON from the task log. Task completion alone does not prove a match. Cancelling a notification leaves the queued task running. If the group or daemon is unavailable, use a detached Dev job and the exit-file wait below. Local-only clients can use bounded inline watches.
 
 ## Terminal frontend & file leases
 

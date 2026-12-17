@@ -181,8 +181,14 @@ if (JSON.stringify(keys(outer)) !== JSON.stringify(expectedOuter)) process.exit(
 if (profile === 'personal') {
   const inner = JSON.parse(fs.readFileSync(innerFile, 'utf8'));
   const innerKeys = keys(inner);
-  for (const required of ['browser-devtools', 'browser-fast', 'terminal', 'host', 'dev', 'skill-library']) {
+  for (const required of ['terminal', 'host', 'dev', 'skill-library']) {
     if (!innerKeys.includes(required)) process.exit(1);
+  }
+  const browsers = ['browser-fast', 'browser-devtools', 'browser-daily'];
+  for (const name of browsers) {
+    if (!innerKeys.includes(name)) continue;
+    const provider = inner.mcpServers[name];
+    if (!provider || !fs.existsSync(provider.command) || provider.args?.join(' ') !== 'mcp ' + name.slice(8)) process.exit(1);
   }
   if (inner.mcpServers.code || inner.mcpServers.codedb) process.exit(1);
   if (outer.mcpServers.local?.env?.MCP_LOCAL_FALLBACK_ONLY_SERVERS !== 'dev') process.exit(1);

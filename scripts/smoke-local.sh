@@ -109,7 +109,7 @@ if (local) {
   const inner = JSON.parse(fs.readFileSync(env.MCP_LOCAL_INNER_CONFIG, 'utf8'));
   const innerNames = Object.keys(inner.mcpServers ?? {}).sort();
   const requiredInner = profile === 'personal'
-    ? ['browser-devtools', 'browser-fast', 'terminal', 'host', 'dev', 'skill-library']
+    ? ['terminal', 'host', 'dev', 'skill-library']
     : ['terminal', 'dev', 'skill-library'];
   for (const required of requiredInner) {
     if (!innerNames.includes(required)) throw new Error(`Local inner provider set is missing required server: ${required}`);
@@ -136,30 +136,22 @@ if (local) {
     const expectedHostServer = path.join(repoRoot, 'providers', 'pi-dev', 'host-server.mjs');
     if (JSON.stringify(host.args ?? []) !== JSON.stringify([expectedHostServer])) throw new Error('unexpected inner Host provider server path');
     if (host.tags !== undefined) throw new Error('inner Host provider must not carry an outer OAuth tag');
-    const browser = inner.mcpServers['browser-devtools'];
-    if (browser.command !== 'node') throw new Error('inner Browser facade must run with node');
-    const expectedBrowserServer = path.join(repoRoot, 'providers', 'browser', 'server.mjs');
-    if (JSON.stringify(browser.args ?? []) !== JSON.stringify([expectedBrowserServer])) throw new Error('unexpected inner Browser facade server path');
-    const browserEnv = browser.env ?? {};
-    if (!path.isAbsolute(browserEnv.XDG_RUNTIME_DIR ?? '')) throw new Error('Browser XDG_RUNTIME_DIR must be absolute');
-    if (browserEnv.WAYLAND_DISPLAY !== 'wayland-0' || browserEnv.DISPLAY !== ':0' || browserEnv.PULSE_SERVER !== 'unix:/mnt/wslg/PulseServer') throw new Error('unexpected Browser WSLg environment');
-    if (browser.tags !== undefined) throw new Error('inner Browser provider must not carry an outer OAuth tag');
-    const browserPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'providers', 'browser', 'package.json'), 'utf8'));
-    if (browserPkg.dependencies?.['@modelcontextprotocol/client'] !== '2.4.0' || browserPkg.dependencies?.['@modelcontextprotocol/server'] !== '2.4.0') throw new Error('unexpected Browser MCP SDK pin');
-    if (browserPkg.dependencies?.zod !== '4.4.3') throw new Error('unexpected Browser zod pin');
-
-    const fast = inner.mcpServers['browser-fast'];
-    if (fast.command !== 'node') throw new Error('inner Browser Fast provider must run with node');
-    const expectedFastServer = path.join(repoRoot, 'providers', 'browser-fast', 'server.mjs');
-    if (JSON.stringify(fast.args ?? []) !== JSON.stringify([expectedFastServer])) throw new Error('unexpected inner Browser Fast server path');
-    const fastEnv = fast.env ?? {};
-    if (!path.isAbsolute(fastEnv.XDG_RUNTIME_DIR ?? '')) throw new Error('Browser Fast XDG_RUNTIME_DIR must be absolute');
-    if (fastEnv.WAYLAND_DISPLAY !== 'wayland-0' || fastEnv.DISPLAY !== ':0' || fastEnv.PULSE_SERVER !== 'unix:/mnt/wslg/PulseServer') throw new Error('unexpected Browser Fast WSLg environment');
-    if (fast.tags !== undefined) throw new Error('inner Browser Fast provider must not carry an outer OAuth tag');
-    const fastPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, 'providers', 'browser-fast', 'package.json'), 'utf8'));
-    if (fastPkg.dependencies?.['@modelcontextprotocol/client'] !== '2.4.0' || fastPkg.dependencies?.['@modelcontextprotocol/server'] !== '2.4.0') throw new Error('unexpected Browser Fast MCP SDK pin');
-    if (fastPkg.dependencies?.['agent-browser'] !== '0.45.0') throw new Error('unexpected Browser Fast Agent Browser pin');
-    if (fastPkg.dependencies?.zod !== '4.4.3') throw new Error('unexpected Browser Fast zod pin');
+    const browsers = ['browser-devtools', 'browser-fast', 'browser-daily'];
+    for (const name of browsers) {
+      if (!innerNames.includes(name)) continue;
+      const provider = inner.mcpServers[name];
+      if (provider?.protocolVersion !== '2026-07-28' || provider.tags !== undefined ||
+          !path.isAbsolute(provider.command) || !fs.existsSync(provider.command) ||
+          JSON.stringify(provider.args) !== JSON.stringify(['mcp', name.slice(8)])) {
+        throw new Error('invalid WH Browser extension provider: ' + name);
+      }
+      if (name === 'browser-daily') continue;
+      const gui = provider.env ?? {};
+      if (!path.isAbsolute(gui.XDG_RUNTIME_DIR ?? '') || gui.WAYLAND_DISPLAY !== 'wayland-0' ||
+          gui.DISPLAY !== ':0' || gui.PULSE_SERVER !== 'unix:/mnt/wslg/PulseServer') {
+        throw new Error('unexpected WSLg environment: ' + name);
+      }
+    }
   }
 }
 if (dev) {

@@ -40,8 +40,7 @@ test_public_structure() {
   [ -f "$ROOT/providers/local-tools/broker.mjs" ] && \
   [ -f "$ROOT/providers/local-tools/stdio-pool.mjs" ] && \
   [ -f "$ROOT/providers/local-tools/logger.mjs" ] && \
-  [ -f "$ROOT/providers/browser/server.mjs" ] && \
-  [ -f "$ROOT/providers/browser-fast/server.mjs" ] && \
+  [ -f "$ROOT/extensions/wh-browser/extension.json" ] && \
   [ -f "$ROOT/scripts/render-config.mjs" ] && \
   [ -f "$ROOT/scripts/bootstrap-personal.sh" ] && \
   [ -f "$ROOT/scripts/manage-extension.mjs" ] && \
@@ -85,8 +84,7 @@ test_public_classifier_matches_reference_boundary() {
     scripts/install-terminal-broker-user.sh \
     systemd/wsl-agent-tmux.service.in \
     systemd/wsl-agent-terminal-broker.service.in \
-    providers/browser/example \
-    providers/browser-fast/example \
+    extensions/wh-browser/extension.json \
     providers/local-tools/example \
     providers/skill-library/example \
     skill-library/README.md \
@@ -164,10 +162,8 @@ const keys = cfg => Object.keys(cfg.mcpServers ?? {}).sort();
 if (JSON.stringify(keys(restricted)) !== JSON.stringify(['dev'])) process.exit(1);
 if (JSON.stringify(keys(trusted)) !== JSON.stringify(['dev'])) process.exit(1);
 if (JSON.stringify(keys(personal)) !== JSON.stringify(['dev', 'local'])) process.exit(1);
-if (JSON.stringify(keys(local)) !== JSON.stringify(['browser-daily', 'browser-devtools', 'browser-fast', 'dev', 'host', 'skill-library', 'terminal'])) process.exit(1);
+if (JSON.stringify(keys(local)) !== JSON.stringify(['dev', 'host', 'skill-library', 'terminal'])) process.exit(1);
 if (!local.mcpServers['skill-library'].args.includes(root + '/providers/skill-library/server.mjs')) process.exit(1);
-if (!local.mcpServers['browser-devtools'].args.includes(root + '/providers/browser/server.mjs')) process.exit(1);
-if (!local.mcpServers['browser-fast'].args.includes(root + '/providers/browser-fast/server.mjs')) process.exit(1);
 if (!local.mcpServers.terminal.args.includes(root + '/providers/terminal/mcp-server.mjs')) process.exit(1);
 if (!local.mcpServers.host.args.includes(root + '/providers/pi-dev/host-server.mjs')) process.exit(1);
 if (personal.mcpServers.local.env.MCP_LOCAL_FALLBACK_ONLY_SERVERS !== 'dev') process.exit(1);
@@ -301,7 +297,7 @@ run_test 'publication directory structure exists' test_public_structure
 run_test 'setup requires explicit trust profile' test_explicit_profile_contract
 run_test 'trusted-dev is unrestricted while restricted is not' test_profiles_are_distinct
 run_test 'public classifier matches the reference distribution boundary' test_public_classifier_matches_reference_boundary
-run_test 'renderer generates all reference profiles and Local browser composition' test_renderer_generates_reference_profiles
+run_test 'renderer generates all reference profiles without optional browser providers' test_renderer_generates_reference_profiles
 run_test 'renderer check mode validates without writing state' test_render_check_is_non_mutating
 run_test 'setup and smoke preserve pinned Pi deployment contract' test_pi_install_and_smoke_contract
 run_test '.env remains ignored' test_env_is_ignored

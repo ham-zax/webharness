@@ -41,6 +41,9 @@ MCP_ONE_MCP_LOG_MAX_SIZE_BYTES=1048576
 MCP_ONE_MCP_LOG_MAX_FILES=3
 ENV
   mkdir -p "$tmp/runtime" "$tmp/home"
+  mkdir -p "$tmp/home/.local/bin"
+  ln -s "$(command -v node)" "$tmp/home/.local/bin/wh-browser"
+  HOME="$tmp/home" "$ROOT/bin/extension" enable wh-browser >/dev/null || { rm -rf "$tmp"; return 1; }
   for profile in restricted trusted-dev personal server; do
     env -u MCP_DEV_READ_DEFAULT_LINES -u MCP_DEV_MAX_SPOOL_BYTES -u MCP_DEV_SPOOL_TTL_SECONDS -u MCP_DEV_SPOOL_MAX_TOTAL_BYTES -u MCP_TERMINAL_FRONTEND \
       HOME="$tmp/home" XDG_RUNTIME_DIR="$tmp/runtime" node "$ROOT/scripts/render-config.mjs" \
@@ -115,15 +118,17 @@ if (personal.mcpServers.dev.env.MCP_DEV_WORKER_IDLE_MS !== '1800000') process.ex
 if (personalLocal.mcpServers.dev.env.MCP_DEV_WORKER_IDLE_MS !== '1800000') process.exit(1);
 if (personal.mcpServers.local.env.MCP_LOCAL_FALLBACK_ONLY_SERVERS !== 'dev') process.exit(1);
 if (JSON.stringify(personal.mcpServers.local.tags) !== JSON.stringify(['local'])) process.exit(1);
-if (personalLocal.mcpServers['browser-devtools'].command !== 'node') process.exit(1);
-if (!personalLocal.mcpServers['browser-devtools'].args.includes(root + '/providers/browser/server.mjs')) process.exit(1);
+for (const tier of ['fast', 'devtools', 'daily']) {
+  const entry = personalLocal.mcpServers['browser-' + tier];
+  if (entry.command !== personalHome + '/.local/bin/wh-browser') process.exit(1);
+  if (JSON.stringify(entry.args) !== JSON.stringify(['mcp', tier])) process.exit(1);
+  if (entry.env.WH_BROWSER_NODE !== process.execPath || entry.env.HOME !== personalHome) process.exit(1);
+}
 if (personalLocal.mcpServers['browser-devtools'].env.XDG_RUNTIME_DIR !== runtimeDir) process.exit(1);
 if (personalLocal.mcpServers['browser-devtools'].env.WAYLAND_DISPLAY !== 'wayland-0') process.exit(1);
 if (personalLocal.mcpServers['browser-devtools'].env.DISPLAY !== ':0') process.exit(1);
 if (personalLocal.mcpServers['browser-devtools'].env.PULSE_SERVER !== 'unix:/mnt/wslg/PulseServer') process.exit(1);
 if (personalLocal.mcpServers['browser-devtools'].tags !== undefined) process.exit(1);
-if (personalLocal.mcpServers['browser-fast'].command !== 'node') process.exit(1);
-if (!personalLocal.mcpServers['browser-fast'].args.includes(root + '/providers/browser-fast/server.mjs')) process.exit(1);
 if (personalLocal.mcpServers['browser-fast'].env.XDG_RUNTIME_DIR !== runtimeDir) process.exit(1);
 if (personalLocal.mcpServers['browser-fast'].env.WAYLAND_DISPLAY !== 'wayland-0') process.exit(1);
 if (personalLocal.mcpServers['browser-fast'].env.DISPLAY !== ':0') process.exit(1);
@@ -553,6 +558,9 @@ AGENT_BROWSER_PROFILE=Default
 AGENT_BROWSER_EXECUTABLE_PATH=$tmp/home/fake-chrome
 MCP_BROWSER_DEFAULT_TARGET=linux
 EOF
+  mkdir -p "$tmp/home/.local/bin"
+  ln -s "$(command -v node)" "$tmp/home/.local/bin/wh-browser"
+  HOME="$tmp/home" "$ROOT/bin/extension" enable wh-browser >/dev/null || { rm -rf "$tmp"; return 1; }
   chmod 0600 "$tmp/home/context.md" "$tmp/home/gui.env"
   cat > "$tmp/deployment.env" <<EOF
 MCP_PUBLIC_URL=https://mcp.example.test
@@ -665,8 +673,7 @@ test_personal_runtime_files_have_no_machine_home() {
     "$ROOT/providers/local-tools/broker.mjs" \
     "$ROOT/providers/local-tools/stdio-pool.mjs" \
     "$ROOT/providers/local-tools/logger.mjs" \
-    "$ROOT/providers/browser/server.mjs" \
-    "$ROOT/providers/browser-fast/server.mjs" \
+    "$ROOT/extensions/wh-browser/extension.json" \
     "$ROOT/config/templates/mcp-local.json" >/dev/null
 }
 

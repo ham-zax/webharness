@@ -12,45 +12,6 @@
         "MCP_SKILL_JEV_ENV_FILE": "__SKILL_JEV_ENV_FILE__"
       }
     },
-    "browser-devtools": {
-      "type": "stdio",
-      "command": "node",
-      "protocolVersion": "2026-07-28",
-      "args": [
-        "__REPO_ROOT__/providers/browser/server.mjs"
-      ],
-      "requestTimeout": 180000,
-      "env": {
-        "XDG_RUNTIME_DIR": "__RUNTIME_DIR__",
-        "WAYLAND_DISPLAY": "wayland-0",
-        "DISPLAY": ":0",
-        "PULSE_SERVER": "unix:/mnt/wslg/PulseServer"
-      }
-    },
-    "browser-fast": {
-      "type": "stdio",
-      "command": "node",
-      "protocolVersion": "2026-07-28",
-      "args": [
-        "__REPO_ROOT__/providers/browser-fast/server.mjs"
-      ],
-      "requestTimeout": 180000,
-      "env": {
-        "XDG_RUNTIME_DIR": "__RUNTIME_DIR__",
-        "WAYLAND_DISPLAY": "wayland-0",
-        "DISPLAY": ":0",
-        "PULSE_SERVER": "unix:/mnt/wslg/PulseServer"
-      }
-    },
-    "browser-daily": {
-      "type": "stdio",
-      "command": "node",
-      "protocolVersion": "2026-07-28",
-      "args": [
-        "__REPO_ROOT__/providers/browser-daily/server.mjs"
-      ],
-      "requestTimeout": 180000
-    },
     "terminal": {
       "type": "stdio",
       "command": "node",

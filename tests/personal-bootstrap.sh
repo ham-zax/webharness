@@ -3,8 +3,6 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BOOTSTRAP="$ROOT/scripts/bootstrap-personal.sh"
-BROWSER_CONFIG_SETUP="$ROOT/scripts/setup-browser-fast-config.mjs"
-BROWSER_CONFIG_TEMPLATE="$ROOT/config/browser-fast.example.json"
 ORIGINAL_PATH="$PATH"
 FAILURES=0
 TESTS=0
@@ -138,14 +136,12 @@ test_prepare_without_startup_consent() {
   [ "$rc" -eq 0 ] || { printf '%s\n' "$output" >&2; return 1; }
 
   [ -f "$state/1mcp/mcp.json" ] || return 1
-  cmp -s "$BROWSER_CONFIG_TEMPLATE" "$home/.config/mcp-dev-bridge/browser-fast.json" || return 1
+  [ ! -e "$home/.config/mcp-dev-bridge/browser-fast.json" ] || return 1
   cmp -s "$ROOT/config/connector-policy.example.yaml" "$home/.config/mcp-dev-bridge/connector-policy.yaml" || return 1
   [ -L "$home/.local/bin/wsl-term" ] || return 1
   [ "$(readlink "$home/.local/bin/wsl-term")" = "$ROOT/bin/wsl-term" ] || return 1
-  [ -L "$home/.local/bin/wh-browser" ] || return 1
-  [ "$(readlink "$home/.local/bin/wh-browser")" = "$ROOT/scripts/wh-browser.cjs" ] || return 1
-  [ -L "$home/.local/bin/agent-browser" ] || return 1
-  [ "$(readlink "$home/.local/bin/agent-browser")" = "$ROOT/providers/browser-fast/agent-browser-cli.mjs" ] || return 1
+  [ ! -L "$home/.local/bin/wh-browser" ] || return 1
+  [ ! -L "$home/.local/bin/agent-browser" ] || return 1
   [ ! -e "$systemd_dir/mcp-dev-bridge.service" ] || return 1
   [ ! -e "$systemd_dir/wsl-agent-tmux.service" ] || return 1
   [ ! -e "$systemd_dir/wsl-agent-terminal-broker.service" ] || return 1
@@ -213,39 +209,8 @@ EOF
   grep -Fxq -- '--user enable --now wsl-agent-tmux.service wsl-agent-terminal-broker.service mcp-dev-bridge.service' "$home/systemctl.log" || return 1
 }
 
-test_browser_config_install_is_conservative_and_lock_free() {
-  local root="$TMP/browser-config" installed_home="$TMP/browser-config/installed-home"
-  local external_home="$TMP/browser-config/external-home" concurrent_home="$TMP/browser-config/concurrent-home"
-  local installed="$installed_home/.config/mcp-dev-bridge/browser-fast.json"
-  local external="$external_home/.config/mcp-dev-bridge/browser-fast.json"
-  local concurrent="$concurrent_home/.config/mcp-dev-bridge/browser-fast.json"
-  local pid1 pid2 rc1 rc2 leftovers
-  mkdir -p "$root" "$(dirname "$installed")" "$(dirname "$external")" "$(dirname "$concurrent")"
-
-  HOME="$installed_home" node "$BROWSER_CONFIG_SETUP" >/dev/null || return 1
-  cmp -s "$BROWSER_CONFIG_TEMPLATE" "$installed" || return 1
-
-  printf '%s\n' '{"version":1,"linux":{"browser":"cloakbrowser","cdpPort":43123}}' > "$external"
-  cp "$external" "$root/external-before.json"
-  HOME="$external_home" node "$BROWSER_CONFIG_SETUP" >/dev/null || return 1
-  cmp -s "$root/external-before.json" "$external" || return 1
-
-  HOME="$concurrent_home" node "$BROWSER_CONFIG_SETUP" >"$root/concurrent-1.log" 2>&1 &
-  pid1=$!
-  HOME="$concurrent_home" node "$BROWSER_CONFIG_SETUP" >"$root/concurrent-2.log" 2>&1 &
-  pid2=$!
-  wait "$pid1"; rc1=$?
-  wait "$pid2"; rc2=$?
-  [ "$rc1" -eq 0 ] || { cat "$root/concurrent-1.log" >&2; return 1; }
-  [ "$rc2" -eq 0 ] || { cat "$root/concurrent-2.log" >&2; return 1; }
-  cmp -s "$BROWSER_CONFIG_TEMPLATE" "$concurrent" || return 1
-  leftovers="$(find "$(dirname "$concurrent")" -maxdepth 1 -type f -name '.browser-fast.json.tmp.*' -print -quit)"
-  [ -z "$leftovers" ] || return 1
-}
-
 run_test 'personal bootstrap prepares state and wsl-term without installing startup services' test_prepare_without_startup_consent
 run_test 'personal bootstrap explicit startup consent installs and converges user services' test_startup_consent_installs_and_converges
-run_test 'browser-fast install preserves external V1 config and concurrent agents converge without locks' test_browser_config_install_is_conservative_and_lock_free
 
 printf '\n%d tests, %d failures\n' "$TESTS" "$FAILURES"
 [ "$FAILURES" -eq 0 ]
