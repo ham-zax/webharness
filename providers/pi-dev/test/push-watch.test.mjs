@@ -11,6 +11,7 @@ import {
   renderPushWatchText,
   resolvePushHostId,
 } from '../push-watch.mjs';
+import { pueueAttemptForTask, pueueAttemptKey } from '../pueue-identity.mjs';
 
 test('resolvePushHostId resolves explicit ID, profile, and architecture', () => {
   assert.equal(resolvePushHostId({ MCP_PUSH_HOST_ID: 'ARM', MCP_BRIDGE_PROFILE: 'personal' }, 'x64'), 'arm');
@@ -45,7 +46,7 @@ test('createPushWatchSnapshot persists short watch IDs for Pueue + Claive and de
           created_at: '2026-12-01T11:31:04.912244199+05:30',
           group: 'default',
           label: 'tests',
-          status: { Running: {} },
+          status: { Running: { enqueued_at: '2026-12-01T11:31:05.000000071+05:30' } },
         },
       },
     };
@@ -138,8 +139,8 @@ test('createPushWatchSnapshot skips writing watch file when already terminal and
       id: 'w-abc124',
       host: 'wsl',
       pueue: [
-        { id: 1, createdAt: '2026-12-01T10:00:00.000+00:00', label: 'a' },
-        { id: 2, createdAt: '2026-12-01T10:00:00.000+00:00', label: 'b' },
+        { id: 1, createdAt: '2026-12-01T10:00:00.000+00:00', label: 'a', runIdentity: { kind: 'start', timestamp: '2026-12-01T10:00:00.000+00:00' } },
+        { id: 2, createdAt: '2026-12-01T10:00:00.000+00:00', label: 'b', runIdentity: { kind: 'start', timestamp: '2026-12-01T10:00:00.000+00:00' } },
       ],
       claive: [],
     }, {
@@ -149,6 +150,7 @@ test('createPushWatchSnapshot skips writing watch file when already terminal and
       claiveStateDir: claiveDir,
     });
     assert.equal(replacedEval.all_ready, true);
+    assert.equal(replacedEval.reason, 'outcome_unavailable');
     assert.equal(replacedEval.pueue[0].state, 'outcome_unavailable');
     assert.equal(replacedEval.pueue[0].reason, 'missing');
     assert.equal(replacedEval.pueue[1].state, 'outcome_unavailable');
@@ -156,4 +158,44 @@ test('createPushWatchSnapshot skips writing watch file when already terminal and
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('completion evidence is about the watched attempt, not an in-place restart', async () => {
+  const first = '2026-12-01T12:00:00.000000001Z';
+  const next = '2026-12-01T12:00:00.000000002Z';
+  const task = {
+    id: 17, label: 'tests', created_at: '2026-12-01T11:59:00Z',
+    status: { Running: { enqueued_at: first } },
+  };
+  const record = { id: 'w-race42', host: 'wsl', pueue: [pueueAttemptForTask(17, task)], claive: [] };
+  const evaluate = (live, recentPueueCompletions) => evaluateWatchRecord(record, {
+    livePueueTasks: { '17': live },
+    recentPueueCompletions,
+  });
+  const locked = evaluate({ ...task, status: { Locked: { previous_status: task.status } } });
+  assert.equal(locked.reason, 'pending');
+  assert.equal(locked.pueue[0].state, 'running');
+
+  const replacement = { ...task, status: { Done: { enqueued_at: next, result: 'Success' } } };
+  const unmatched = evaluate(replacement, new Map([
+    [pueueAttemptKey(pueueAttemptForTask(17, replacement)), { label: 'tests', state: 'done', result: 'Success' }],
+  ]));
+  assert.equal(unmatched.reason, 'outcome_unavailable');
+  assert.equal(unmatched.pueue[0].result, 'OutcomeUnavailable');
+  assert.equal(unmatched.pueue[0].exit_code, null);
+  const cached = evaluate(replacement, new Map([
+    [pueueAttemptKey(record.pueue[0]), { label: 'tests', state: 'done', result: 'Failed(7)', exit_code: 7 }],
+  ]));
+  assert.equal(cached.pueue[0].exit_code, 7);
+  assert.equal(cached.pueue[0].from_cache, true);
+
+  const { runIdentity, ...legacy } = record.pueue[0];
+  const legacyResult = evaluateWatchRecord({ ...record, pueue: [legacy] }, { livePueueTasks: { '17': replacement } });
+  assert.equal(legacyResult.pueue[0].reason, 'identity_unavailable');
+  await assert.rejects(
+    createPushWatchSnapshot({ pueue: [17], execFileImpl: async () => ({
+      stdout: JSON.stringify({ tasks: { '17': { ...task, id: 18 } } }),
+    }) }),
+    { code: 'PUEUE_INVALID_TASK' },
+  );
 });

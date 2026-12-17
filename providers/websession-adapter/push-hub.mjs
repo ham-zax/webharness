@@ -12,6 +12,8 @@ import {
   resolvePushWatchDir,
 } from '../pi-dev/push-watch.mjs';
 
+import { pueueAttemptForTask, pueueAttemptKey } from '../pi-dev/pueue-identity.mjs';
+
 const DEFAULT_FALLBACK_INTERVAL_MS = 15_000;
 const DEFAULT_MAX_CACHE_ENTRIES = 256;
 const MAX_WAIT_SECONDS = 25;
@@ -190,10 +192,11 @@ export class PushHub {
   _recordPueueCompletions(tasksMap) {
     if (!tasksMap || typeof tasksMap !== 'object') return;
     for (const [idStr, task] of Object.entries(tasksMap)) {
-      if (!task || typeof task !== 'object' || typeof task.created_at !== 'string') continue;
+      const identity = pueueAttemptForTask(Number(idStr), task);
+      const key = pueueAttemptKey(identity);
+      if (!key || String(identity.id) !== idStr) continue;
       const outcome = parsePueueTaskOutcome(task);
-      if (!outcome.terminal) continue;
-      const key = `${idStr}\x00${task.created_at}`;
+      if (outcome.state !== 'done') continue;
       if (this._recentPueueCompletions.has(key)) this._recentPueueCompletions.delete(key);
       this._recentPueueCompletions.set(key, outcome);
       while (this._recentPueueCompletions.size > this.maxCacheEntries) {

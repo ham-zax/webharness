@@ -5,6 +5,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { matchesPueueAttempt, pueueAttemptForTask, pueueAttemptKey, unwrapPueueStatus } from './pueue-identity.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -107,9 +108,15 @@ export function parsePueueTaskOutcome(task) {
   const group = typeof task?.group === 'string' ? task.group : 'default';
   const label = typeof task?.label === 'string' ? task.label : null;
   const createdAt = typeof task?.created_at === 'string' ? task.created_at : null;
-  const status = task?.status;
-  if (status && typeof status === 'object' && status.Done) {
+  const status = unwrapPueueStatus(task?.status);
+  if (status && typeof status === 'object' && Object.hasOwn(status, 'Done')) {
     const done = status.Done;
+    if (!done || typeof done !== 'object' || formatPueueResult(done.result) === 'Unknown') {
+      return {
+        created_at: createdAt, group, label, terminal: true, state: 'outcome_unavailable',
+        result: 'OutcomeUnavailable', exit_code: null, duration_s: null, reason: 'invalid_terminal_state',
+      };
+    }
     return {
       created_at: createdAt,
       group,
@@ -183,14 +190,8 @@ export function evaluatePueueItems(items, liveTasksMap, { recentCompletions = nu
   const tasksMap = liveTasksMap && typeof liveTasksMap === 'object' ? liveTasksMap : {};
   return (items || []).map((expected) => {
     const live = tasksMap[String(expected.id)];
-    const matchesLive = Boolean(
-      live
-      && typeof live === 'object'
-      && typeof live.created_at === 'string'
-      && live.created_at === expected.createdAt
-      && (live.label ?? null) === expected.label
-    );
-    if (matchesLive) {
+    const identity = pueueAttemptKey(expected);
+    if (identity && expected.terminalSnapshot?.state !== 'done' && matchesPueueAttempt(expected, live)) {
       const outcome = parsePueueTaskOutcome(live);
       return {
         id: expected.id,
@@ -202,11 +203,11 @@ export function evaluatePueueItems(items, liveTasksMap, { recentCompletions = nu
         result: outcome.result,
         exit_code: outcome.exit_code,
         duration_s: outcome.duration_s,
+        ...(outcome.reason ? { reason: outcome.reason } : {}),
       };
     }
-    const cacheKey = `${expected.id}\x00${expected.createdAt}`;
-    const cached = recentCompletions?.get?.(cacheKey);
-    if (cached && (cached.label ?? null) === expected.label) {
+    const cached = identity && (expected.terminalSnapshot ?? recentCompletions?.get?.(identity));
+    if (cached?.state === 'done' && (cached.label ?? null) === expected.label) {
       return {
         id: expected.id,
         created_at: expected.createdAt,
@@ -217,7 +218,7 @@ export function evaluatePueueItems(items, liveTasksMap, { recentCompletions = nu
         result: cached.result,
         exit_code: cached.exit_code ?? null,
         duration_s: cached.duration_s ?? null,
-        from_cache: true,
+        ...(expected.terminalSnapshot ? { from_registration: true } : { from_cache: true }),
       };
     }
     return {
@@ -230,7 +231,7 @@ export function evaluatePueueItems(items, liveTasksMap, { recentCompletions = nu
       result: 'OutcomeUnavailable',
       exit_code: null,
       duration_s: null,
-      reason: live ? 'replaced' : 'missing',
+      reason: !identity ? 'identity_unavailable' : (live ? 'replaced' : 'missing'),
     };
   });
 }
@@ -444,7 +445,8 @@ export function evaluateWatchRecord(watchRecord, {
   const allReady = needsParentCount > 0 || pendingCount === 0;
   const evaluation = {
     all_ready: allReady,
-    reason: needsParentCount > 0 ? 'needs_parent' : (allReady ? 'all_terminal' : 'pending'),
+    reason: needsParentCount > 0 ? 'needs_parent' : (!allReady ? 'pending'
+      : (pueue.some((item) => item.state === 'outcome_unavailable') ? 'outcome_unavailable' : 'all_terminal')),
     ready_count: totalCount - pendingCount,
     pending_count: pendingCount,
     needs_parent_count: needsParentCount,
@@ -541,10 +543,12 @@ export async function createPushWatchSnapshot({
       if (!task || typeof task !== 'object') {
         throw watchError('PUEUE_TASK_MISSING', `pueue task ${id} not found on host ${hostId}`);
       }
-      if (typeof task.created_at !== 'string' || task.created_at.length < 8) {
-        throw watchError('PUEUE_INVALID_TASK', `pueue task ${id} has no verifiable created_at identity`);
+      const identity = pueueAttemptForTask(id, task);
+      if (!identity) {
+        throw watchError('PUEUE_INVALID_TASK', `pueue task ${id} has no verifiable run identity; arm once it is queued or running`);
       }
-      pueueSpecs.push({ id, createdAt: task.created_at, label: typeof task.label === 'string' ? task.label : null });
+      const observed = parsePueueTaskOutcome(task);
+      pueueSpecs.push({ ...identity, ...(observed.state === 'done' ? { terminalSnapshot: observed } : {}) });
     }
   }
 

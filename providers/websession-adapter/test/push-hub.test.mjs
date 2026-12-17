@@ -70,7 +70,7 @@ test('PushHub wakes on Pueue socket callback and Claive status.json updates', as
       created_at: '2026-12-01T12:00:00.000+00:00',
       group: 'default',
       label: 'build',
-      status: { Running: {} },
+      status: { Running: { start: '2026-12-01T12:00:00.000+00:00' } },
     },
   };
   const execFileImpl = async () => ({ stdout: JSON.stringify({ tasks: pueueTasks }) });
@@ -153,14 +153,14 @@ test('PushHub reports source_unavailable after pueued drops and prevents in-flig
     created_at: '2026-12-01T12:00:00.000+00:00',
     group: 'default',
     label: 'old',
-    status: { Running: {} },
+    status: { Running: { start: '2026-12-01T12:00:00.000+00:00' } },
   };
   const task11 = {
     id: 11,
     created_at: '2026-12-01T12:00:05.000+00:00',
     group: 'default',
     label: 'new',
-    status: { Running: {} },
+    status: { Running: { start: '2026-12-01T12:00:05.000+00:00' } },
   };
 
   const execFileImpl = async () => {
@@ -194,7 +194,7 @@ test('PushHub reports source_unavailable after pueued drops and prevents in-flig
       host: 'wsl',
       createdAtMs: Date.now(),
       expiresAtMs: Date.now() + 60_000,
-      pueue: [{ id: 10, createdAt: task10.created_at, label: 'old' }],
+      pueue: [{ id: 10, createdAt: task10.created_at, label: 'old', runIdentity: { kind: 'start', timestamp: task10.status.Running.start } }],
       claive: [],
     }, watchDir);
     await writePushWatchRecord({
@@ -203,7 +203,7 @@ test('PushHub reports source_unavailable after pueued drops and prevents in-flig
       host: 'wsl',
       createdAtMs: Date.now(),
       expiresAtMs: Date.now() + 60_000,
-      pueue: [{ id: 11, createdAt: task11.created_at, label: 'new' }],
+      pueue: [{ id: 11, createdAt: task11.created_at, label: 'new', runIdentity: { kind: 'start', timestamp: task11.status.Running.start } }],
       claive: [],
     }, watchDir);
 

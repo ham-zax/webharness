@@ -68,7 +68,7 @@ git diff --check
 
 This is the repository-required portable gate and is the CI boundary. It must not depend on live Cloudflare credentials, ChatGPT OAuth, actual linger changes, Windows Chrome automation, or WSLg GUI launches.
 
-When running this gate through MCP, **do not** use one direct Dev `exec`/`bash` call if the suite may approach the connector request window. Direct execution is short-RPC work only; use 45 seconds as the routing target. Long or duration-uncertain verification must run inside a durable Local Terminal session, with Dev `wait` (`terminal_exit`/`terminal_output` or other readiness) and Local `terminal_read` providing completion evidence. Increasing Dev `timeout_seconds` does not extend the connector lifetime.
+When running this gate through MCP, **do not** use one direct Dev `exec`/`bash` call if the suite may approach the connector request window. Direct execution is short-RPC work only; use 45 seconds as the routing target. Queue long or duration-uncertain finite verification with literal argv, for example `just queue just test-pidev`, and wait on the returned Pueue task ID. Use a durable Local Terminal PTY for interactive verification or persistent processes. Follow startup and completion using `dev/wait` and the appropriate output reader. Increasing Dev `timeout_seconds` does not extend the connector lifetime.
 
 ## Maintained WSL reference qualification
 

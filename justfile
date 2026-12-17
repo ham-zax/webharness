@@ -103,8 +103,8 @@ queue-status ID="":
     if [[ -z "$1" ]]; then
       exec pueue status
     fi
-    pueue log --json --lines 0 -- "$1" |
-      jq -ce --arg id "$1" '(.[$id].task // error("Pueue task \($id) not found")) | {id, group, label, status}'
+    pueue status --json |
+      jq -ce --arg id "$1" '(.tasks[$id] | select((.id | tostring) == $id) // error("Pueue task \($id) not found")) | {id, group, label, created_at, status}'
 
 # Show pueue log for a task ID.
 queue-log ID:
