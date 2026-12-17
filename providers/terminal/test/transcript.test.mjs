@@ -109,6 +109,26 @@ test('rotation preserves logical cursors and rejects stale cursors explicitly', 
   );
 });
 
+test('reopens the committed transcript generation after rotation is interrupted before cursor publication', async (t) => {
+  const dir = await withSessionDir(t);
+  await ensureTranscript(dir, { budgetBytes: 8 });
+  await appendTranscript(dir, 'abcdefgh', { budgetBytes: 8 });
+  await assert.rejects(appendTranscript(dir, 'IJKL', {
+    budgetBytes: 8,
+    beforeRotationCommit: async () => { throw new Error('interrupted before cursor publication'); },
+  }), /interrupted before cursor publication/);
+
+  assert.deepEqual(await readTranscriptState(dir), { baseOffset: 4, endOffset: 12, budgetBytes: 8 });
+  await assert.rejects(readTranscript(dir, { cursor: 0 }), { code: CURSOR_EXPIRED });
+  const retained = await readTranscript(dir, { cursor: 4 });
+  assert.equal(retained.text, 'efghIJKL');
+  assert.equal(retained.nextCursor, 12);
+  await ensureTranscript(dir, { budgetBytes: 8 });
+  const next = await appendTranscript(dir, 'MN', { budgetBytes: 8 });
+  assert.equal(next.endOffset, 14);
+  assert.equal((await readTranscript(dir, { cursor: 6 })).text, 'ghIJKLMN');
+});
+
 test('state and transcript files are private', async (t) => {
   const dir = await withSessionDir(t);
   await ensureTranscript(dir, { budgetBytes: 1024 });

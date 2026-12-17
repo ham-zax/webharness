@@ -4,6 +4,7 @@ import {
   mkdir,
   open,
   readFile,
+  readdir,
   rename,
   stat,
   unlink,
@@ -14,13 +15,14 @@ import { TerminalError } from './protocol.mjs';
 
 export const CURSOR_EXPIRED = 'CURSOR_EXPIRED';
 const TRANSCRIPT_FILE = 'transcript.bin';
+const ROTATED_TRANSCRIPT = /^transcript-[a-f0-9-]{36}\.bin$/;
 const CURSOR_FILE = 'cursor.json';
 const LOCK_FILE = '.transcript.lock';
 const LOCK_TIMEOUT_MS = 5000;
 const STALE_UNKNOWN_LOCK_MS = 15000;
 
-function transcriptPath(sessionDir) {
-  return path.join(sessionDir, TRANSCRIPT_FILE);
+function transcriptPath(sessionDir, cursor) {
+  return path.join(sessionDir, cursor?.version === 2 ? cursor.dataFile : TRANSCRIPT_FILE);
 }
 
 function cursorPath(sessionDir) {
@@ -50,14 +52,19 @@ function processExists(pid) {
 async function writePrivateAtomic(file, contents) {
   const tmp = `${file}.tmp.${process.pid}.${crypto.randomUUID()}`;
   const handle = await open(tmp, 'wx', 0o600);
+  let published = false;
   try {
-    await handle.writeFile(contents);
-    await handle.sync();
+    try {
+      await handle.writeFile(contents);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+    await rename(tmp, file);
+    published = true;
   } finally {
-    await handle.close();
+    if (!published) await unlink(tmp).catch(() => {});
   }
-  await rename(tmp, file);
-  await chmod(file, 0o600);
 }
 
 async function readCursor(sessionDir) {
@@ -65,10 +72,13 @@ async function readCursor(sessionDir) {
   try {
     parsed = JSON.parse(await readFile(cursorPath(sessionDir), 'utf8'));
   } catch (error) {
+    if (error?.code === 'ENOENT') return null;
     throw new TerminalError('TRANSCRIPT_STATE_CORRUPT', `unable to read transcript cursor state: ${error.message}`);
   }
   if (
-    parsed?.version !== 1
+    !(parsed?.version === 1 || (parsed?.version === 2
+      && typeof parsed.dataFile === 'string' && ROTATED_TRANSCRIPT.test(parsed.dataFile)))
+    || !Number.isSafeInteger(parsed.budgetBytes) || parsed.budgetBytes <= 0
     || !Number.isSafeInteger(parsed.baseOffset)
     || parsed.baseOffset < 0
     || !Number.isSafeInteger(parsed.endOffset)
@@ -134,57 +144,73 @@ async function acquireLock(sessionDir) {
   throw new TerminalError('TRANSCRIPT_BUSY', 'timed out waiting for transcript state lock');
 }
 
-async function ensureUnlocked(sessionDir, budgetBytes) {
-  const dataFile = transcriptPath(sessionDir);
+// Rotation never replaces the data file named by the current cursor. The cursor
+// rename is the single publication point for both retained bytes and offsets.
+async function rotateUnlocked(sessionDir, cursor, beforeRotationCommit) {
+  const priorFile = transcriptPath(sessionDir, cursor);
+  let bytes = await readFile(priorFile);
+  let drop = bytes.length - cursor.budgetBytes;
+  while (drop < bytes.length && isContinuationByte(bytes[drop])) drop += 1;
+  bytes = bytes.subarray(drop);
+  const next = {
+    ...cursor,
+    version: 2,
+    dataFile: `transcript-${crypto.randomUUID()}.bin`,
+    baseOffset: cursor.endOffset - bytes.length,
+  };
+  await writePrivateAtomic(transcriptPath(sessionDir, next), bytes);
+  await beforeRotationCommit?.();
+  await writeCursor(sessionDir, next);
+  // If directory durability fails, retain the previous data rather than risk
+  // invalidating an older cursor after a storage interruption.
+  const dir = await open(sessionDir, 'r');
+  try {
+    await dir.sync();
+  } finally {
+    await dir.close();
+  }
+  await unlink(priorFile).catch(() => {});
+  return next;
+}
+
+async function ensureUnlocked(sessionDir, budgetBytes, cursor = undefined) {
+  cursor = cursor === undefined ? await readCursor(sessionDir) : cursor;
+  const dataFile = transcriptPath(sessionDir, cursor);
   let dataStat;
   try {
     dataStat = await stat(dataFile);
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error;
+    if (cursor) throw new TerminalError('TRANSCRIPT_STATE_CORRUPT', 'committed transcript data file is missing');
     const handle = await open(dataFile, 'wx', 0o600);
     await handle.close();
     dataStat = await stat(dataFile);
   }
+  if (!dataStat.isFile()) throw new TerminalError('TRANSCRIPT_STATE_CORRUPT', 'transcript data is not a regular file');
   await chmod(dataFile, 0o600);
-
-  let cursor;
-  try {
-    cursor = await readCursor(sessionDir);
-  } catch (error) {
-    if (error.code !== 'TRANSCRIPT_STATE_CORRUPT') throw error;
-    try {
-      await stat(cursorPath(sessionDir));
-      throw error;
-    } catch (statError) {
-      if (statError?.code !== 'ENOENT') throw error;
-      cursor = {
-        version: 1,
-        baseOffset: 0,
-        endOffset: dataStat.size,
-        budgetBytes,
-      };
-      await writeCursor(sessionDir, cursor);
-    }
+  const expectedRetained = cursor ? cursor.endOffset - cursor.baseOffset : 0;
+  if (dataStat.size < expectedRetained) {
+    throw new TerminalError('TRANSCRIPT_STATE_CORRUPT',
+      `transcript length ${dataStat.size} is shorter than cursor span ${expectedRetained}`);
   }
-
-  const expectedRetained = cursor.endOffset - cursor.baseOffset;
-  if (dataStat.size > expectedRetained) {
-    cursor = {
-      ...cursor,
-      endOffset: cursor.endOffset + (dataStat.size - expectedRetained),
-      budgetBytes,
-    };
-    await writeCursor(sessionDir, cursor);
-  } else if (dataStat.size < expectedRetained) {
-    throw new TerminalError(
-      'TRANSCRIPT_STATE_CORRUPT',
-      `transcript length ${dataStat.size} is shorter than cursor span ${expectedRetained}`,
-    );
-  } else if (cursor.budgetBytes !== budgetBytes) {
-    cursor = { ...cursor, budgetBytes };
-    await writeCursor(sessionDir, cursor);
+  // A process can stop after its synced append but before updating the cursor.
+  // Extra bytes in the same committed file are an append, never a rotation.
+  const next = {
+    ...(cursor ?? { version: 1, baseOffset: 0 }),
+    endOffset: (cursor?.baseOffset ?? 0) + dataStat.size,
+    budgetBytes,
+  };
+  if (dataStat.size > budgetBytes) return rotateUnlocked(sessionDir, next);
+  if (!cursor || next.endOffset !== cursor.endOffset || cursor.budgetBytes !== budgetBytes) {
+    await writeCursor(sessionDir, next);
   }
-  return cursor;
+  return next;
+}
+
+async function recoverUnlocked(sessionDir) {
+  const cursor = await readCursor(sessionDir);
+  if (!cursor) throw new TerminalError('TRANSCRIPT_STATE_CORRUPT', 'transcript cursor state is missing');
+  return ensureUnlocked(sessionDir, cursor.budgetBytes, cursor);
 }
 
 function validateBudget(value) {
@@ -199,7 +225,16 @@ export async function ensureTranscript(sessionDir, { budgetBytes }) {
   await chmod(sessionDir, 0o700);
   const release = await acquireLock(sessionDir);
   try {
-    return await ensureUnlocked(sessionDir, budgetBytes);
+    const cursor = await ensureUnlocked(sessionDir, budgetBytes);
+    // Old and unpublished generations are private to this incarnation. Do not
+    // reap them until the committed cursor as read after opening is usable.
+    const current = path.basename(transcriptPath(sessionDir, cursor));
+    for (const file of await readdir(sessionDir)) {
+      if (file !== current && (file === TRANSCRIPT_FILE || ROTATED_TRANSCRIPT.test(file))) {
+        await unlink(path.join(sessionDir, file)).catch(() => {});
+      }
+    }
+    return cursor;
   } finally {
     await release();
   }
@@ -210,7 +245,7 @@ export async function readTranscriptState(sessionDir) {
   await chmod(sessionDir, 0o700);
   const release = await acquireLock(sessionDir);
   try {
-    const cursor = await readCursor(sessionDir);
+    const cursor = await recoverUnlocked(sessionDir);
     return {
       baseOffset: cursor.baseOffset,
       endOffset: cursor.endOffset,
@@ -221,45 +256,30 @@ export async function readTranscriptState(sessionDir) {
   }
 }
 
-export async function appendTranscript(sessionDir, chunk, { budgetBytes }) {
+export async function appendTranscript(sessionDir, chunk, { budgetBytes, beforeRotationCommit } = {}) {
   validateBudget(budgetBytes);
   const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
   await mkdir(sessionDir, { recursive: true, mode: 0o700 });
   await chmod(sessionDir, 0o700);
   const release = await acquireLock(sessionDir);
   try {
-    let cursor = await ensureUnlocked(sessionDir, budgetBytes);
+    const cursor = await ensureUnlocked(sessionDir, budgetBytes);
     if (bytes.length === 0) return cursor;
 
-    const dataFile = transcriptPath(sessionDir);
-    const handle = await open(dataFile, 'a', 0o600);
+    const handle = await open(transcriptPath(sessionDir, cursor), 'a', 0o600);
     try {
-      await handle.write(bytes);
+      await handle.writeFile(bytes);
       await handle.sync();
     } finally {
       await handle.close();
     }
 
-    const newEndOffset = cursor.endOffset + bytes.length;
-    const retainedLength = (cursor.endOffset - cursor.baseOffset) + bytes.length;
-    let newBaseOffset = cursor.baseOffset;
-    if (retainedLength > budgetBytes) {
-      let retained = await readFile(dataFile);
-      let drop = retained.length - budgetBytes;
-      while (drop < retained.length && isContinuationByte(retained[drop])) drop += 1;
-      retained = retained.subarray(drop);
-      newBaseOffset = newEndOffset - retained.length;
-      await writePrivateAtomic(dataFile, retained);
+    const next = { ...cursor, endOffset: cursor.endOffset + bytes.length };
+    if (next.endOffset - next.baseOffset > budgetBytes) {
+      return rotateUnlocked(sessionDir, next, beforeRotationCommit);
     }
-
-    cursor = {
-      version: 1,
-      baseOffset: newBaseOffset,
-      endOffset: newEndOffset,
-      budgetBytes,
-    };
-    await writeCursor(sessionDir, cursor);
-    return cursor;
+    await writeCursor(sessionDir, next);
+    return next;
   } finally {
     await release();
   }
@@ -314,8 +334,8 @@ export async function readTranscript(
   await chmod(sessionDir, 0o700);
   const release = await acquireLock(sessionDir);
   try {
-    const cursorState = await readCursor(sessionDir);
-    const data = await readFile(transcriptPath(sessionDir));
+    const cursorState = await recoverUnlocked(sessionDir);
+    const data = await readFile(transcriptPath(sessionDir, cursorState));
     const retainedSpan = cursorState.endOffset - cursorState.baseOffset;
     if (data.length !== retainedSpan) {
       throw new TerminalError('TRANSCRIPT_STATE_CORRUPT', 'transcript bytes do not match cursor span');
