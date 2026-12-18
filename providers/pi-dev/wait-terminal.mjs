@@ -50,6 +50,10 @@ function requireCondition(condition) {
   if (typeof condition.session !== 'string' || condition.session.length === 0) {
     throw waitError('INVALID_WAIT_CONDITION', 'terminal wait session is required');
   }
+  const expected = condition.expected_generation;
+  if (expected !== undefined && (typeof expected !== 'string' || expected.length < 1 || expected.length > 64)) {
+    throw waitError('INVALID_WAIT_CONDITION', 'expected_generation must be 1–64 characters');
+  }
   if (condition.kind === 'terminal_output') {
     if (typeof condition.literal !== 'string' || condition.literal.length === 0) {
       throw waitError('INVALID_WAIT_CONDITION', 'terminal output literal must be non-empty');
@@ -122,8 +126,21 @@ export class TerminalWaitSource {
   async arm(condition, signal) {
     const { condition: validated } = requireCondition(condition);
     throwIfAborted(signal);
-    const observed = await brokerRequest(this.client, 'session.observe', { name: validated.session }, signal);
+    const expected = validated.expected_generation;
+    let observed;
+    try {
+      observed = await brokerRequest(this.client, 'session.observe', { name: validated.session }, signal);
+    } catch (error) {
+      if (expected !== undefined && error?.code === 'SESSION_GENERATION_MISMATCH') {
+        return replaced({ generation: expected }, error.details?.actualGeneration);
+      }
+      throw error;
+    }
     throwIfAborted(signal);
+    if (expected !== undefined && observed.generation !== expected) {
+      // Fail before accepting either the replacement's exit or its transcript baseline.
+      return replaced({ generation: expected }, observed.generation);
+    }
     if (validated.kind === 'terminal_exit') {
       return {
         status: 'pending',
@@ -145,11 +162,15 @@ export class TerminalWaitSource {
   async check(record, signal) {
     const { condition, literalBytes } = requireCondition(record?.condition);
     let baseline = requireBaseline(record);
+    if (condition.expected_generation !== undefined && baseline.generation !== condition.expected_generation) {
+      throw waitError('WAIT_STATE_CORRUPT', 'terminal wait baseline does not match its expected generation');
+    }
     throwIfAborted(signal);
     let observed;
     try {
       observed = await brokerRequest(this.client, 'session.observe', { name: condition.session }, signal);
     } catch (error) {
+      if (error?.code === 'SESSION_GENERATION_MISMATCH') return replaced(baseline, error.details?.actualGeneration);
       if (error?.code === 'SESSION_NOT_FOUND') return sourceEnded(baseline);
       throw error;
     }
@@ -245,6 +266,7 @@ export class TerminalWaitSource {
       try {
         refreshed = await brokerRequest(this.client, 'session.observe', { name: condition.session }, signal);
       } catch (error) {
+        if (error?.code === 'SESSION_GENERATION_MISMATCH') return replaced(baseline, error.details?.actualGeneration);
         if (error?.code === 'SESSION_NOT_FOUND') return sourceEnded(baseline);
         throw error;
       }

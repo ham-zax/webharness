@@ -1,10 +1,14 @@
 import { z } from 'zod';
 
 const WAIT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+const expectedGeneration = z.string().min(1).max(64).optional().describe(
+  'Generation returned by terminal_open or terminal_list. A wait with this pin must observe that generation from its first arm.',
+);
 
 const terminalOutput = z.object({
   kind: z.literal('terminal_output'),
   session: z.string().min(1),
+  expected_generation: expectedGeneration,
   literal: z.string().min(1).refine((value) => Buffer.byteLength(value, 'utf8') <= 1024, {
     message: 'literal must be at most 1024 UTF-8 bytes',
   }).describe('Literal in new transcript output after the wait is armed'),
@@ -16,6 +20,7 @@ const requireSuccess = z.boolean().optional().describe(
 const terminalExit = z.object({
   kind: z.literal('terminal_exit'),
   session: z.string().min(1),
+  expected_generation: expectedGeneration,
   require_success: requireSuccess,
 }).strict();
 

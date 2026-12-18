@@ -183,6 +183,30 @@ test('same-name replacement fails an old wait as WAIT_SOURCE_REPLACED', async (t
   assert.equal(result.code, 'WAIT_SOURCE_REPLACED');
 });
 
+test('broker generation mismatch during observation preserves the pinned identity', async () => {
+  const condition = { kind: 'terminal_exit', session: 'known', expected_generation: 'original' };
+  let attempts = 0;
+  const source = new TerminalWaitSource({
+    client: {
+      async request(op) {
+        assert.equal(op, 'session.observe');
+        attempts += 1;
+        throw new TerminalError('SESSION_GENERATION_MISMATCH', 'replaced during observation', {
+          expectedGeneration: 'intermediate', actualGeneration: 'replacement',
+        });
+      },
+    },
+  });
+  const baseline = { generation: 'original' };
+  const result = {
+    status: 'failed', code: 'WAIT_SOURCE_REPLACED', baseline,
+    details: { expectedGeneration: 'original', actualGeneration: 'replacement' },
+  };
+  assert.deepEqual(await source.arm(condition), result);
+  assert.deepEqual(await source.check({ condition, baseline }), result);
+  assert.equal(attempts, 2);
+});
+
 test('generation mismatch during transcript read maps to WAIT_SOURCE_REPLACED without accepting replacement bytes', async () => {
   const generation = '22222222-2222-4222-8222-222222222222';
   const client = {

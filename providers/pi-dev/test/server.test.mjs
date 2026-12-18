@@ -11,7 +11,7 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
 import { BrokerClient } from '../../terminal/broker-client.mjs';
-import { makeSandbox, onceExit, startBroker } from '../../terminal/test/helpers.mjs';
+import { makeSandbox, onceExit, startBroker, waitFor } from '../../terminal/test/helpers.mjs';
 import { DEFAULT_MAX_OUTPUT_BYTES } from '../output-limits.mjs';
 import { renderWriteText } from '../render.mjs';
 import { runReviewChanges } from '../review-changes.mjs';
@@ -445,6 +445,11 @@ test('personal user mode exposes file_ops alongside edit with user-path descript
     const pueue = conditions.find(schema => schema.properties.kind.const === 'pueue_task');
     assert.equal(pueue.properties.task_id.minimum, 0);
     assert.equal(pueue.properties.tail_lines.maximum, 100);
+    for (const kind of ['terminal_exit', 'terminal_output']) {
+      const schema = conditions.find(candidate => candidate.properties.kind.const === kind);
+      assert.equal(schema.properties.expected_generation.type, 'string');
+      assert.ok(!schema.required.includes('expected_generation'));
+    }
     const fileExists = conditions.find(schema => schema.properties.kind.const === 'file_exists');
     assert.equal(fileExists.properties.read_tail_lines.maximum, 100);
     assert.equal(fileExists.properties.companion_log_path.type, 'string');
@@ -593,6 +598,9 @@ test('wait schema validates create, resume, and cancel modes and condition optio
     { kind: 'pueue_task', task_id: 0, tail_lines: 101 },
     { kind: 'pueue_task', label: '' },
     { kind: 'pueue_task', label: 'build\0x' },
+    { kind: 'terminal_exit', session: 'demo', expected_generation: '' },
+    { kind: 'terminal_exit', session: 'demo', expected_generation: 123 },
+    { kind: 'terminal_output', session: 'demo', literal: 'ready', expected_generation: 'g'.repeat(65) },
     { kind: 'file_exists', path: 'ready.flag', read_tail_lines: -1 },
     { kind: 'file_exists', path: 'ready.flag', companion_log_path: '' },
   ]) {
@@ -722,6 +730,83 @@ test('Terminal output wait through personal MCP does not consume the Terminal mo
     assert.match(unread.text, /READY_FROM_WAIT/);
     const empty = await broker.request('model.read', { name: 'mcp-wait-cursor' });
     assert.equal(empty.text, '');
+  });
+});
+
+test('native Terminal waits can require the intended generation on first arm and reconnect', { timeout: 15000 }, async t => {
+  const sandbox = await makeSandbox(t);
+  await startBroker(t, sandbox);
+  const broker = new BrokerClient({ socketPath: sandbox.brokerSocket });
+  const session = 'replace-before-arm';
+  const observe = () => broker.request('session.observe', { name: session });
+  const open = () => broker.request('session.open', { name: session, command: 'cat' });
+  const close = generation => broker.request('session.close', { name: session, force: true, expectedGeneration: generation });
+  await open();
+  const original = (await observe()).generation;
+  const { defaultCwd, stateDir, env } = await userFixture();
+  env.MCP_DEV_TERMINAL_SOCKET = sandbox.brokerSocket;
+  t.after(() => Promise.all([defaultCwd, stateDir].map(dir => fs.rm(dir, { recursive: true, force: true }))));
+  let current;
+  await withClient(env, async client => {
+    const wait = args => client.callTool({ name: 'wait', arguments: { hold_seconds: 0, ...args } });
+    const exit = { kind: 'terminal_exit', session };
+    const output = { kind: 'terminal_output', session, literal: 'BOUND_MARKER' };
+    assert.match(textOf(await wait({ name: 'old-unpinned', condition: exit })), /^pending old-unpinned/);
+
+    await close(original);
+    await open();
+    current = (await observe()).generation;
+    assert.notEqual(current, original);
+    assert.match(textOf(await wait({ name: 'old-unpinned' })), /^WAIT_SOURCE_REPLACED/);
+    // Omitting the pin intentionally retains the old bind-current behavior.
+    assert.match(textOf(await wait({ name: 'current-unpinned', condition: exit })), /^pending current-unpinned/);
+    assert.equal((await readWaitRecord(stateDir, 'current-unpinned')).baseline.generation, current);
+
+    for (const condition of [exit, output]) {
+      const name = 'stale-' + condition.kind;
+      const rejected = await wait({ name, condition: { ...condition, expected_generation: original } });
+      assert.equal(rejected.isError, true);
+      assert.match(textOf(rejected), /^WAIT_SOURCE_REPLACED/);
+      const record = await readWaitRecord(stateDir, name);
+      assert.deepEqual(record.baseline, { generation: original });
+      assert.deepEqual(record.details, { expectedGeneration: original, actualGeneration: current });
+    }
+
+    await assert.rejects(broker.request('session.send', { name: session, text: 'WRONG_SESSION', expectedGeneration: original }));
+    assert.match(textOf(await wait({ name: 'pinned-output', condition: { ...output, expected_generation: current } })), /^pending pinned-output/);
+    await broker.request('session.send', { name: session, text: 'BOUND_MARKER', expectedGeneration: current });
+    await broker.request('session.send', { name: session, key: 'Enter', expectedGeneration: current });
+    const matched = await wait({ name: 'pinned-output', hold_seconds: 2 });
+    assert.match(textOf(matched), /^matched pinned-output output replace-before-arm BOUND_MARKER /);
+    const lookup = { name: session, cursor: 0, expectedGeneration: current, maxBytes: 4096 };
+    const peek = await broker.request('session.read', lookup);
+    assert.match(peek.text, /BOUND_MARKER/);
+    assert.doesNotMatch(peek.text, /WRONG_SESSION/);
+    assert.equal((await broker.request('session.read', lookup)).text, peek.text);
+    assert.match((await broker.request('model.read', { name: session })).text, /BOUND_MARKER/);
+
+    assert.match(textOf(await wait({ name: 'replace-after-arm', condition: { ...exit, expected_generation: current } })), /^pending replace-after-arm/);
+  });
+
+  // Positive pinned exit on a separate known PTY, and a deliberate same-name
+  // replacement between calls from two independent MCP connections.
+  const done = 'known-exit';
+  await broker.request('session.open', { name: done, command: 'sleep 0.1; exit 0' });
+  const doneGeneration = (await broker.request('session.observe', { name: done })).generation;
+  await waitFor(async () => (await broker.request('session.observe', { name: done })).paneDead);
+  await close(current);
+  await open();
+  await withClient(env, async client => {
+    const waited = await client.callTool({ name: 'wait', arguments: {
+      name: 'known-gen-exit', hold_seconds: 2,
+      condition: { kind: 'terminal_exit', session: done, expected_generation: doneGeneration },
+    } });
+    assert.match(textOf(waited), /^matched known-gen-exit exit=0/);
+    for (const name of ['replace-after-arm', 'stale-terminal_exit', 'stale-terminal_output']) {
+      const replaced = await client.callTool({ name: 'wait', arguments: { name, hold_seconds: 0 } });
+      assert.equal(replaced.isError, true);
+      assert.match(textOf(replaced), /^WAIT_SOURCE_REPLACED/);
+    }
   });
 });
 
