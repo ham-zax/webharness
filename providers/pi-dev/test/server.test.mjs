@@ -246,8 +246,8 @@ test('built-in instructions ship token-efficiency rules ahead of the owner conte
     assert.match(published, /pack 2\+ mixed ops\/turn into one local_fallback_dispatch\(calls:\[\.\.\.\]\)/);
     assert.match(published, /tool_batch for independent calls to one downstream server\/tool/);
     assert.match(published, /short known-duration commands \(<15s\)/);
-    assert.match(published, /Queue finite jobs.*just queue <argv\.\.\.> or pueue add --escape --print-task-id -- <argv\.\.\.>/);
-    assert.match(published, /pass bash, -lc, and the script as separate arguments.*Capture the task ID and use dev\/wait with pueue_task and task_id/);
+    assert.match(published, /Queue finite jobs.*choose and retain a fresh unique label.*just queue-labeled <label> <argv\.\.\.>.*pueue add --escape --label <label> --print-task-id/);
+    assert.match(published, /pass bash, -lc, and the script as separate arguments.*dev\/wait pueue_task using the original label.*not a new submission/);
     assert.match(published, /persistent dev servers.*terminal\/terminal_open.*dev\/wait using http_ready/);
     assert.match(published, /just queue-status <id>.*pueue log --json --lines 0 <id>/);
     assert.match(published, /detach=true only as a fallback when pueued is unavailable/);

@@ -151,8 +151,8 @@ test('authenticated discovery compacts 1MCP guidance and exposes the capability 
   assert.match(httpGuidance, /do not probe endpoint names/);
   assert.match(httpGuidance, /never use dev_run_script for parallel reads, searches, or git history/);
   assert.match(httpGuidance, /replace inline tools\.bash pipelines inside dev_run_script with justfile recipes called via dev_exec\(argv=\["just", \.\.\.\]\)/);
-  assert.match(httpGuidance, /Pueue \(just queue or pueue add --escape --print-task-id -- <argv\.\.\.>\)/);
-  assert.match(httpGuidance, /Pass literal arguments separately.*returned ID with dev\/wait pueue_task/);
+  assert.match(httpGuidance, /Pueue.*retain a fresh unique label.*just queue-labeled.*pueue add --escape --label <label> --print-task-id/);
+  assert.match(httpGuidance, /Pass literal arguments separately.*dev\/wait pueue_task using the original label/);
   assert.match(httpGuidance, /persistent dev servers with terminal\/terminal_open.*dev\/wait http_ready/);
 
   // When upstream <dev> instructions already report host CLI accelerators, avoid duplicating the line.

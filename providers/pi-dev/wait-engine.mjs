@@ -50,6 +50,9 @@ function publicResult(record, { elapsedMs, progress } = {}) {
   if (record.evidence !== undefined) result.evidence = record.evidence;
   if (record.code !== undefined) result.code = record.code;
   if (record.details !== undefined) result.details = record.details;
+  if (record.condition?.kind === 'pueue_task' && ['timeout', 'cancelled', 'failed'].includes(record.status)) {
+    result.pueueOutcomeUnverified = true;
+  }
   return result;
 }
 
@@ -378,11 +381,7 @@ export class WaitEngine {
               },
             );
             if (operation.boundary === 'wait') {
-              return publicResult({
-                name,
-                status: 'timeout',
-                deadlineAtMs: unpersisted.deadlineAtMs,
-              });
+              return publicResult(this.timeoutRecord(unpersisted));
             }
             if (operation.boundary === 'hold') {
               throw new WaitError(
@@ -427,11 +426,7 @@ export class WaitEngine {
               },
             );
             if (persistence.boundary === 'wait') {
-              return publicResult({
-                name,
-                status: 'timeout',
-                deadlineAtMs: unpersisted.deadlineAtMs,
-              });
+              return publicResult(this.timeoutRecord(unpersisted));
             }
             if (persistence.boundary === 'hold') {
               throw new WaitError(
@@ -461,7 +456,7 @@ export class WaitEngine {
           }
         }
       } else if (!record) {
-        throw new WaitError('WAIT_NOT_FOUND', `wait not found: ${name}`);
+        throw new WaitError('WAIT_NOT_FOUND', `wait not found: ${name}; inspect the original source reference, do not repeat the operation`);
       }
 
       if (TERMINAL_STATUSES.has(record.status)) {

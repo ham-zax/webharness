@@ -52,6 +52,7 @@ import {
   SCRIPT_EXCLUDED_TOOLS,
 } from './script-limits.mjs';
 import { WaitEngine } from './wait-engine.mjs';
+import { PUEUE_SUBMISSION_GUIDANCE } from './pueue-guidance.mjs';
 import { OPERATION_KEY_PATTERN, readMutationReceipt, runWithMutationReceipt } from './mutation-receipts.mjs';
 import { LocalWaitSources } from './wait-local.mjs';
 import { createPushWatchSnapshot, renderPushWatchText, resolvePushHostId } from './push-watch.mjs';
@@ -73,7 +74,7 @@ const FILE_ACCESS_INSTRUCTIONS = [
 ].join('\n');
 
 // Token-cost rules for every client: each tool result stays in context and is re-billed on every later turn.
-const PUEUE_ROUTING = 'Queue finite jobs of long or uncertain duration (builds, tests, installs) with just queue <argv...> or pueue add --escape --print-task-id -- <argv...>. For shell syntax, pass bash, -lc, and the script as separate arguments. Capture the task ID and use dev/wait with pueue_task and task_id (or if the current prompt tag advertises push for this host, call dev/push_watch with queued pueue IDs and/or claive worker IDs/aliases and end the turn with its short [[AUTO_WAIT_PUSH: <host>/<id>]] marker).';
+const PUEUE_ROUTING = `${PUEUE_SUBMISSION_GUIDANCE} When the current prompt tag advertises push for this host, dev/push_watch can observe already-queued Pueue IDs or Claive worker IDs/aliases; end the turn with its short [[AUTO_WAIT_PUSH: <host>/<id>]] marker.`;
 const TERMINAL_ROUTING = 'For interactive or human-watched work, use terminal/terminal_open, then dev/wait and terminal/terminal_read. Start persistent dev servers with terminal/terminal_open and check readiness with dev/wait using http_ready.';
 const DETACH_FALLBACK = 'Use detach=true only as a fallback when pueued is unavailable. It survives RPC disconnect. A bridge restart ends the job.';
 
@@ -382,9 +383,12 @@ function renderWaitResult(result) {
   if (result.status === 'matched') {
     return `matched ${result.name}${result.evidence === undefined ? '' : ` ${String(result.evidence)}`}`;
   }
-  if (result.status === 'timeout') return `timeout ${result.name}`;
-  if (result.status === 'cancelled') return `cancelled ${result.name}`;
-  return `${result.code ?? 'WAIT_FAILED'}: ${result.name}${result.evidence === undefined ? '' : ` ${String(result.evidence)}`}`;
+  const note = result.pueueOutcomeUnverified
+    ? ' observation ended; original job outcome unverified. Inspect the original task reference; do not resubmit.'
+    : '';
+  if (result.status === 'timeout') return `timeout ${result.name}${note}`;
+  if (result.status === 'cancelled') return `cancelled ${result.name}${note}`;
+  return `${result.code ?? 'WAIT_FAILED'}: ${result.name}${result.evidence === undefined ? '' : ` ${String(result.evidence)}`}${note}`;
 }
 
 const readTail = z.number({ error: 'INVALID_ARGUMENT: read tail must be a positive integer' })
@@ -638,7 +642,7 @@ if (pathMode === 'user') {
 
   registerTool('wait', {
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
-    description: 'Arm a durable named wait for a condition or timer with name+condition, resume with name only, or cancel. Resume pending waits on a later active model turn. Use pueue_task with task_id or a unique label for the result and bounded log tail. Use terminal_exit or terminal_output for Terminal sessions. Pending pueue_task and companion-log waits return elapsed time and new bounded log lines since the previous wait. timeout_seconds sets the durable deadline (default 300s, max 24h). hold_seconds bounds this invocation (default 10s, max 45s). Terminal-output waits observe only new output without consuming the read cursor.',
+    description: 'Arm a durable named wait for a condition or timer with name+condition, resume with name only, or cancel. Resume pending waits on a later active model turn. Use pueue_task with task_id or a unique label retained before submission for the result and bounded log tail. An observation timeout does not prove a job outcome; inspect its original task reference, never resubmit. Use terminal_exit or terminal_output for Terminal sessions. Pending pueue_task and companion-log waits return elapsed time and new bounded log lines since the previous wait. timeout_seconds sets the durable deadline (default 300s, max 24h). hold_seconds bounds this invocation (default 10s, max 45s). Terminal-output waits observe only new output without consuming the read cursor.',
     inputSchema: waitInputSchema,
   }, async (args, extra) => invokeWait(async () => {
     const result = await waitEngine.run(args, extra.signal, { maxHoldSeconds: extra.maxHoldSeconds });
@@ -646,7 +650,11 @@ if (pathMode === 'user') {
     return {
       ...(result.status === 'failed' ? { isError: true } : {}),
       content: [{ type: 'text', text: renderWaitResult(result) }],
-      _meta: { [WAIT_OUTCOME_META]: { status: result.status, ...(pueueResult === undefined ? {} : { pueueResult }) } },
+      _meta: { [WAIT_OUTCOME_META]: {
+        status: result.status,
+        ...(pueueResult === undefined ? {} : { pueueResult }),
+        ...(result.pueueOutcomeUnverified ? { jobOutcome: 'unverified' } : {}),
+      } },
     };
   }));
 

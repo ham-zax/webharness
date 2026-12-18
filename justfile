@@ -80,6 +80,17 @@ queue *CMD:
     #!/usr/bin/env bash
     exec pueue add --escape --print-task-id -- "$@"
 
+# Queue once with a caller-retained label for recovery (the label does not deduplicate).
+queue-labeled LABEL +CMD:
+    #!/usr/bin/env bash
+    label="$1"
+    shift
+    if [[ ! $label =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+        echo "queue label must contain 1-64 ASCII letters, digits, dots, underscores or hyphens" >&2
+        exit 2
+    fi
+    exec pueue add --escape --label="$label" --print-task-id -- "$@"
+
 # Queue a heavy/exclusive job in the serialized pueued `heavy` group (parallel=1).
 queue-heavy *CMD:
     #!/usr/bin/env bash

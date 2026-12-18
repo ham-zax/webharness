@@ -92,7 +92,8 @@ Generated state and OAuth sessions live outside Git under `${XDG_STATE_HOME:-$HO
 |---|---|
 | Search text, outline files, read/edit/write, Git diff, short command (<45s target) | Dev (`search`, `read`, `list_directory`, `edit`, `review_changes`, `exec`/`bash`) |
 | Static multi-step edit + test + review in one round trip | `local_fallback_dispatch(calls:[...], sequential:true)` |
-| Long, duration-uncertain, interactive, or restart-surviving command | Local `terminal` + Dev `wait` (or `just queue <cmd>` via `pueued`) |
+| Finite long or duration-uncertain command | Retain a label before `just queue-labeled <label> <argv...>` (Pueue); use Dev `wait` to recover by that label |
+| Interactive or persistent command | Local `terminal` + Dev `wait` |
 | Routine browser clicks/forms (isolated profile) | Local `browser-fast` (`observe` -> `execute` with pinned `active_tab`) |
 | Your own already-open browser tabs/logins | Local `browser-daily` (optional, requires paired `browse`) |
 | Network, console, performance, screenshots, DevTools | Local `browser-devtools` |

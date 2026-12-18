@@ -665,7 +665,7 @@ export class LocalWaitSources {
         if (matches.length !== 1) {
           const detail = matches.length === 0 ? 'no pueue task found for label' : 'ambiguous pueue label';
           const ids = matches.length ? ` (matching IDs: ${matches.map(([id]) => id).join(', ')})` : '';
-          throw waitError('WAIT_SOURCE_ERROR', `${detail} ${label}${ids}; specify task_id`);
+          throw waitError('WAIT_SOURCE_ERROR', `${detail} ${label}${ids}; specify task_id only if independently known. Original job outcome unverified; do not resubmit.`);
         }
         taskId = Number(matches[0][0]);
         if (!validTaskId(taskId)) throw waitError('WAIT_SOURCE_ERROR', 'pueue status returned an invalid task ID');
