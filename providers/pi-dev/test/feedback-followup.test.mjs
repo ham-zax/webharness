@@ -343,3 +343,41 @@ test('coordinator keeps partial effects and first attempted writes distinguishab
   assert.equal(uncertain.state, 'partial');
   assert.deepEqual(uncertain.details, { applied: 0, failed: 0, uncertain: 1, unattempted: 0 });
 });
+
+test('native write preflight rejections record not_started while post-mkdir failures remain unknown_outcome', async t => {
+  const f = await fixture(t);
+  const existing = path.join(f.root, 'exists.txt');
+  await fs.writeFile(existing, 'original\n');
+  await fs.mkdir(path.join(f.root, 'dir-target'));
+  await withClient(f.env, async client => {
+    for (const args of [
+      { path: 'exists.txt', content: 'new\n' },
+      { path: 'exists.txt', content: 'new\n', mkdir_parents: true },
+      { path: 'dir-target', content: 'new\n', overwrite: true },
+      { path: 'bad-b64.bin', content: '!!!not-base64!!!', encoding: 'base64' },
+      { path: '../escape/file.txt', content: 'new\n', mkdir_parents: true },
+    ]) {
+      const key = newKey();
+      const res = await client.callTool({ name: 'write', arguments: { ...args, operation_key: key } });
+      assert.equal(res.isError, true, textOf(res));
+      const receipt = (await lookup(client, key)).structuredContent.receipt;
+      assert.equal(receipt.state, 'not_started', JSON.stringify(args));
+      const replay = await client.callTool({ name: 'write', arguments: { ...args, operation_key: key } });
+      assert.equal(replay.isError, true);
+      assert.deepEqual(replay.structuredContent.receipt, receipt);
+    }
+    // When mkdir_parents actually creates a directory before a later write boundary fails,
+    // the filesystem was mutated so the receipt must not claim not_started.
+    const readonlyDir = path.join(f.root, 'ro-parent');
+    await fs.mkdir(readonlyDir, { mode: 0o500 });
+    t.after(() => fs.chmod(readonlyDir, 0o700).catch(() => {}));
+    const keyAfterMkdir = newKey();
+    const failAfterMkdir = await client.callTool({
+      name: 'write',
+      arguments: { path: 'ro-parent/new-sub/file.txt', content: 'x', mkdir_parents: true, operation_key: keyAfterMkdir },
+    });
+    assert.equal(failAfterMkdir.isError, true, textOf(failAfterMkdir));
+    assert.equal((await lookup(client, keyAfterMkdir)).structuredContent.receipt.state, 'unknown_outcome');
+  });
+  assert.equal(await fs.readFile(existing, 'utf8'), 'original\n');
+});

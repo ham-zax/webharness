@@ -1589,7 +1589,7 @@ def cmd_batch(args, default_sequential=False):
         if status == "ok":
             unwrapped = unwrap_mcp_text(payload_text)
             full_outputs.append("=== [%d/%d] %s ===\n%s" % (index, total, tool_name, unwrapped))
-            step_failure = completed_step_failure(tool_name, item_args, payload_text, outcome) if sequential or outcome else None
+            step_failure = completed_step_failure(tool_name, item_args, payload_text, outcome)
             if step_failure is not None:
                 if exit_code == 0:
                     exit_code = 1

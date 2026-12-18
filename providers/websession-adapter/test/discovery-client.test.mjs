@@ -639,7 +639,7 @@ test('client streams results exactly, builds file/stdin arguments, and polls run
 });
 
 test('client handles instructions, schemas, failure states, and single status fetches', (t) => {
-  const { run } = clientFixture(t);
+  const { directory, run } = clientFixture(t);
   for (const [args, body] of [[['tools'], 'echo\n'], [['instructions'], ''], [['instructions'], 'instructions\n'], [['schema', 'echo'], '{"name":"echo"}']]) {
     const result = run(args, [body]);
     assert.equal(result.status, 0, result.stderr);
@@ -654,7 +654,17 @@ test('client handles instructions, schemas, failure states, and single status fe
     assert.equal(result.stdout, '');
     assert.match(result.stderr, expected);
     assert.doesNotMatch(result.stderr, /withheld/);
+    if (state !== 'unexpected') {
+      assert.doesNotMatch(result.stderr, /wh recover/);
+    } else {
+      assert.match(result.stderr, /wh recover @/);
+    }
   }
+  const leftover = readdirSync(join(directory, 'home')).filter(name => name.startsWith('recover.'));
+  assert.equal(leftover.length, 1, 'only the unresolved unexpected state should retain a recovery key file');
+  const readonlyErr = run(['tools'], ['{"code":"unauthorized"}'], '', { HTTP_CODE: '401' });
+  assert.equal(readonlyErr.status, 1);
+  assert.equal(readonlyErr.stderr, 'HTTP 401\n');
   const unknown = run(['call', 'echo'], [response('unknown_outcome')]);
   assert.equal(unknown.status, 2);
   assert.match(unknown.stderr, /do not submit the call again/);
@@ -791,6 +801,26 @@ test('Python shell and pipeline consumers honor typed failures without a footer'
   assert.match(pipeline.stdout, /remote output without a status footer[\s\S]*explicit cleanup ran/);
   assert.equal(JSON.parse(requests.find(entry => entry.path === '/v1/batch').body).stop_on_error, false);
 
+  const parallelTyped = await runPython(['batch', JSON.stringify([
+    { tool: 'dev_exec', arguments: { argv: ['fixture'] } },
+    { tool: 'dev_exec', arguments: { argv: ['cleanup'] } },
+  ])], { WS_BASE: base });
+  assert.equal(parallelTyped.status, 1);
+  assert.match(parallelTyped.stdout, /remote output without a status footer[\s\S]*explicit cleanup ran/);
+
+  const legacyFixture = await pythonFixture(t, (_entry, origin) => ({
+    state: 'ready', results: [
+      completed('legacy parallel failure\n[exit 7]', origin),
+      completed('parallel ok\n[exit 0]', origin),
+    ],
+  }));
+  const parallelLegacy = await runPython(['batch', JSON.stringify([
+    { tool: 'dev_exec', arguments: { argv: ['fail'] } },
+    { tool: 'dev_exec', arguments: { argv: ['ok'] } },
+  ])], { WS_BASE: legacyFixture.base });
+  assert.equal(parallelLegacy.status, 1);
+  assert.match(parallelLegacy.stdout, /legacy parallel failure[\s\S]*parallel ok/);
+
   const generic = await runPython(['call', 'dev_exec', '{"argv":["fixture"]}'], { WS_BASE: base });
   assert.equal(generic.status, 1);
   assert.equal(generic.stdout, 'remote output without a status footer\n');
@@ -876,7 +906,13 @@ test('client sh preserves script bytes and withholds untrusted error bodies', (t
   const rejected = run(['call', 'echo', '{'], ['{"code":"invalid_request","message":"bad JSON"}\n'], '', { HTTP_CODE: '400' });
   assert.equal(rejected.status, 1);
   assert.match(rejected.stderr, /^HTTP 400;/);
-  assert.doesNotMatch(rejected.stderr, /invalid_request|bad JSON/);
+  assert.doesNotMatch(rejected.stderr, /invalid_request|bad JSON|wh recover/);
+  assert.deepEqual(readdirSync(join(directory, 'home')).filter(name => name.startsWith('recover.')), []);
+  const serverErr = run(['call', 'echo'], ['gateway error'], '', { HTTP_CODE: '502' });
+  assert.equal(serverErr.status, 1);
+  assert.match(serverErr.stderr, /^HTTP 502; do not submit the call again\./);
+  assert.match(serverErr.stderr, /wh recover @/);
+  assert.equal(readdirSync(join(directory, 'home')).filter(name => name.startsWith('recover.')).length, 1);
 });
 
 test('client caps large results, keeps head and tail, and saves the full output', (t) => {

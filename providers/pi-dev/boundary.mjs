@@ -139,7 +139,7 @@ export async function resolveNewWorkspacePath(root, relativePath) {
 
 // Creates missing parents of a new file. In workspace mode the deepest existing ancestor
 // must resolve inside the workspace, so symlinked ancestors cannot route new dirs outside it.
-export async function createParents({ pathMode, root, value }) {
+export async function createParents({ pathMode, root, value, onMutate }) {
   const unresolved = pathMode === 'workspace'
     ? (requireRelative(value, 'path'), path.resolve(root, value))
     : (path.isAbsolute(value) ? value : path.resolve(root, value));
@@ -159,7 +159,10 @@ export async function createParents({ pathMode, root, value }) {
   if (pathMode === 'workspace' && !isWithin(await canonicalWorkspaceRoot(root), ancestor)) {
     throw new Error('write parent resolves outside workspace');
   }
-  if (missing.length > 0) await fs.mkdir(path.join(ancestor, ...missing), { recursive: true });
+  if (missing.length > 0) {
+    onMutate?.();
+    await fs.mkdir(path.join(ancestor, ...missing), { recursive: true });
+  }
 }
 
 export async function resolveWorkspaceCwd(root, relativeCwd) {

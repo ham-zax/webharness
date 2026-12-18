@@ -1433,11 +1433,22 @@ async function verifyWrittenBytes(handle, expectedBytes, expectedHash) {
   }
 }
 
-export async function runWrite({
+export async function runWrite(args, signal, { confirmNoEffect } = {}) {
+  let writeAttempted = false;
+  try {
+    return await writeTarget(args, signal, () => { writeAttempted = true; });
+  } catch (error) {
+    // Only the effect owner knows whether this invocation reached a filesystem mutation boundary.
+    if (!writeAttempted) confirmNoEffect?.();
+    throw error;
+  }
+}
+
+async function writeTarget({
   pathMode = 'workspace', defaultCwd, workspaceRoot, path, content, overwrite = false,
   encoding, mode, mkdir_parents: mkdirParents = false, expected_bytes: expectedBytes,
   expected_sha256: expectedHash, operation_id: operationId = currentCall()?.id ?? randomUUID()
-}, signal) {
+}, signal, noteWriteAttempt) {
   const data = Buffer.from(decodeWriteContent(content, encoding));
   const fileMode = parseWriteMode(mode);
   const digest = createHash('sha256').update(data).digest('hex');
@@ -1452,8 +1463,15 @@ export async function runWrite({
   throwIfAborted(signal);
   const policy = await resolveFilePolicy({ pathMode, workspaceRoot, defaultCwd });
   if (mkdirParents) {
-    markMutation('started');
-    await createParents({ pathMode: policy.pathMode, root: policy.root, value: path });
+    await createParents({
+      pathMode: policy.pathMode,
+      root: policy.root,
+      value: path,
+      onMutate: () => {
+        noteWriteAttempt();
+        markMutation('started');
+      },
+    });
   }
   const target = policy.pathMode === 'user'
     ? await resolveUserPath(policy.root, path, { mustExist: false })
@@ -1475,6 +1493,7 @@ export async function runWrite({
     const temp = join(dirname(target), `.webharness-write-${randomUUID()}.tmp`);
     let handle;
     try {
+      noteWriteAttempt();
       markMutation('started');
       handle = await fs.open(temp, 'wx+', existing ? 0o600 : 0o666);
       await handle.writeFile(data);

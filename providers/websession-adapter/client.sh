@@ -30,6 +30,7 @@ headers=$work/headers
 status_url=''
 state=''
 recovery_file=''
+own_recovery_file=false
 can_recover_by_key=false
 started=$SECONDS
 
@@ -43,9 +44,29 @@ load_access() {
   unset capability
 }
 
+cleanup_own_recovery_file() {
+  if [[ $own_recovery_file == true && -n $recovery_file ]]; then
+    rm -f -- "$recovery_file"
+    recovery_file=''
+    own_recovery_file=false
+  fi
+}
+
+terminal_failure() {
+  local code=$1
+  shift
+  cleanup_own_recovery_file
+  printf '%s; operation ended without completing.\n' "$*" >&2
+  exit "$code"
+}
+
 recovery_failure() {
   local code=$1
   shift
+  if [[ $can_recover_by_key != true && -z $status_url ]]; then
+    printf '%s\n' "$*" >&2
+    exit "$code"
+  fi
   printf '%s; do not submit the call again.\n' "$*" >&2
   if [[ -n $recovery_file ]]; then
     printf 'Recover this call with: wh recover %q\n' "@$recovery_file" >&2
@@ -68,7 +89,14 @@ request() {
   if code=$(curl -q -s --max-time "$limit" --header "@$headers" \
     --header 'Accept: text/plain' --output "$response" --write-out '%{http_code}' "$@" -- "$url" 2>/dev/null); then
     [[ $code =~ ^[0-9]{3}$ ]] || recovery_failure 1 'invalid HTTP response status'
-    [[ $code == 200 ]] || recovery_failure 1 "HTTP $code"
+    if [[ $code != 200 ]]; then
+      if [[ $can_recover_by_key == true && -z $status_url && ( ${command:-} == call || ${command:-} == sh ) ]]; then
+        case $code in
+          400|401|403|413|415) terminal_failure 1 "HTTP $code" ;;
+        esac
+      fi
+      recovery_failure 1 "HTTP $code"
+    fi
   else
     rc=$?
     (( rc != 28 )) || timeout
@@ -152,7 +180,7 @@ result() {
       return 0 ;;
     queued|running) exec 3<&-; return 4 ;;
     unknown_outcome) exec 3<&-; recovery_failure 2 'unknown_outcome: check the effect first' ;;
-    tool_failed|rejected|expired|confirmation_required) exec 3<&-; recovery_failure 1 "$state" ;;
+    tool_failed|rejected|expired|confirmation_required) exec 3<&-; terminal_failure 1 "$state" ;;
     *) exec 3<&-; recovery_failure 1 'unexpected operation state' ;;
   esac
 }
@@ -258,13 +286,14 @@ case $command in
       # Save the key before the first request, without ever saving a bearer URL.
       # A separate file per submission keeps simultaneous calls recoverable.
       recovery_file=$(mktemp -- "$WH_HOME/recover.XXXXXXXX")
+      own_recovery_file=true
       printf '%s\n' "$nonce" > "$recovery_file"
     fi
     can_recover_by_key=true
     request "$base/v1/calls?wait=$wait_seconds" --header 'Content-Type: application/json' \
       --header "Idempotency-Key: $nonce" --data-binary "@$work/request"
     if poll_result; then rc=0; else rc=$?; fi
-    if [[ -n $recovery_file ]]; then rm -f -- "$recovery_file"; fi
+    cleanup_own_recovery_file
     exit "$rc" ;;
   recover)
     [[ $# == 1 ]] || fail 'usage: wh recover <operation-key|@key-file>'

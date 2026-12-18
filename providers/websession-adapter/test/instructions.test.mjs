@@ -174,7 +174,7 @@ test('authenticated discovery compacts 1MCP guidance and exposes the capability 
   assert.match(about, new RegExp(`push_health_url: http://127\\.0\\.0\\.1:${port}/v1/push/health`));
   assert.match(about, new RegExp(`push_wait_url: http://127\\.0\\.0\\.1:${port}/v1/push/wait/<watch_id>`));
   assert.match(httpGuidance, /just queue-status <id>/);
-  assert.match(httpGuidance, /pueue log --json --lines 0 <id>/);
+  assert.match(httpGuidance, /pueue status --json/);
   assert.match(httpGuidance, /dev_push_watch/);
   assert.match(httpGuidance, /push-key\.txt, not the capability bearer/);
 });

@@ -84,7 +84,7 @@ const EXECUTION_EFFICIENCY_INSTRUCTIONS = [
   '- Use run_script for short workflows that compute arguments dynamically. Print a summary and use exec(argv=["just", ...]) for recipes.',
   '- Use a direct tool for a single operation. Check command exit results before dependent steps; exec and bash can return failure text without throwing.',
   `- When Local is available, pack 2+ mixed ops/turn into one local_fallback_dispatch(calls:[...]) batch (concurrency for reads, sequential:true for edit->verify), or use tool_batch for independent calls to one downstream server/tool. run_script calls Dev tools only and cannot call wait. Use dev/exec or dev/bash for short known-duration commands (<15s). ${PUEUE_ROUTING} ${TERMINAL_ROUTING} ${DETACH_FALLBACK}`,
-  '- For an immediate Pueue status check, use just queue-status <id> in the WebHarness checkout or pueue log --json --lines 0 <id> elsewhere.',
+  '- For an immediate Pueue status check, use just queue-status <id> in the WebHarness checkout or pueue status --json elsewhere.',
   '- Quiet output: send builds and test runs to a /tmp log and print only the exit status plus the tail or failing lines (normally 25 lines or fewer); never dump schemas, full diffs, or passing-test output. Truncated outputs print a saved remote log path; inspect it with read(path=...). Call review_changes once after the final related edit instead of repeating Git status or diff (pass rev="HEAD~3..HEAD" or a commit SHA to inspect history read-only).',
   '- Localized bugs: when the report names a file, line, and reproduction, read that scope and verify with a targeted test before widening the investigation. Do not skip validation.',
   '- Deployment: after changing a running service, decide whether it needs a restart or reload, then confirm with a harmless readiness check before claiming it is live.',
@@ -580,7 +580,7 @@ registerTool('write', {
   const { operation_key: key, ...intent } = args;
   const outcome = await runWithMutationReceipt({
     stateDir, pathPolicy, key, kind: 'write', intent, signal: extra.signal,
-  }, () => runWrite({ ...pathPolicy, ...intent }, extra.signal),
+  }, confirmNoEffect => runWrite({ ...pathPolicy, ...intent }, extra.signal, { confirmNoEffect }),
   result => ({ bytes_written: result.bytes_written, sha256: result.sha256, outcome: result.outcome }));
   if (outcome.reused) return replyWithExistingReceipt(outcome.receipt);
   const { result, receipt } = outcome;
