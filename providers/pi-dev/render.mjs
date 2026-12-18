@@ -12,6 +12,63 @@ function jobWaitHint(result) {
   return `Next: wait ${JSON.stringify({ name: `job-${result.job_id}`, condition })}`;
 }
 
+// Carriage return is also literal data. Only fold a run of consistently labeled,
+// increasing counters with the same unit/total. This is not terminal emulation.
+const REDRAW_FRAME = /^((?:progress|downloading|uploading|building|installing)(?:[ \t]+[\p{L}\p{N}_.-]{1,24}){0,3}[ \t:]+)([0-9]{1,9})(?:[ \t]*\/[ \t]*([0-9]{1,9})|%)[ \t]*$/iu;
+const MIN_REDRAW_FRAMES = 4;
+
+function countedFrame(frame) {
+  const match = REDRAW_FRAME.exec(frame);
+  if (!match) return null;
+  const count = Number(match[2]);
+  const total = match[3] === undefined ? 100 : Number(match[3]);
+  if (total < 1 || count > total) return null;
+  return { label: match[1], unit: match[3] === undefined ? '%' : '/', count, total };
+}
+
+function compactRedrawLine(line) {
+  const frames = line.split('\r');
+  if (frames.length < MIN_REDRAW_FRAMES) return line;
+  const result = [];
+  for (let start = 0; start < frames.length;) {
+    const first = countedFrame(frames[start]);
+    if (!first) {
+      result.push(frames[start++]);
+      continue;
+    }
+    let end = start + 1;
+    let last = first.count;
+    let originalBytes = Buffer.byteLength(frames[start]);
+    for (; end < frames.length; end += 1) {
+      const next = countedFrame(frames[end]);
+      if (!next || next.label !== first.label || next.unit !== first.unit || next.total !== first.total
+          || next.count < last) break;
+      last = next.count;
+      originalBytes += 1 + Buffer.byteLength(frames[end]); // includes the separating CR
+    }
+    if (end - start >= MIN_REDRAW_FRAMES && last > first.count) {
+      const notice = '[' + (end - start - 2) + ' progress redraws omitted from preview]';
+      const compact = [frames[start], notice, frames[end - 1]].join('\n');
+      if (Buffer.byteLength(compact) < originalBytes) {
+        result.push(compact);
+        start = end;
+        continue;
+      }
+    }
+    while (start < end) result.push(frames[start++]);
+  }
+  return result.join('\r');
+}
+
+function compactRetainedProgress(output) {
+  if (typeof output !== 'string' || !output.includes('\r')) return output;
+  const lines = output.split('\n');
+  return lines.map((line, index) => {
+    const crlf = index < lines.length - 1 && line.endsWith('\r');
+    return crlf ? compactRedrawLine(line.slice(0, -1)) + '\r' : compactRedrawLine(line);
+  }).join('\n');
+}
+
 export function renderBashText(result) {
   const annotations = [];
   if (result.promoted) {
@@ -48,7 +105,12 @@ export function renderBashText(result) {
     annotations.push('Hint: queue finite jobs with just queue <argv...>. Use terminal_open + dev/wait for interactive work or persistent dev servers (http_ready). Use detach:true + dev/wait if Pueue is unavailable.');
   }
   annotations.push(`[${status}]`);
-  return appendLines(result.output, annotations);
+  // Don't drop data when there is no complete retained spool. In-flight previews
+  // use the unchanged promoted path above; raw spools and read/wait are untouched.
+  const preview = result.truncated && result.full_output_path && result.spool_truncated === false
+    ? compactRetainedProgress(result.output)
+    : result.output;
+  return appendLines(preview, annotations);
 }
 
 export function renderScriptText(result) {
@@ -101,6 +163,35 @@ export function renderEditSummary(relativePath, diff) {
   return `M ${relativePath} (+${added} -${removed})`;
 }
 
+
+const COMPACT_EDIT_MAX_BYTES = 1024;
+const COMPACT_EDIT_MAX_CHANGED_LINES = 12;
+const COMPACT_EDIT_HEADING = '\nChanged lines:\n';
+
+/** Opt-in, changed-lines-only preview. Never store this in the operation receipt. */
+export function renderCompactEditText(targets) {
+  const summary = targets.map(target => renderEditSummary(target.path, target.diff)).join('\n');
+  const omitted = reason => summary + '\n[compact diff omitted: ' + reason + '; use read on the affected paths, limited to relevant lines if known]';
+  if (targets.length !== 1) return omitted('multiple files');
+  const diff = targets[0].diff ?? '';
+  const changed = [];
+  let bytes = Buffer.byteLength(COMPACT_EDIT_HEADING);
+  for (let start = 0; start < diff.length;) {
+    const newline = diff.indexOf('\n', start);
+    const end = newline === -1 ? diff.length : newline;
+    if (diff[start] === '+' || diff[start] === '-') {
+      const separatorBytes = changed.length === 0 ? 0 : 1;
+      if (changed.length >= COMPACT_EDIT_MAX_CHANGED_LINES
+          || end - start + separatorBytes > COMPACT_EDIT_MAX_BYTES - bytes) return omitted('preview limit');
+      const line = diff.slice(start, end);
+      bytes += Buffer.byteLength(line) + separatorBytes;
+      if (bytes > COMPACT_EDIT_MAX_BYTES) return omitted('preview limit');
+      changed.push(line);
+    }
+    start = end + 1;
+  }
+  return changed.length ? summary + COMPACT_EDIT_HEADING + changed.join('\n') : summary;
+}
 
 export function renderEditPartial({ applied = [], failed = [], uncertain = [], unattempted = [], reason } = {}) {
   const lines = ['EDIT_PARTIAL'];

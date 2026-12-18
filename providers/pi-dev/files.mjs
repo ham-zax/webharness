@@ -1172,7 +1172,7 @@ function editPartialError(details) {
   return error;
 }
 
-async function mutatePlannedTarget(plan, signal, operations) {
+async function mutatePlannedTarget(plan, signal, operations, noteWriteAttempt) {
   await operations.beforeGuard?.(plan);
   throwIfAborted(signal);
   let handle;
@@ -1199,11 +1199,12 @@ async function mutatePlannedTarget(plan, signal, operations) {
     }
     throwIfAborted(signal);
     const proposed = Buffer.from(plan.proposed, 'utf8');
+    // Once a write or truncate is attempted, a rejected syscall is not proof of no effect.
+    mutationStarted = true;
+    noteWriteAttempt();
     if (proposed.length === 0) {
-      mutationStarted = true;
       await handle.truncate(0);
     } else {
-      mutationStarted = true;
       await writeHandleBytes(handle, proposed);
       await handle.truncate(proposed.length);
     }
@@ -1229,7 +1230,18 @@ async function mutatePlannedTarget(plan, signal, operations) {
   return { state: 'APPLIED' };
 }
 
-export async function runEdit({ pathMode = 'workspace', defaultCwd, workspaceRoot, targets }, signal, operationOverrides = {}) {
+export async function runEdit(args, signal, { confirmNoEffect, ...operationOverrides } = {}) {
+  let writeAttempted = false;
+  try {
+    return await editTargets(args, signal, operationOverrides, () => { writeAttempted = true; });
+  } catch (error) {
+    // Only the effect owner knows whether this invocation reached a write boundary.
+    if (!writeAttempted) confirmNoEffect?.();
+    throw error;
+  }
+}
+
+async function editTargets({ pathMode = 'workspace', defaultCwd, workspaceRoot, targets }, signal, operationOverrides, noteWriteAttempt) {
   const policy = await resolveFilePolicy({ pathMode, workspaceRoot, defaultCwd });
   const operations = {
     openFile: (target, flags) => fs.open(target, flags),
@@ -1347,7 +1359,7 @@ export async function runEdit({ pathMode = 'workspace', defaultCwd, workspaceRoo
         });
       }
       try {
-        await mutatePlannedTarget(plan, signal, operations);
+        await mutatePlannedTarget(plan, signal, operations, noteWriteAttempt);
         applied.push(plan.requestedPath);
       } catch (error) {
         const message = modelFacingPathMessage(error, plan.canonicalPath, plan.requestedPath);

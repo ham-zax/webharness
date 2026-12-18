@@ -31,6 +31,7 @@ const { runBash, runExec } = executionWorker ? await import('./shell.mjs') : {};
 const { runScript, scriptErrorCode } = executionWorker ? await import('./run-script.mjs') : {};
 import {
   renderBashText,
+  renderCompactEditText,
   renderDetachedText,
   renderEditPartial,
   renderEditSummary,
@@ -513,7 +514,7 @@ function replyWithExistingReceipt(receipt) {
 }
 
 registerTool('mutation_status', {
-  description: 'Read the private receipt for an original edit/write operation key. Does not perform or repeat a mutation. A missing receipt does not prove that nothing ran.',
+  description: 'Read the private receipt for the original edit/write key without repeating the mutation. not_started confirms no write began; the key remains bound to the original operation. A missing receipt does not prove nothing ran.',
   inputSchema: z.object({ operation_key: operationKey }),
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
 }, async args => invoke(async () => {
@@ -523,7 +524,7 @@ registerTool('mutation_status', {
 
 registerTool('edit', {
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  description: 'Apply disjoint oldText replacements in existing files (unique match by default; pass replace_all=true to replace all occurrences, or start_line/end_line for 1-based inclusive line scoping). Exact oldText always wins; fallback tolerates line endings, trailing whitespace and common Unicode punctuation/spaces. Merge edits sharing a line. Multi-file batches may partially apply; failures report affected paths. Returns +/- counts; diff=true returns diffs.',
+  description: 'Apply disjoint oldText replacements in existing files (unique match by default; pass replace_all=true to replace all occurrences, or start_line/end_line for 1-based inclusive line scoping). Exact oldText always wins; fallback tolerates line endings, trailing whitespace and common Unicode punctuation/spaces. Merge edits sharing a line. Multi-file batches may partially apply; failures report affected paths. Returns +/- counts by default; diff=true returns diffs; diff="compact" adds a bounded changed-lines-only preview for one small change.',
   inputSchema: z.object({
     targets: z.array(z.object({
       path: modelPath,
@@ -535,19 +536,21 @@ registerTool('edit', {
         end_line: z.number().int().positive().optional().describe('Optional 1-based inclusive end line scoping where oldText is matched'),
       })).min(1)
     })).min(1),
-    diff: z.boolean().optional().describe('Return unified diffs instead of per-file +/- counts'),
+    diff: z.union([z.boolean(), z.literal('compact')]).optional().describe('true: full diffs; compact: add bounded changed lines for one file; false or omitted: counts only'),
     operation_key: operationKey.optional(),
   })
 }, async (args, extra) => invoke(async () => {
   const outcome = await runWithMutationReceipt({
     stateDir, pathPolicy, key: args.operation_key, kind: 'edit', intent: args.targets, signal: extra.signal,
-  }, () => runEdit({ ...pathPolicy, targets: args.targets }, extra.signal),
+  }, confirmNoEffect => runEdit({ ...pathPolicy, targets: args.targets }, extra.signal, { confirmNoEffect }),
   result => ({ targets_applied: result.targets.length }));
   if (outcome.reused) return replyWithExistingReceipt(outcome.receipt);
   const { result, receipt } = outcome;
-  const text = args.diff
+  const text = args.diff === true
     ? result.targets.map(target => renderEditText(target.path, target.diff)).join('\n\n')
-    : result.targets.map(target => renderEditSummary(target.path, target.diff)).join('\n');
+    : (args.diff === 'compact'
+      ? renderCompactEditText(result.targets)
+      : result.targets.map(target => renderEditSummary(target.path, target.diff)).join('\n'));
   return {
     content: [{ type: 'text', text: receipt ? `${text}\n${renderMutationReceipt(receipt)}` : text }],
     ...(receipt ? { structuredContent: { receipt } } : {}),
@@ -613,7 +616,7 @@ if (pathMode === 'user') {
   }));
 
   registerTool('review_changes', {
-    description: 'Return one bounded aggregate review of Git changes: status, tracked line counts, and a unified patch within the shared patch budget. Omit rev to inspect the current working tree (including untracked files) once after the final related edit; pass rev (e.g. "HEAD~3..HEAD" or a commit SHA) to inspect commit history read-only. cwd selects the repository; optional paths narrow review to literal files or directories. This tool is read-only and creates no Git refs, commits, or temporary index state.',
+    description: 'Return one bounded aggregate review of Git changes: status, tracked line counts, and a unified patch within the shared patch budget. Omit rev to inspect the current working tree (including untracked files) once after the final related edit; pass rev (e.g. "HEAD~3..HEAD" or a commit SHA) to inspect commit history read-only. cwd selects the repository; optional paths narrow review to literal files or directories. If a compact edit preview was omitted, use paths to scope the review to the affected files. This tool is read-only and creates no Git refs, commits, or temporary index state.',
     inputSchema: z.object({
       cwd: cwdPath.optional(),
       paths: z.array(z.string().min(1)).min(1).max(256).optional().describe('Optional literal paths relative to cwd, or absolute paths inside the selected repository'),
@@ -693,6 +696,12 @@ if (pathMode === 'user') {
 }
 
 if (mode === 'unrestricted') {
+  const commandTimeoutRange = 'timeout_seconds must be greater than 0 and at most 300 (fractions allowed). It does not extend the connector window. Queue long finite work with Pueue; use terminal_open, dev/wait and terminal_read for persistent or interactive work.';
+  const commandTimeoutSeconds = z.number()
+    .positive({ message: commandTimeoutRange })
+    .max(300, { message: commandTimeoutRange })
+    .optional()
+    .describe('Hard execution deadline in seconds. Default 30s without a connector budget; max 300s, fractions allowed. A connector budget can change the default and promote a running command to a job. Follow its wait hint rather than rerunning it. This deadline does not extend the connector window. Not allowed with detach.');
   registerTool('exec', {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     description: 'Run structured argv with no shell parsing. Arguments are passed literally; optional stdin pipes UTF-8 text (up to 1 MiB) without shell quoting. Use for short known-duration commands (<15s). Queue long noninteractive work with Pueue when it has a completion point. Start persistent dev servers with terminal/terminal_open. For detached jobs, wait on the exit file with companion_log_path. Output is bounded and truncated output has a retained-file path.',
@@ -700,9 +709,7 @@ if (mode === 'unrestricted') {
       argv: z.array(z.string()).min(1).max(256).describe('Executable name/path followed by literal arguments. Do not add shell quoting around individual elements.'),
       cwd: cwdPath.optional(),
       stdin: z.string().max(1_048_576).optional().describe('Optional UTF-8 text piped to stdin (at most 1 MiB); not allowed with detach.'),
-      timeout_seconds: z.number().positive().max(300, {
-        message: `timeout_seconds must be from 1 to 300. This deadline cannot extend the connector window. ${PUEUE_ROUTING} ${TERMINAL_ROUTING}`
-      }).optional().describe('Execution deadline: default 30s, max 300s; does not extend the connector window. Not allowed with detach.'),
+      timeout_seconds: commandTimeoutSeconds,
       detach: z.boolean().optional().describe(`${DETACH_FALLBACK} Starts in the background with stdin closed and returns job_id, pid, log_path and exit_path.`)
     })
   }, async (args, extra) => invoke(async () => {
@@ -735,9 +742,7 @@ if (mode === 'unrestricted') {
   inputSchema: z.object({
       command: z.string().min(1),
       cwd: cwdPath.optional(),
-      timeout_seconds: z.number().positive().max(300, {
-        message: `timeout_seconds must be from 1 to 300. This deadline cannot extend the connector window. ${PUEUE_ROUTING} ${TERMINAL_ROUTING}`
-      }).optional().describe('Execution deadline: default 30s, max 300s; does not extend the connector window. Not allowed with detach.'),
+      timeout_seconds: commandTimeoutSeconds,
       detach: z.boolean().optional().describe(`${DETACH_FALLBACK} Starts in the background with stdin closed and returns job_id, pid, log_path and exit_path.`)
     })
   }, async (args, extra) => invoke(async () => {

@@ -152,20 +152,24 @@ export async function runWithMutationReceipt({ stateDir, pathPolicy, key, kind, 
     return { state, receipt_id: operationId, tool: kind, ...(details ? { details } : {}) };
   };
   let entered = false;
+  let noEffectConfirmed = false;
+  // Internal acknowledgement from the effect owner, never a request field or an error-message inference.
+  const confirmNoEffect = () => { noEffectConfirmed = true; };
   try {
     let result;
     try {
       signal?.throwIfAborted();
       entered = true;
-      result = await run();
+      result = await run(confirmNoEffect);
     } catch (error) {
       const partial = error?.editPartial;
       try {
-        if (!entered || error?.code === 'WRITE_EXPECTATION_MISMATCH') finish('not_started');
+        if (!entered) finish('not_started');
         else if (partial) finish('partial', {
           applied: partial.applied.length, failed: partial.failed.length,
           uncertain: partial.uncertain.length, unattempted: partial.unattempted.length,
         });
+        else if (noEffectConfirmed || (kind === 'write' && error?.code === 'WRITE_EXPECTATION_MISMATCH')) finish('not_started');
         else finish('unknown_outcome');
       } catch {
         throw receiptError('RECEIPT_RESULT_UNAVAILABLE', 'the effect may have occurred; keep the original key and inspect the targets');

@@ -366,8 +366,8 @@ test('bash and exec reject timeout_seconds above 300s with the long-work route',
       assert.equal(rejected.isError, true, `${name} must reject a deadline above the cap`);
       assert.match(
         textOf(rejected),
-        /timeout_seconds must be from 1 to 300[\s\S]*terminal_open[\s\S]*wait[\s\S]*terminal_read/,
-        `${name} must name the cap and the long-work route`
+        /timeout_seconds must be greater than 0 and at most 300 \(fractions allowed\)[\s\S]*connector window[\s\S]*Pueue[\s\S]*terminal_open[\s\S]*wait[\s\S]*terminal_read/,
+        `${name} must name the accepted range and the long-work routes`
       );
     }
     const accepted = await client.callTool({ name: 'bash', arguments: { command: 'echo capped-ok', timeout_seconds: 300 } });
