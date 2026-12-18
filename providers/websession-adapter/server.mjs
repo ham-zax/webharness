@@ -534,6 +534,12 @@ function handleEnhancedCallLookup(req, res) {
   if (recovered.notFound) return rejected(404, 'operation_receipt_not_found');
   const { operation, continuationToken } = recovered;
   const statusUrl = enhancedStatusUrl(publicBase(req), continuationToken, operation.id);
+  if (prefersPlainText(req.headers.accept)) {
+    return sendPlainBody(res, [
+      'WEBSESSION-MCP-BRIDGE/1', `state: ${operation.state}`,
+      `operation_id: ${operation.id}`, `status_url: ${statusUrl}`,
+    ].join('\n'));
+  }
   return sendJson(res, 200, {
     protocol: 'WEBSESSION-MCP-BRIDGE/1', state: operation.state,
     operation_id: operation.id, status_url: statusUrl,

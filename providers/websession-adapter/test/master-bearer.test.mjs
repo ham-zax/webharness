@@ -185,8 +185,8 @@ test('a dropped initial POST receipt is recovered by its original key without di
   const port = await reservePort();
   await startAdapterServer(t, stateDir, port, `http://127.0.0.1:${fixture.address().port}/mcp`);
   const base = `http://127.0.0.1:${port}`;
-  const recover = (key, token = issuer.token) => fetch(`${base}/v1/calls/by-key`, {
-    headers: { authorization: `Bearer ${token}`, 'idempotency-key': key },
+  const recover = (key, token = issuer.token, accept = 'application/json') => fetch(`${base}/v1/calls/by-key`, {
+    headers: { authorization: `Bearer ${token}`, 'idempotency-key': key, accept },
   });
 
   for (const mode of ['completed', 'unknown']) {
@@ -221,6 +221,14 @@ test('a dropped initial POST receipt is recovered by its original key without di
       assert.equal(snapshot.state, mode === 'completed' ? 'completed' : 'unknown_outcome');
     }
     assert.equal(again.result, undefined, 'receipt lookup never includes result content');
+    const plain = await recover(key, issuer.token, 'text/plain');
+    assert.equal(plain.status, 200);
+    assert.match(plain.headers.get('content-type'), /^text\/plain/);
+    assert.equal(plain.headers.get('cache-control'), 'no-store');
+    assert.equal(await plain.text(), [
+      'WEBSESSION-MCP-BRIDGE/1', `state: ${again.state}`,
+      `operation_id: ${running.operation_id}`, `status_url: ${running.status_url}`,
+    ].join('\n'));
     if (mode === 'completed') assert.match(done.result, /fixture result/);
     else assert.equal(done.result, undefined);
     assert.equal(readFileSync(join(stateDir, mode), 'utf8'), 'fixture marker');

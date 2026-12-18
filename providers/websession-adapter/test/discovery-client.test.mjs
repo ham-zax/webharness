@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,7 +64,14 @@ count=0
 if [[ -f $FIXTURE/count ]]; then read -r count < "$FIXTURE/count"; fi
 count=$((count + 1))
 printf '%s\\n' "$count" > "$FIXTURE/count"
-if [[ $count == \${CURL_TIMEOUT_AT:-0} ]]; then exit 28; fi
+if [[ $count == \${CURL_TIMEOUT_AT:-0} ]]; then
+  printf '%s\\n' "\${CURL_FIXTURE_DIAGNOSTIC:-}" >&2
+  exit 28
+fi
+if [[ $count == \${CURL_ERROR_AT:-0} ]]; then
+  printf '%s\\n' "\${CURL_FIXTURE_DIAGNOSTIC:-}" >&2
+  exit 7
+fi
 cat "$FIXTURE/response-$count" > "$out"
 printf '%s' "\${HTTP_CODE:-200}"
 `);
@@ -638,39 +645,92 @@ test('client handles instructions, schemas, failure states, and single status fe
     assert.equal(result.status, 0, result.stderr);
     assert.equal(result.stdout, body);
   }
-  for (const state of ['tool_failed', 'rejected', 'expired', 'confirmation_required', 'unexpected']) {
-    const result = run(['call', 'echo'], [response(state, '', 'error: bad\n')]);
+  for (const [state, expected] of [
+    ['tool_failed', /tool_failed/], ['rejected', /rejected/], ['expired', /expired/],
+    ['confirmation_required', /confirmation_required/], ['unexpected', /unexpected operation state/],
+  ]) {
+    const result = run(['call', 'echo'], [response(state, '', 'error: withheld\n')]);
     assert.equal(result.status, 1);
     assert.equal(result.stdout, '');
-    assert.match(result.stderr, new RegExp(state));
+    assert.match(result.stderr, expected);
+    assert.doesNotMatch(result.stderr, /withheld/);
   }
   const unknown = run(['call', 'echo'], [response('unknown_outcome')]);
   assert.equal(unknown.status, 2);
-  assert.match(unknown.stderr, /do not retry/);
+  assert.match(unknown.stderr, /do not submit the call again/);
   const status = run(['status', 'https://bridge.example/v1/operations/token/op'], [response('completed', 'done')]);
   assert.equal(status.status, 0, status.stderr);
   assert.equal(status.stdout, 'done');
   const running = run(['status', 'https://bridge.example/v1/operations/token/op'], [response('running')]);
   assert.equal(running.status, 3);
-  assert.match(running.stderr, /status_url: https:\/\/bridge.example\/v1\/operations/);
+  assert.match(running.stderr, /^timeout;/);
+  assert.doesNotMatch(running.stderr, /bridge\.example|status_url/);
   const invalid = run(['call', 'bad/tool'], []);
   assert.equal(invalid.status, 1);
   assert.match(invalid.stderr, /invalid tool name/);
 });
 
 
-test('client reports polling timeouts without retrying the call and rejects HTTP errors', (t) => {
+test('client times out without exposing a receipt and recovers using the saved key without POST', (t) => {
   const { directory, run, capability } = clientFixture(t);
-  const timed = run(['call', 'echo'], [response('running'), ''], '', { CURL_TIMEOUT_AT: '2', WH_MAX_SECONDS: '1', WH_WAIT: '0' });
+  const placeholder = 'https://bridge.example/v1/operations/token/op';
+  const timed = run(['call', 'echo'], [response('running')], '', {
+    CURL_TIMEOUT_AT: '2', CURL_FIXTURE_DIAGNOSTIC: placeholder, WH_MAX_SECONDS: '5', WH_WAIT: '0',
+  });
   assert.equal(timed.status, 3, timed.stderr);
   assert.equal(timed.stdout, '');
-  assert.match(timed.stderr, /status_url: https:\/\/bridge.example\/v1\/operations\/token\/op/);
-  assert.match(readFileSync(join(directory, 'argv'), 'utf8'), /--max-time\n1\n/);
-  const rejected = run(['login', 'https://bridge.example'], ['{}'], capability, { HTTP_CODE: '401' });
+  assert.doesNotMatch(timed.stderr, /bridge\.example|status_url/);
+  const files = readdirSync(join(directory, 'home')).filter(name => name.startsWith('recover.'));
+  assert.equal(files.length, 1);
+  const receiptFile = join(directory, 'home', files[0]);
+  const key = readFileSync(receiptFile, 'utf8').trimEnd();
+  assert.match(key, /^[A-Za-z0-9._-]{1,64}$/);
+  assert.equal(statSync(receiptFile).mode & 0o777, 0o600);
+  assert.match(timed.stderr, /wh recover @/);
+  assert.ok(!timed.stderr.includes(key));
+  const before = readFileSync(join(directory, 'argv'), 'utf8');
+  assert.ok(before.includes('Idempotency-Key: ' + key));
+  assert.equal((before.match(/--data-binary/g) ?? []).length, 1);
+  assert.equal(readFileSync(join(directory, 'count'), 'utf8'), '2\n');
+
+  const recovered = run(['recover', '@' + receiptFile], [
+    response('completed').split('chunk_count:')[0],
+    response('completed', 'original result'),
+  ]);
+  assert.equal(recovered.status, 0, recovered.stderr);
+  assert.equal(recovered.stdout, 'original result');
+  assert.equal(recovered.stderr, '');
+  const recoveryArgs = readFileSync(join(directory, 'argv'), 'utf8').slice(before.length);
+  assert.ok(recoveryArgs.includes('/v1/calls/by-key'));
+  assert.ok(recoveryArgs.includes('Idempotency-Key: ' + key));
+  assert.ok(!recoveryArgs.includes('--data-binary'));
+  const headers = readFileSync(join(directory, 'headers'), 'utf8');
+  assert.equal(headers, ('Authorization: Bearer ' + capability + '\n').repeat(3));
+});
+
+test('client keeps a caller-selected key usable after an interrupted first request and safe HTTP errors', (t) => {
+  const { directory, run, capability } = clientFixture(t);
+  const key = 'chosen-before-dispatch';
+  const placeholder = 'https://bridge.example/v1/operations/token/op';
+  const first = run(['call', 'echo'], [], '', {
+    WH_OPERATION_KEY: key, CURL_ERROR_AT: '1', CURL_FIXTURE_DIAGNOSTIC: placeholder,
+  });
+  assert.equal(first.status, 1, first.stderr);
+  assert.match(first.stderr, /curl failed \(exit 7\)/);
+  assert.match(first.stderr, /original operation key/);
+  assert.doesNotMatch(first.stderr, /bridge\.example|chosen-before-dispatch|status_url/);
+  assert.equal(readFileSync(join(directory, 'count'), 'utf8'), '1\n');
+
+  const rejected = run(['recover', key], [placeholder + '\n' + capability], '', { HTTP_CODE: '404' });
   assert.equal(rejected.status, 1);
-  assert.match(rejected.stderr, /HTTP 401/);
-  assert.equal(rejected.stdout.includes(capability), false);
-  assert.equal(rejected.stderr.includes(capability), false);
+  assert.match(rejected.stderr, /HTTP 404/);
+  assert.doesNotMatch(rejected.stderr, /bridge\.example|status_url/);
+  assert.ok(!rejected.stderr.includes(capability));
+  assert.equal(readFileSync(join(directory, 'count'), 'utf8'), '1\n');
+  assert.doesNotMatch(readFileSync(join(directory, 'argv'), 'utf8').split('/v1/calls?').at(-1), /--data-binary/);
+  const malformed = run(['recover', 'with space'], []);
+  assert.equal(malformed.status, 1);
+  assert.match(malformed.stderr, /invalid operation key/);
   const invalidWait = run(['tools'], [], '', { WH_WAIT: '91' });
   assert.equal(invalidWait.status, 1);
   assert.match(invalidWait.stderr, /WH_WAIT/);
@@ -708,7 +768,7 @@ test('tool signatures put required parameters first and keep one summary sentenc
   }), 'dev_file_ops(operations: ({ kind: "move", path: string, to: string }|{ kind: "delete", path: string })[], cwd?: string)  Move or delete files.');
 });
 
-test('client sh sends a script without JSON quoting and reports errors that lack a final newline', (t) => {
+test('client sh preserves script bytes and withholds untrusted error bodies', (t) => {
   const { directory, run } = clientFixture(t);
   const script = 'x="it\'s \\"q\\" $HOME"\n\tprintf \'%s\\\\n\' "$x" \u0001é';
   for (const [args, input] of [[['sh'], script], [['sh', '-'], script], [['sh', script], '']]) {
@@ -723,10 +783,12 @@ test('client sh sends a script without JSON quoting and reports errors that lack
   assert.equal(run(['sh'], [], '').status, 1);
   const failed = run(['call', 'echo'], ['WEBSESSION-MCP-BRIDGE/1\nstate: tool_failed\nerror: first line\nsecond line']);
   assert.equal(failed.status, 1);
-  assert.equal(failed.stderr, 'tool_failed: first line\nsecond line\n');
+  assert.match(failed.stderr, /^tool_failed;/);
+  assert.doesNotMatch(failed.stderr, /first line|second line/);
   const rejected = run(['call', 'echo', '{'], ['{"code":"invalid_request","message":"bad JSON"}\n'], '', { HTTP_CODE: '400' });
   assert.equal(rejected.status, 1);
-  assert.equal(rejected.stderr, 'HTTP 400: {"code":"invalid_request","message":"bad JSON"}\n');
+  assert.match(rejected.stderr, /^HTTP 400;/);
+  assert.doesNotMatch(rejected.stderr, /invalid_request|bad JSON/);
 });
 
 test('client caps large results, keeps head and tail, and saves the full output', (t) => {

@@ -53,7 +53,17 @@ the original operation ID before dispatch. If the first response is lost, use
 capability. This lookup does not dispatch, change turn ownership, or resubmit
 the command. With the Python client, set `WS_OPERATION_KEY` beforehand when
 the calling process might disappear, then run `client.py recover ORIGINAL_KEY`.
-When the client survives a failed call it also prints its original key.
+When the Python client survives a failed call it also prints its original key.
+The Bash/curl client accepts a preselected `WH_OPERATION_KEY` for `wh call` or
+`wh sh`. Otherwise it saves a generated key in a private file under `WH_HOME`
+before sending, removes it after a successful reply, and identifies only the
+local key-file path on an unresolved call. Use `wh recover KEY` or
+`wh recover @KEY_FILE` with the original logged-in host and active capability.
+Remove the key file after recovery. Recovery is a lookup, never a new call.
+Update both the served helper and downloaded copies before relying on these
+diagnostics; older copies can still print protected status links. Bash recovery
+requires an adapter that supports plain-text receipts. During a version mismatch
+use the existing authenticated JSON lookup with the original key.
 
 Poll the returned protected status URL to recover the original completed
 result or an explicit `unknown_outcome`. Do not reconstruct or log that URL

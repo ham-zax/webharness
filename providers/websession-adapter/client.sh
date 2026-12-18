@@ -29,7 +29,8 @@ headers=$work/headers
 : > "$work/empty-headers"
 status_url=''
 state=''
-error=''
+recovery_file=''
+can_recover_by_key=false
 started=$SECONDS
 
 load_access() {
@@ -42,10 +43,19 @@ load_access() {
   unset capability
 }
 
-timeout() {
-  printf 'timeout; status_url: %s\n' "${status_url:-unavailable; do not retry the call automatically}" >&2
-  exit 3
+recovery_failure() {
+  local code=$1
+  shift
+  printf '%s; do not submit the call again.\n' "$*" >&2
+  if [[ -n $recovery_file ]]; then
+    printf 'Recover this call with: wh recover %q\n' "@$recovery_file" >&2
+  elif [[ $can_recover_by_key == true ]]; then
+    printf 'Use wh recover with the original operation key.\n' >&2
+  fi
+  exit "$code"
 }
+
+timeout() { recovery_failure 3 'timeout'; }
 
 request() {
   local url=$1 limit=$((wait_seconds + 5)) remaining code rc
@@ -53,13 +63,16 @@ request() {
   remaining=$((max_seconds - (SECONDS - started)))
   (( remaining > 0 )) || timeout
   (( limit <= remaining )) || limit=$remaining
-  if code=$(curl -sS --max-time "$limit" --header "@$headers" \
-    --header 'Accept: text/plain' --output "$response" --write-out '%{http_code}' "$@" "$url"); then
-    [[ $code == 200 ]] || fail "HTTP $code: $(head -c 600 -- "$response" | tr -d '\r\n')"
+  # Do not echo curl diagnostics or remote failure bodies: either can contain a
+  # protected URL. Ignore user curl tracing/configuration for private requests.
+  if code=$(curl -q -s --max-time "$limit" --header "@$headers" \
+    --header 'Accept: text/plain' --output "$response" --write-out '%{http_code}' "$@" -- "$url" 2>/dev/null); then
+    [[ $code =~ ^[0-9]{3}$ ]] || recovery_failure 1 'invalid HTTP response status'
+    [[ $code == 200 ]] || recovery_failure 1 "HTTP $code"
   else
     rc=$?
     (( rc != 28 )) || timeout
-    fail "curl failed (exit $rc); do not retry a call automatically"
+    recovery_failure 1 "curl failed (exit $rc)"
   fi
 }
 
@@ -99,42 +112,65 @@ json_string() {
 
 # Read only protocol headers. After result:, keep the untouched remainder.
 result() {
-  local line rest found=false
+  local line found=false
   state=''
-  error=''
   exec 3< "$response"
   IFS= read -r line <&3 || true
-  [[ $line == 'WEBSESSION-MCP-BRIDGE/1' ]] || { exec 3<&-; fail 'unexpected response'; }
+  [[ $line == 'WEBSESSION-MCP-BRIDGE/1' ]] || { exec 3<&-; recovery_failure 1 'unexpected response'; }
   while IFS= read -r line <&3 || [[ -n $line ]]; do
     case $line in
       'state: '*) state=${line#state: } ;;
       'status_url: '*) status_url=${line#status_url: } ;;
-      'error: '*)
-        # The error is the last header and may span several lines.
-        error=${line#error: }
-        while IFS= read -r rest <&3 || [[ -n $rest ]]; do error+=$'\n'$rest; done
-        break ;;
+      'error: '*) break ;;  # Remote error text may contain private links.
       'result:') found=true; break ;;
     esac
   done
   case $state in
     completed)
-      [[ $found == true ]] || { exec 3<&-; fail 'completed response has no result'; }
+      [[ $found == true ]] || { exec 3<&-; recovery_failure 1 'completed response has no result'; }
       cat <&3 > "$work/result"
       exec 3<&-
       emit "$work/result"
       return 0 ;;
     queued|running) exec 3<&-; return 4 ;;
-    unknown_outcome) exec 3<&-; printf 'unknown_outcome: do not retry; check the effect first\n' >&2; exit 2 ;;
-    tool_failed|rejected|expired) exec 3<&-; fail "$state: ${error:-$state}" ;;
-    *) exec 3<&-; fail "unexpected state: ${state:-missing}" ;;
+    unknown_outcome) exec 3<&-; recovery_failure 2 'unknown_outcome: check the effect first' ;;
+    tool_failed|rejected|expired|confirmation_required) exec 3<&-; recovery_failure 1 "$state" ;;
+    *) exec 3<&-; recovery_failure 1 'unexpected operation state' ;;
   esac
 }
 
 fetch_status() {
-  local headers=$work/empty-headers
-  [[ $status_url =~ ^https?://[^[:space:]]+$ ]] || fail 'invalid status_url'
-  request "${status_url}?wait=${wait_seconds}"
+  local headers=$work/empty-headers separator='?'
+  [[ $status_url =~ ^https?://[^[:space:]]+$ ]] || recovery_failure 1 'invalid status URL'
+  if [[ $status_url == *\?* ]]; then separator='&'; fi
+  request "${status_url}${separator}wait=${wait_seconds}"
+}
+
+poll_result() {
+  local rc
+  while true; do
+    if result; then return 0; else rc=$?; fi
+    (( rc == 4 )) || return "$rc"
+    fetch_status
+  done
+}
+
+valid_operation_key() {
+  [[ $1 =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail 'invalid operation key'
+}
+
+read_recovery_receipt() {
+  local line
+  {
+    IFS= read -r line || true
+    [[ $line == 'WEBSESSION-MCP-BRIDGE/1' ]] || recovery_failure 1 'invalid recovery receipt'
+    while IFS= read -r line || [[ -n $line ]]; do
+      case $line in
+        'status_url: '*) status_url=${line#status_url: }; break ;;
+      esac
+    done
+  } < "$response"
+  [[ -n $status_url ]] || recovery_failure 1 'invalid recovery receipt'
 }
 
 command=${1:-}
@@ -191,19 +227,41 @@ case $command in
       *) printf '%s' "$arguments" >> "$work/request" ;;
     esac
     printf '}' >> "$work/request"
-    if [[ -r /proc/sys/kernel/random/uuid ]]; then
-      IFS= read -r nonce < /proc/sys/kernel/random/uuid
+    if [[ -v WH_OPERATION_KEY ]]; then
+      nonce=$WH_OPERATION_KEY
+      valid_operation_key "$nonce"
     else
-      nonce="$(date +%s)-$RANDOM-$RANDOM"
+      if [[ -r /proc/sys/kernel/random/uuid ]]; then
+        IFS= read -r nonce < /proc/sys/kernel/random/uuid
+      else
+        nonce="$(date +%s)-$RANDOM-$RANDOM"
+      fi
+      valid_operation_key "$nonce"
+      # Save the key before the first request, without ever saving a bearer URL.
+      # A separate file per submission keeps simultaneous calls recoverable.
+      recovery_file=$(mktemp -- "$WH_HOME/recover.XXXXXXXX")
+      printf '%s\n' "$nonce" > "$recovery_file"
     fi
-    [[ $nonce =~ ^[A-Za-z0-9._-]{1,64}$ ]] || fail 'invalid generated idempotency key'
+    can_recover_by_key=true
     request "$base/v1/calls?wait=$wait_seconds" --header 'Content-Type: application/json' \
       --header "Idempotency-Key: $nonce" --data-binary "@$work/request"
-    while true; do
-      if result; then break; else rc=$?; fi
-      (( rc == 4 )) || exit "$rc"
-      fetch_status
-    done ;;
+    poll_result
+    if [[ -n $recovery_file ]]; then rm -f -- "$recovery_file"; fi ;;
+  recover)
+    [[ $# == 1 ]] || fail 'usage: wh recover <operation-key|@key-file>'
+    nonce=$1
+    if [[ $1 == @* ]]; then
+      recovery_file=${1#@}
+      [[ -f $recovery_file && -r $recovery_file ]] || fail 'cannot read recovery key file'
+      IFS= read -r nonce < "$recovery_file" || true
+    fi
+    valid_operation_key "$nonce"
+    can_recover_by_key=true
+    load_access
+    request "$base/v1/calls/by-key" --header "Idempotency-Key: $nonce"
+    read_recovery_receipt
+    fetch_status
+    poll_result ;;
   status)
     [[ $# == 1 ]] || fail 'usage: wh status <status_url>'
     status_url=$1
@@ -213,5 +271,5 @@ case $command in
     if result; then exit 0; else rc=$?; fi
     (( rc != 4 )) || timeout
     exit "$rc" ;;
-  *) fail 'usage: wh login|tools|instructions|schema|sh|call|status' ;;
+  *) fail 'usage: wh login|tools|instructions|schema|sh|call|recover|status' ;;
 esac
