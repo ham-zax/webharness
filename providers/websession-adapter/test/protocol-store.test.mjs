@@ -2645,6 +2645,15 @@ test('sequential /v1/batch enforces dev_wait outcomes, promotion deferral regard
           _meta: { 'webharness/wait-outcome': { status: 'cancelled' } },
         };
       }
+      if (args.mode?.startsWith('terminal-')) {
+        const exitStatus = args.mode === 'terminal-success' ? 0 : 7;
+        return {
+          content: [{ type: 'text', text: 'finished without a text exit footer' }],
+          _meta: { 'webharness/wait-outcome': {
+            status: 'matched', exitStatus, ...(args.mode === 'terminal-cleanup' ? { requireSuccess: false } : {}),
+          } },
+        };
+      }
       if (args.mode === 'pueue-failed') {
         return {
           content: [{ type: 'text', text: 'matched build pueue_task=4 result=Failed(2)\n--- tail ---\nerror' }],
@@ -2654,6 +2663,12 @@ test('sequential /v1/batch enforces dev_wait outcomes, promotion deferral regard
       return {
         content: [{ type: 'text', text: 'matched build pueue_task=4 result=Success\n--- tail ---\nok' }],
         _meta: { 'webharness/wait-outcome': { status: 'matched', pueueResult: 'Success' } },
+      };
+    }
+    if (name === 'dev_exec' && args.mode === 'failure-without-footer') {
+      return {
+        content: [{ type: 'text', text: 'original command output' }],
+        _meta: { 'webharness/command-outcome': 'failed' },
       };
     }
     if (name === 'dev_exec' && args.mode === 'promoted') {
@@ -2704,7 +2719,7 @@ test('sequential /v1/batch enforces dev_wait outcomes, promotion deferral regard
     body: JSON.stringify({ version: 1, sequential: true, ...body }),
   }).then(r => r.json());
 
-  for (const mode of ['pending', 'timeout', 'cancelled', 'pueue-failed']) {
+  for (const mode of ['pending', 'timeout', 'cancelled', 'pueue-failed', 'terminal-failed']) {
     const res = await postBatch(`wait-${mode}`, {
       calls: [
         { tool: 'dev_wait', arguments: { name: 'build', mode, step: mode } },
@@ -2712,6 +2727,7 @@ test('sequential /v1/batch enforces dev_wait outcomes, promotion deferral regard
       ],
     });
     assert.equal(res.results[0].state, 'completed', mode);
+    assert.equal(res.results[0].step_outcome, 'failed', mode);
     assert.equal(res.results[1].state, 'rejected', mode);
     assert.equal(res.results[1].error, 'skipped_after_prior_failure', mode);
     assert.equal(executed.includes(`dev_edit:after-${mode}`), false, mode);
@@ -2726,6 +2742,26 @@ test('sequential /v1/batch enforces dev_wait outcomes, promotion deferral regard
   });
   assert.equal(okWait.results[1].state, 'completed');
   assert.equal(okWait.results[1].result, 'ok:after-success');
+
+  for (const mode of ['terminal-success', 'terminal-cleanup']) {
+    const res = await postBatch('wait-' + mode, { calls: [
+      { tool: 'dev_wait', arguments: { name: mode, mode } },
+      { tool: 'dev_edit', arguments: { step: 'after-' + mode } },
+    ] });
+    assert.equal(res.results[0].step_outcome, 'succeeded');
+    assert.equal(res.results[1].state, 'completed');
+  }
+
+  const plain = await fetch(base + '/v1/calls?wait=5', {
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer ' + issued.token, 'content-type': 'application/json',
+      'idempotency-key': 'typed-plain-fixture', accept: 'text/plain',
+    },
+    body: JSON.stringify({ version: 1, tool: 'dev_exec', arguments: { mode: 'failure-without-footer' } }),
+  });
+  assert.equal(plain.status, 200);
+  assert.match(await plain.text(), /\nstep_outcome: failed\nchunk_count: 1\nresult:\noriginal command output$/);
 
   // Nested local_fallback_dispatch wait failure stops subsequent outer steps.
   const nestedFail = await postBatch('nested-wait-fail', {

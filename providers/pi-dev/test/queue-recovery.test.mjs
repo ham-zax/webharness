@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/client';
 import { StdioClientTransport } from '@modelcontextprotocol/client/stdio';
+import { BrokerClient } from '../../terminal/broker-client.mjs';
+import { makeSandbox, startBroker, waitFor } from '../../terminal/test/helpers.mjs';
 
 const repo = fileURLToPath(new URL('../../../', import.meta.url));
 const devServer = path.join(repo, 'providers/pi-dev/server.mjs');
@@ -29,7 +31,7 @@ async function poll(fn) {
   throw new Error('disposable queue did not reach the expected state');
 }
 
-async function startQueue(t) {
+async function startQueue(t, terminalSocket = undefined) {
   const dir = await fs.mkdtemp('/tmp/wh-q-');
   let daemon;
   let stopped;
@@ -64,7 +66,7 @@ async function startQueue(t) {
     PUEUE_CONFIG_PATH: config, MCP_DEV_PATH_MODE: 'user',
     MCP_DEV_SHELL_MODE: 'unrestricted', MCP_DEV_DEFAULT_CWD: dir,
     MCP_DEV_STATE_DIR: path.join(dir, 'dev-state'),
-    MCP_DEV_TERMINAL_SOCKET: path.join(dir, 'unused-terminal.sock'),
+    MCP_DEV_TERMINAL_SOCKET: terminalSocket ?? path.join(dir, 'unused-terminal.sock'),
     MCP_LOCAL_FALLBACK_ONLY_SERVERS: 'dev',
     MCP_LOCAL_INNER_CONFIG: path.join(dir, 'local.json'),
   };
@@ -98,10 +100,11 @@ async function withClient(fixture, route, use) {
   const client = new Client({ name: 'queue-recovery-test', version: '1' });
   try {
     await client.connect(transport);
-    const call = (name, args) => client.callTool(route === 'local'
-      ? { name: 'fallback_dispatch', arguments: { server: 'dev', tool: name, arguments: args } }
-      : { name, arguments: args });
-    await use({ call, transport, instructions: client.getInstructions() });
+    const request = (name, args) => client.callTool({ name, arguments: args });
+    const call = (name, args) => route === 'local'
+      ? request('fallback_dispatch', { server: 'dev', tool: name, arguments: args })
+      : request(name, args);
+    await use({ call, request, transport, instructions: client.getInstructions() });
   } finally {
     await client.close();
   }
@@ -258,4 +261,50 @@ test('an expired observation is not a job result; recovery and ambiguity never d
     assert.doesNotMatch(textOf(refusal), /result=Success/);
   });
   assert.equal((await fixture.tasks()).length, 2);
+});
+
+test('Local MCP gates dependent steps on real Pueue and Terminal exits', {
+  ...options,
+  skip: options.skip || (spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status !== 0 && 'requires tmux'),
+}, async t => {
+  const terminal = await makeSandbox(t);
+  await startBroker(t, terminal);
+  const broker = new BrokerClient({ socketPath: terminal.brokerSocket });
+  const fixture = await startQueue(t, terminal.brokerSocket);
+  for (const code of [0, 7]) {
+    await broker.request('session.open', { name: 'terminal-' + code, command: 'sleep 0.08; exit ' + code });
+    await fixture.pueue('add', '--escape', '--label', 'finite-' + code, '--', '/bin/sh', '-c', 'exit ' + code);
+  }
+  await broker.request('session.open', { name: 'terminal-pending', command: 'cat' });
+  await poll(async () => (await fixture.tasks()).filter(task => task.status.Done).length === 2);
+  for (const code of [0, 7]) {
+    await waitFor(async () => (await broker.request('session.observe', { name: 'terminal-' + code })).paneDead);
+  }
+
+  await withClient(fixture, 'local', async ({ request }) => {
+    const run = async (name, condition, shouldAdvance, stopOnError = true) => {
+      const result = await request('fallback_dispatch', {
+        sequential: true, stop_on_error: stopOnError, calls: [
+          { server: 'dev', tool: 'wait', arguments: { name, condition, hold_seconds: 0 } },
+          { server: 'dev', tool: 'exec', arguments: { argv: ['/bin/echo', 'dependent fixture marker'] } },
+        ],
+      });
+      const [observation, next] = result.structuredContent.results;
+      assert.equal(observation.status, 'fulfilled');
+      assert.equal(next.status, shouldAdvance ? 'fulfilled' : 'rejected', name + ': ' + textOf(result));
+      if (shouldAdvance) assert.match(textOf(next.result), /dependent fixture marker/);
+      else assert.equal(next.error.code, 'SKIPPED_AFTER_PRIOR_FAILURE');
+      return observation.result;
+    };
+
+    for (const code of [0, 7]) {
+      await run('finite-batch-' + code, labelCondition('finite-' + code), code === 0);
+      const observed = await run('terminal-batch-' + code, { kind: 'terminal_exit', session: 'terminal-' + code }, code === 0);
+      if (code === 7) assert.equal(observed._meta['webharness/wait-outcome'].exitStatus, code);
+    }
+    await run('terminal-cleanup', { kind: 'terminal_exit', session: 'terminal-7', require_success: false }, true);
+    await run('finite-cleanup', { ...labelCondition('finite-7'), require_success: false }, true);
+    await run('terminal-pending-cleanup', { kind: 'terminal_exit', session: 'terminal-pending', require_success: false }, false);
+    await run('explicit-continue', { kind: 'terminal_exit', session: 'terminal-7' }, true, false);
+  });
 });

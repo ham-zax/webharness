@@ -258,6 +258,9 @@ export function renderOperation(operation, statusUrl, confirmation = undefined, 
     );
   } else if (operation.state === 'completed') {
     const chunkCount = Number(operation.chunk_count) || 1;
+    if (['succeeded', 'failed', 'promoted'].includes(operation.step_outcome)) {
+      lines.push(`step_outcome: ${operation.step_outcome}`);
+    }
     lines.push(`chunk_count: ${chunkCount}`);
     if (chunkCount > 1) {
       lines.push(`chunk_base_url: ${statusUrl}/chunk/`);

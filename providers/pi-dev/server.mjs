@@ -381,7 +381,8 @@ function renderWaitResult(result) {
     return header;
   }
   if (result.status === 'matched') {
-    return `matched ${result.name}${result.evidence === undefined ? '' : ` ${String(result.evidence)}`}`;
+    const cleanup = result.requireSuccess === false ? ' require_success=false' : '';
+    return `matched ${result.name}${cleanup}${result.evidence === undefined ? '' : ` ${String(result.evidence)}`}`;
   }
   const note = result.pueueOutcomeUnverified
     ? ' observation ended; original job outcome unverified. Inspect the original task reference; do not resubmit.'
@@ -646,13 +647,15 @@ if (pathMode === 'user') {
     inputSchema: waitInputSchema,
   }, async (args, extra) => invokeWait(async () => {
     const result = await waitEngine.run(args, extra.signal, { maxHoldSeconds: extra.maxHoldSeconds });
-    const pueueResult = result.details?.pueueResult;
+    const { pueueResult, exitStatus } = result.details ?? {};
     return {
       ...(result.status === 'failed' ? { isError: true } : {}),
       content: [{ type: 'text', text: renderWaitResult(result) }],
       _meta: { [WAIT_OUTCOME_META]: {
         status: result.status,
         ...(pueueResult === undefined ? {} : { pueueResult }),
+        ...(exitStatus === undefined ? {} : { exitStatus }),
+        ...(result.requireSuccess === false ? { requireSuccess: false } : {}),
         ...(result.pueueOutcomeUnverified ? { jobOutcome: 'unverified' } : {}),
       } },
     };

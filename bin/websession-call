@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { AdapterStore } from '../providers/websession-adapter/store.mjs';
+import { classifySequentialRouteResult } from '../lib/local-route-policy.mjs';
 
 const ACCESS_TTL_SECONDS = 6 * 60 * 60;
 const POLL_MS = 250;
@@ -99,6 +100,17 @@ async function waitForTerminal(statusUrl) {
   }
 }
 
+function stepFailed(snapshot, tool, args, output) {
+  const outcome = snapshot.step_outcome;
+  if (outcome === 'failed') return true;
+  if (outcome === 'succeeded' || outcome === 'promoted') return false;
+  if (tool.startsWith('dev_')) return classifySequentialRouteResult('dev', tool, output) === 'failed';
+  if ((tool === 'local_fallback_dispatch' || tool === 'local_tool_call') && !Array.isArray(args.calls)) {
+    return classifySequentialRouteResult(args.server, args.tool, output) === 'failed';
+  }
+  return false;
+}
+
 async function main() {
   const [tool, argumentsText, ...extra] = process.argv.slice(2);
   if (!tool || argumentsText === undefined || extra.length > 0) usage();
@@ -111,6 +123,7 @@ async function main() {
   const body = JSON.stringify({ version: 1, tool, arguments: argumentsValue });
   let revokeOnExit = false;
   let output;
+  let failed = false;
 
   try {
     let response;
@@ -156,6 +169,7 @@ async function main() {
         chunkBaseUrl: snapshot.chunk_base_url,
         result: snapshot.result,
       });
+      failed = stepFailed(snapshot, tool, argumentsValue, output);
     } else if (['tool_failed', 'unknown_outcome', 'rejected', 'expired'].includes(snapshot.state)) {
       revokeOnExit = true;
       throw new Error(`${snapshot.state}: ${snapshot.error || snapshot.state}`);
@@ -167,6 +181,7 @@ async function main() {
   }
 
   process.stdout.write(output);
+  if (failed) process.exitCode = 1;
 }
 
 main().catch(error => {

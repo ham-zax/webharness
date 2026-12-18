@@ -252,7 +252,8 @@ DEV_CMD_FAILURE_RE = re.compile(
     r"^\[(?:exit (?!0(?:\]| · ))-?\d+|timed out after [0-9.]+s|cancelled|terminated)(?: · [0-9.]+s)?\]$"
 )
 DEV_WAIT_FAILURE_RE = re.compile(r"^(?:pending|timeout|failed|cancelled)\s")
-DEV_WAIT_PUEUE_MATCH_RE = re.compile(r"^matched\s+\S+\s+pueue_task=\d+\s+result=(\S+)")
+DEV_WAIT_PUEUE_MATCH_RE = re.compile(r"^matched\s+\S+\s+(?:(require_success=false) )?pueue_task=\d+\s+result=(\S+)")
+DEV_WAIT_TERMINAL_MATCH_RE = re.compile(r"^matched\s+\S+\s+(?:(require_success=false) )?exit=(-?\d+|unknown)$")
 BATCH_CALL_HEADER_RE = re.compile(
     r"^call (\d+)(?: \([^\n]+\))?(?: \[([^\]\n]+)\])?: (fulfilled(?: \(downstream isError\))?|rejected [A-Z0-9_]+:.*)$"
 )
@@ -335,14 +336,22 @@ def command_failure_footer(text):
     return last_line if DEV_CMD_FAILURE_RE.match(last_line) else None
 
 
-def wait_failure_header(text):
+def wait_failure_header(text, *, legacy_terminal_only=False):
     if not text:
         return None
-    first_line = text.splitlines()[0] if text.splitlines() else ""
+    lines = text.splitlines()
+    if not lines:
+        return None
+    first_line = lines[0]
+    terminal = DEV_WAIT_TERMINAL_MATCH_RE.match(first_line)
+    if terminal:
+        return first_line if not terminal.group(1) and terminal.group(2) != "0" else None
+    if legacy_terminal_only:
+        return None
     if DEV_WAIT_FAILURE_RE.match(first_line):
         return first_line
-    matched = DEV_WAIT_PUEUE_MATCH_RE.match(first_line)
-    if matched and matched.group(1) != "Success":
+    pueue = DEV_WAIT_PUEUE_MATCH_RE.match(first_line)
+    if pueue and not pueue.group(1) and pueue.group(2) != "Success":
         return first_line
     return None
 
@@ -379,10 +388,15 @@ def _check_nested_route_failure(server, tool, text, is_error=False, meta=None):
                 pueue_result = wait_meta.get("pueueResult")
                 if status is not None and status != "matched":
                     return wait_failure_header(text) or ("wait %s" % status)
+                if status == "matched" and wait_meta.get("requireSuccess") is False:
+                    return None
                 if pueue_result is not None:
                     return None if pueue_result == "Success" else (wait_failure_header(text) or ("pueue result=%s" % pueue_result))
+                if "exitStatus" in wait_meta:
+                    code = wait_meta["exitStatus"]
+                    return None if type(code) is int and code == 0 else (wait_failure_header(text) or "Terminal exit not successful")
                 if status == "matched":
-                    return None
+                    return wait_failure_header(text, legacy_terminal_only=True)
         return wait_failure_header(text)
     return None
 
@@ -798,7 +812,12 @@ def operation_snapshot(data, submission=False):
     return data
 
 
-def resolve_operation(data, deadline):
+def completed_step_outcome(data):
+    value = data.get("step_outcome")
+    return value if value in ("succeeded", "failed", "promoted") else None
+
+
+def resolve_operation(data, deadline, *, include_outcome=False):
     while data.get("state") not in TERMINAL_STATES:
         if data.get("state") not in ("queued", "running"):
             fail("unsupported operation state %s; do not resubmit the tool" % data.get("state"))
@@ -815,16 +834,17 @@ def resolve_operation(data, deadline):
             fail("%s; do not retry; check whether the tool ran" % message, 2)
         fail("%s; do not retry a mutating tool without checking its effects" % message)
     count = int(data.get("chunk_count", 1))
-    if count == 1:
-        return data.get("result", "")
-    parts = []
-    chunk_base = data["chunk_base_url"]
-    for number in range(1, count + 1):
-        chunk = request_json(chunk_base + str(number))
-        if not isinstance(chunk, dict) or not isinstance(chunk.get("content"), str):
-            fail("invalid result chunk; do not resubmit the tool")
-        parts.append(chunk["content"])
-    return "".join(parts)
+    output = data.get("result", "")
+    if count > 1:
+        parts = []
+        chunk_base = data["chunk_base_url"]
+        for number in range(1, count + 1):
+            chunk = request_json(chunk_base + str(number))
+            if not isinstance(chunk, dict) or not isinstance(chunk.get("content"), str):
+                fail("invalid result chunk; do not resubmit the tool")
+            parts.append(chunk["content"])
+        output = "".join(parts)
+    return (output, completed_step_outcome(data)) if include_outcome else output
 
 
 def apply_client_cwd(tool, arguments, cwd):
@@ -869,7 +889,7 @@ def validate_operation_key(key):
     return key
 
 
-def recover_operation(key):
+def recover_operation(key, *, include_outcome=False):
     deadline = time.monotonic() + POLL_SECONDS
     receipt = request_json(
         base_url() + "/v1/calls/by-key", capability(),
@@ -879,10 +899,10 @@ def recover_operation(key):
     if not isinstance(status_url, str) or not status_url:
         fail("invalid operation recovery receipt")
     data = operation_snapshot(request_json(status_url, idempotent_submission=False))
-    return resolve_operation(data, deadline)
+    return resolve_operation(data, deadline, include_outcome=include_outcome)
 
 
-def call(tool, arguments, wait_override=None):
+def call(tool, arguments, wait_override=None, *, include_outcome=False):
     arguments = apply_client_cwd(tool, arguments, sticky_cwd())
     initial_wait = effective_wait() if wait_override is None else wait_override
     deadline = time.monotonic() + POLL_SECONDS
@@ -897,7 +917,7 @@ def call(tool, arguments, wait_override=None):
             {"version": 1, "tool": tool, "arguments": arguments},
             operation_key=key,
         ), submission=True)
-        return resolve_operation(data, deadline)
+        return resolve_operation(data, deadline, include_outcome=include_outcome)
     except (SystemExit, KeyboardInterrupt):
         print("Original operation key: %s; use recover with that key instead of submitting again." % key, file=sys.stderr)
         raise
@@ -1444,38 +1464,64 @@ def prepare_batch_arguments(tool_name, raw_args):
     return args
 
 
+def completed_step_failure(tool_name, item_args, raw_output, outcome):
+    if outcome == "failed":
+        return "remote step reported failure"
+    if outcome == "succeeded":
+        return None
+    text = unwrap_mcp_text(raw_output)
+    if outcome == "promoted":
+        # An aggregate can be promoted and still contain a prior failure or
+        # deferred dependent work. A single promoted command is not a failure.
+        return nested_batch_failure_reason(tool_name, item_args, raw_output, text)
+    # Old adapters cannot supply a typed outcome. Use output only for known routes.
+    if is_dev_command_call(tool_name, item_args):
+        return command_failure_footer(text)
+    if is_dev_wait_call(tool_name, item_args):
+        return wait_failure_header(text)
+    return nested_batch_failure_reason(tool_name, item_args, raw_output, text)
+
+
+def print_step_output(reply, limit, tool_name=None, arguments=None, *, unwrap=False):
+    raw_output, outcome = reply
+    print(render_output(unwrap_mcp_text(raw_output) if unwrap else raw_output, limit))
+    reason = completed_step_failure(tool_name, arguments, raw_output, outcome)
+    if reason is not None:
+        fail(reason)
+
+
 def resolve_batch_item(snap, deadline):
     data = snap
     while data.get("state") not in TERMINAL_STATES:
         if data.get("state") not in ("queued", "running"):
-            return "error", "unsupported operation state %s; do not resubmit the tool" % data.get("state"), 1
+            return "error", "unsupported operation state %s; do not resubmit the tool" % data.get("state"), 1, None
         remaining = deadline - time.monotonic()
         if remaining <= 0:
-            return "error", "operation still %s; poll the saved private status URL later" % data.get("state"), 1
+            return "error", "operation still %s; poll the saved private status URL later" % data.get("state"), 1, None
         hold = min(MAX_WAIT_SECONDS, int(remaining))
         data = operation_snapshot(request_json(with_wait(data["status_url"], hold)))
         if hold == 0 and data.get("state") not in TERMINAL_STATES:
-            return "error", "operation still %s; poll the saved private status URL later" % data.get("state"), 1
+            return "error", "operation still %s; poll the saved private status URL later" % data.get("state"), 1, None
     if data.get("state") != "completed":
         msg = data.get("error") or data.get("state", "unknown state")
         if data.get("state") == "unknown_outcome":
-            return "error", "%s; do not retry; check whether the tool ran" % msg, 2
+            return "error", "%s; do not retry; check whether the tool ran" % msg, 2, None
         if data.get("state") == "rejected" and msg == "skipped_after_prior_failure":
-            return "skipped", msg, 1
+            return "skipped", msg, 1, None
         if data.get("state") == "rejected" and msg == "deferred_after_promotion":
-            return "deferred", msg, 1
-        return "error", "%s; do not retry a mutating tool without checking its effects" % msg, 1
+            return "deferred", msg, 1, None
+        return "error", "%s; do not retry a mutating tool without checking its effects" % msg, 1, None
     count = int(data.get("chunk_count", 1))
     if count == 1:
-        return "ok", data.get("result", ""), 0
+        return "ok", data.get("result", ""), 0, completed_step_outcome(data)
     parts = []
     chunk_base = data["chunk_base_url"]
     for number in range(1, count + 1):
         chunk = request_json(chunk_base + str(number))
         if not isinstance(chunk, dict) or not isinstance(chunk.get("content"), str):
-            return "error", "invalid result chunk; do not resubmit the tool", 1
+            return "error", "invalid result chunk; do not resubmit the tool", 1, None
         parts.append(chunk["content"])
-    return "ok", "".join(parts), 0
+    return "ok", "".join(parts), 0, completed_step_outcome(data)
 
 
 def cmd_batch(args, default_sequential=False):
@@ -1539,23 +1585,16 @@ def cmd_batch(args, default_sequential=False):
     exit_code = 0
     first_error = None
     for index, ((tool_name, item_args), snap) in enumerate(zip(validated, snaps), start=1):
-        status, payload_text, item_code = resolve_batch_item(snap, deadline)
+        status, payload_text, item_code, outcome = resolve_batch_item(snap, deadline)
         if status == "ok":
             unwrapped = unwrap_mcp_text(payload_text)
             full_outputs.append("=== [%d/%d] %s ===\n%s" % (index, total, tool_name, unwrapped))
-            if sequential:
-                step_failure = None
-                if is_dev_command_call(tool_name, item_args):
-                    step_failure = command_failure_footer(unwrapped)
-                elif is_dev_wait_call(tool_name, item_args):
-                    step_failure = wait_failure_header(unwrapped)
-                else:
-                    step_failure = nested_batch_failure_reason(tool_name, item_args, payload_text, unwrapped)
-                if step_failure is not None:
-                    if exit_code == 0:
-                        exit_code = 1
-                    if first_error is None:
-                        first_error = "batch[%d] (%s): %s" % (index - 1, tool_name, step_failure)
+            step_failure = completed_step_failure(tool_name, item_args, payload_text, outcome) if sequential or outcome else None
+            if step_failure is not None:
+                if exit_code == 0:
+                    exit_code = 1
+                if first_error is None:
+                    first_error = "batch[%d] (%s): %s" % (index - 1, tool_name, step_failure)
         elif status == "skipped":
             skipped_line = "=== [%d/%d] %s [SKIPPED] ===" % (index, total, tool_name)
             full_outputs.append(skipped_line)
@@ -1646,12 +1685,9 @@ def cmd_lcall(args):
     parsed_args = load_json_source(spec, default_empty_object=True)
     if not isinstance(parsed_args, dict):
         fail("lcall arguments must be a JSON object")
-    raw = call(
-        "local_tool_call",
-        {"server": server_name, "tool": tool_name, "arguments": parsed_args},
-        wait_override=preferred_slow_wait(),
-    )
-    print(render_output(unwrap_mcp_text(raw), limit))
+    route = {"server": server_name, "tool": tool_name, "arguments": parsed_args}
+    reply = call("local_tool_call", route, wait_override=preferred_slow_wait(), include_outcome=True)
+    print_step_output(reply, limit, "local_tool_call", route, unwrap=True)
 
 
 def cmd_lbatch(args):
@@ -1686,8 +1722,8 @@ def cmd_lbatch(args):
     payload = {"server": server_name, "tool": tool_name, "calls": normalized_calls}
     if concurrency is not None:
         payload["concurrency"] = concurrency
-    raw = call("local_tool_batch", payload, wait_override=preferred_slow_wait())
-    print(render_output(unwrap_mcp_text(raw), limit))
+    reply = call("local_tool_batch", payload, wait_override=preferred_slow_wait(), include_outcome=True)
+    print_step_output(reply, limit, "local_tool_batch", payload, unwrap=True)
 
 
 def cmd_pull(args):
@@ -1785,7 +1821,7 @@ def main(argv):
     elif command == "pull":
         cmd_pull(rest)
     elif command == "recover" and len(rest) == 1:
-        print(render_output(recover_operation(rest[0]), output_limit()))
+        print_step_output(recover_operation(rest[0], include_outcome=True), output_limit())
     elif command == "call":
         limit = output_limit()
         unwrap = False
@@ -1798,10 +1834,8 @@ def main(argv):
         parsed_args = load_json_source(call_args[1] if len(call_args) == 2 else None, default_empty_object=True)
         if not isinstance(parsed_args, dict):
             fail("call arguments must be a JSON object")
-        raw_result = call(call_args[0], parsed_args)
-        if unwrap:
-            raw_result = unwrap_mcp_text(raw_result)
-        print(render_output(raw_result, limit))
+        reply = call(call_args[0], parsed_args, include_outcome=True)
+        print_step_output(reply, limit, call_args[0], parsed_args, unwrap=unwrap)
     elif command == "sh":
         limit = output_limit()
         if rest == ["-"]:
@@ -1815,7 +1849,7 @@ def main(argv):
         else:
             script = " ".join(rest)
         payload = {"command": script}
-        print(render_output(call("dev_bash", payload), limit))
+        print_step_output(call("dev_bash", payload, include_outcome=True), limit, "dev_bash", payload)
     else:
         fail(USAGE)
 

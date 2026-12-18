@@ -10,9 +10,13 @@ const terminalOutput = z.object({
   }).describe('Literal in new transcript output after the wait is armed'),
 }).strict();
 
+const requireSuccess = z.boolean().optional().describe(
+  'Require successful completion for a dependent step (default true). Set false for cleanup after any confirmed exit, not while the observation is pending.',
+);
 const terminalExit = z.object({
   kind: z.literal('terminal_exit'),
   session: z.string().min(1),
+  require_success: requireSuccess,
 }).strict();
 
 const processExit = z.object({
@@ -37,6 +41,7 @@ const pueueTask = z.object({
   kind: z.literal('pueue_task'),
   task_id: z.number().int().min(0).optional(),
   label: z.string().min(1).max(128).refine(label => !label.includes('\0'), 'label cannot contain NUL').optional(),
+  require_success: requireSuccess,
   tail_lines: z.number().int().min(0).max(100).optional().describe('Trailing log lines to include. Defaults to 40.'),
 }).strict().superRefine((value, ctx) => {
   if ((value.task_id === undefined) === (value.label === undefined)) {

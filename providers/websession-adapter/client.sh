@@ -110,9 +110,21 @@ json_string() {
   printf '"%s"' "$value"
 }
 
+legacy_command_failed() {
+  case ${tool:-} in
+    dev_exec|dev_bash) ;;
+    *) return 1 ;;
+  esac
+  local last exit_footer='^\[exit (-?[0-9]+)( · [0-9.]+s)?\]$'
+  local exceptional_footer='^\[(timed out after [0-9.]+s|cancelled|terminated)( · [0-9.]+s)?\]$'
+  last=$(tail -n 1 -- "$1")
+  last=${last%$'\r'}
+  if [[ $last =~ $exit_footer ]]; then [[ ${BASH_REMATCH[1]} != 0 ]]; else [[ $last =~ $exceptional_footer ]]; fi
+}
+
 # Read only protocol headers. After result:, keep the untouched remainder.
 result() {
-  local line found=false
+  local line found=false step_outcome=''
   state=''
   exec 3< "$response"
   IFS= read -r line <&3 || true
@@ -121,6 +133,7 @@ result() {
     case $line in
       'state: '*) state=${line#state: } ;;
       'status_url: '*) status_url=${line#status_url: } ;;
+      'step_outcome: '*) step_outcome=${line#step_outcome: } ;;
       'error: '*) break ;;  # Remote error text may contain private links.
       'result:') found=true; break ;;
     esac
@@ -131,6 +144,11 @@ result() {
       cat <&3 > "$work/result"
       exec 3<&-
       emit "$work/result"
+      case $step_outcome in
+        failed) return 1 ;;
+        succeeded|promoted) return 0 ;;
+        *) if legacy_command_failed "$work/result"; then return 1; fi ;;
+      esac
       return 0 ;;
     queued|running) exec 3<&-; return 4 ;;
     unknown_outcome) exec 3<&-; recovery_failure 2 'unknown_outcome: check the effect first' ;;
@@ -245,8 +263,9 @@ case $command in
     can_recover_by_key=true
     request "$base/v1/calls?wait=$wait_seconds" --header 'Content-Type: application/json' \
       --header "Idempotency-Key: $nonce" --data-binary "@$work/request"
-    poll_result
-    if [[ -n $recovery_file ]]; then rm -f -- "$recovery_file"; fi ;;
+    if poll_result; then rc=0; else rc=$?; fi
+    if [[ -n $recovery_file ]]; then rm -f -- "$recovery_file"; fi
+    exit "$rc" ;;
   recover)
     [[ $# == 1 ]] || fail 'usage: wh recover <operation-key|@key-file>'
     nonce=$1

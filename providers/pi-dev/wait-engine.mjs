@@ -50,6 +50,10 @@ function publicResult(record, { elapsedMs, progress } = {}) {
   if (record.evidence !== undefined) result.evidence = record.evidence;
   if (record.code !== undefined) result.code = record.code;
   if (record.details !== undefined) result.details = record.details;
+  if (record.status === 'matched' && record.condition?.require_success === false
+      && ['terminal_exit', 'pueue_task'].includes(record.condition.kind)) {
+    result.requireSuccess = false;
+  }
   if (record.condition?.kind === 'pueue_task' && ['timeout', 'cancelled', 'failed'].includes(record.status)) {
     result.pueueOutcomeUnverified = true;
   }

@@ -736,6 +736,94 @@ test('client keeps a caller-selected key usable after an interrupted first reque
   assert.match(invalidWait.stderr, /WH_WAIT/);
 });
 
+test('Bash client uses the completed step outcome even without a command footer', (t) => {
+  const { run } = clientFixture(t);
+  for (const [outcome, output, status] of [
+    ['failed', 'remote output without a status footer', 1],
+    ['succeeded', 'remote text mentions an old error\n[exit 7]', 0],
+    ['promoted', 'work is still running', 0],
+    [null, 'legacy remote failure\n[exit 7]', 1],
+  ]) {
+    const item = run(['sh', 'printf fixture'], [
+      response('completed', output, outcome === null ? '' : 'step_outcome: ' + outcome + '\n'),
+    ]);
+    assert.equal(item.stdout, output);
+    assert.equal(item.status, status, 'Bash completed step: ' + outcome);
+  }
+});
+
+test('Python shell and pipeline consumers honor typed failures without a footer', async t => {
+  const { base, requests } = await pythonFixture(t, (entry, origin) => {
+    const failed = { ...completed('remote output without a status footer', origin), step_outcome: 'failed' };
+    if (entry.path === '/v1/batch') {
+      return { state: 'ready', results: [
+        { ...failed, state: 'running' },
+        { ...completed('explicit cleanup ran', origin), step_outcome: 'succeeded' },
+      ] };
+    }
+    const command = entry.body ? JSON.parse(entry.body).arguments?.command : undefined;
+    if (command === 'success') {
+      return { ...completed('remote text mentions an old error\n[exit 7]', origin), step_outcome: 'succeeded' };
+    }
+    if (command === 'legacy') {
+      return completed('legacy remote failure\n[exit 7]', origin);
+    }
+    if (command === 'promoted') {
+      return { ...completed('work is still running', origin), step_outcome: 'promoted' };
+    }
+    return failed;
+  });
+  for (const [command, output, status] of [
+    ['fixture', 'remote output without a status footer', 1],
+    ['success', 'remote text mentions an old error\n[exit 7]', 0],
+    ['promoted', 'work is still running', 0],
+    ['legacy', 'legacy remote failure\n[exit 7]', 1],
+  ]) {
+    const item = await runPython(['sh', command], { WS_BASE: base });
+    assert.equal(item.stdout, output + '\n');
+    assert.equal(item.status, status, 'Python completed step: ' + command);
+  }
+  const pipeline = await runPython(['pipe', '--continue', JSON.stringify([
+    { tool: 'dev_exec', arguments: { argv: ['fixture'] } },
+    { tool: 'dev_exec', arguments: { argv: ['cleanup'] } },
+  ])], { WS_BASE: base });
+  assert.equal(pipeline.status, 1);
+  assert.match(pipeline.stdout, /remote output without a status footer[\s\S]*explicit cleanup ran/);
+  assert.equal(JSON.parse(requests.find(entry => entry.path === '/v1/batch').body).stop_on_error, false);
+
+  const generic = await runPython(['call', 'dev_exec', '{"argv":["fixture"]}'], { WS_BASE: base });
+  assert.equal(generic.status, 1);
+  assert.equal(generic.stdout, 'remote output without a status footer\n');
+  const recovered = await runPython(['recover', 'original-key'], { WS_BASE: base });
+  assert.equal(recovered.status, 1);
+  assert.equal(recovered.stdout, generic.stdout);
+  assert.deepEqual(requests.slice(-2).map(entry => entry.method), ['GET', 'GET']);
+});
+
+test('the operator WebSession client also preserves output but exits nonzero on a typed failure', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'websession-wrapper-outcome-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const { base, requests } = await pythonFixture(t, (_entry, origin) => ({
+    ...completed('operator fixture output', origin), step_outcome: 'failed',
+  }));
+  const wrapper = new URL('../../../bin/websession-call', import.meta.url);
+  const proc = spawn(process.execPath, [wrapper.pathname, 'dev_exec', '{"argv":["fixture"]}'], {
+    env: { HOME: directory, WEBSESSION_ADAPTER_STATE_DIR: directory, WEBSESSION_ADAPTER_PUBLIC_URL: base },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const out = [];
+  const err = [];
+  proc.stdout.on('data', chunk => out.push(chunk));
+  proc.stderr.on('data', chunk => err.push(chunk));
+  const status = await new Promise((resolve, reject) => {
+    proc.once('error', reject);
+    proc.once('close', resolve);
+  });
+  assert.equal(Buffer.concat(out).toString('utf8'), 'operator fixture output');
+  assert.equal(status, 1, Buffer.concat(err).toString('utf8'));
+  assert.deepEqual(requests.map(entry => entry.method), ['POST']);
+});
+
 test('tool signatures put required parameters first and keep one summary sentence', () => {
   assert.equal(toolSignature({
     name: 'run',
