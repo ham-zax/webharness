@@ -9,6 +9,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadJevConfig } from '../providers/skill-library/jev-config.mjs';
+import { migrateApprovedClientRecords } from '../lib/oauth/clients.mjs';
 
 function usage() {
   return `Usage: scripts/render-config.mjs --profile <restricted|trusted-dev|personal|server> [options]\n\nOptions:\n  --check           Validate without writing generated state\n  --env-file PATH   Deployment env file (default: <repo>/.env)\n  --state-dir PATH  Persistent state root\n  --repo-root PATH  Repository root override\n  --help            Show this help\n`;
@@ -651,6 +652,7 @@ export async function renderConfig(options) {
     // service identity endpoint; restricted and trusted-dev keep it off. Emit
     // explicit zeroes so a profile switch clears inherited parent-shell flags.
     `WEBHARNESS_OAUTH_SINGLE_OWNER=${isServer ? '1' : '0'}`,
+    `WEBHARNESS_OAUTH_DURABLE_APPROVED_REGISTRATIONS=1`,
     `WEBHARNESS_OAUTH_SERVICE_IDENTITY=${isServer || isPersonal ? '1' : '0'}`,
     '',
   ].join('\n');
@@ -677,6 +679,11 @@ export async function renderConfig(options) {
     await atomicWrite(appConfigPath, appConfig);
     await atomicWrite(path.join(oneMcpDir, 'instructions-template.md'), instructionsTemplate);
     await atomicWrite(bridgeEnvPath, bridgeEnv);
+    try {
+      migrateApprovedClientRecords(stateDir, { apply: true });
+    } catch {
+      // Do not fail config rendering if an existing client file has an unrelated permission issue.
+    }
     try {
       const rev = execFileSync('git', ['-C', repoRoot, 'rev-parse', 'HEAD'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
       if (/^[0-9a-f]{40}$/i.test(rev)) {

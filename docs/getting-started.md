@@ -4,6 +4,20 @@ WebHarness is a reference implementation for a high-capability MCP workstation (
 
 Before installing anything, read [Reference Environment](reference-environment.md). The maintained qualification target is WSL2 + Ubuntu + x86_64 + Node.js 24+ + systemd user services, with WSLg for headed Linux browser capability.
 
+## Two operating modes: Local (offline stdio) vs. Online (HTTPS MCP)
+
+WebHarness supports two independent operating modes:
+
+- **Local mode (offline stdio):** No domain, Cloudflare tunnel, internet access, 1MCP bridge, or password. Ideal for local coding agents (Claude Code, Codex, OpenCode) running on the same machine.
+  ```bash
+  ./bin/webharness setup --local          # installs stdio providers and detects local clients
+  ./bin/webharness doctor --local         # verifies local stdio prerequisites
+  webharness stdio --surface local        # runs native stdio MCP (or --surface dev)
+  ```
+  Pass `--write-clients` to `webharness setup --local` (with optional `--clients claude-code,codex,opencode` and `--surface local|dev|all`) to configure detected local clients after previewing.
+
+- **Online mode (managed HTTPS bridge):** For hosted web connectors (ChatGPT Web, Gemini Web, Claude Web) or remote access. Continue with sections 1–4 below, then pair a passkey with `webharness pair` or approve connections from the terminal with `webharness approve`.
+
 ## 1. Configure deployment identity
 
 ```bash

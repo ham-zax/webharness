@@ -2,7 +2,50 @@
 
 The gate is multi-tenant by design: each app mints its own OAuth client, identified by `clientId`. Grants and access-token sessions are per client, so connecting one app never touches another.
 
-## Set up the owner account
+## Passwordless owner approval (Passkeys and terminal codes)
+
+Hosted connectors no longer require an interactive 1MCP admin password. When a connector starts OAuth at `/authorize`, WebHarness displays a unified approval page showing the target machine, verified return address, unverified self-declared application name, and requested permission groups.
+
+### 1. Pair a passkey (recommended)
+
+On the bridge host, run:
+
+```bash
+webharness pair
+```
+
+WebHarness prints a short-lived QR code, enrollment link, and confirmation code (`XXXX-XXXX`). Open the link on your phone or workstation browser, create a passkey (Windows Hello, Touch ID, Face ID, Android biometrics, or hardware key with user verification required), and confirm the matching code on the host.
+
+Manage paired passkeys at any time:
+
+```bash
+webharness devices list
+webharness devices remove <id-or-prefix>
+```
+
+Once paired, future connector approvals show **Continue with passkey** on the approval page.
+
+### 2. Fallback: approve from terminal
+
+On any device without a paired passkey, click **Approve from terminal** on the approval page. WebHarness binds a short-lived single-use code (`XXXX-XXXX`) to that browser session and displays:
+
+```bash
+webharness approve ABCD-EFGH
+```
+
+Running that command on the host displays the target machine, claimed application name (marked unverified), registered callback host/URL, and requested scopes before asking for confirmation. The waiting browser completes automatically; the displayed code alone cannot retrieve the authorization grant from another browser.
+
+## Manage and revoke OAuth clients
+
+Approved client registrations are promoted to durable storage retention independently of `WEBHARNESS_OAUTH_SINGLE_OWNER`, while unapproved registrations expire automatically and are capped. Existing deployments migrate demonstrably approved clients safely during `render-config` (or manually via `webharness clients migrate`).
+
+```bash
+webharness clients list
+webharness clients revoke <clientId>
+webharness clients migrate [--apply]
+```
+
+## Set up the owner account (legacy / optional)
 
 To approve from a phone or another computer, use [Cloudflare owner sign-in](headless-server.md#browser-routes-behind-access) or the host's admin account. Start in the connector, complete sign-in in the same browser, then check the machine and return address. Clear any permissions you do not want to grant. Choose **Deny** if you did not start the request. A connector with a loopback callback must finish on the device running that connector.
 

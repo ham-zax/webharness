@@ -1,0 +1,13 @@
+{
+  "name": "webharness-oauth",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "dependencies": {
+    "@simplewebauthn/server": "14.2.1",
+    "qrcode": "1.5.4"
+  }
+}

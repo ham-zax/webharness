@@ -124,9 +124,22 @@ const signInPage = ownerSignIn.replace('<main>', `<style>${pageStyle}</style><ma
   <p>For connectors that request explicit scopes and use S256 PKCE, run <code>webharness approval-link</code> on the host and paste this page’s full address.
   Open the private link on this device within five minutes. It works once.</p></details></main>`);
 
-function signInPatch(policy, html) {
+const WEBHARNESS_AUTH_SHIM_SOURCE = `export { installWebHarnessAuthRoutes } from ${JSON.stringify(new URL('../lib/oauth/http-routes.mjs', import.meta.url).href)};
+export {
+  durableApprovedRegistrationsEnabled,
+  enforceUnapprovedClientCap,
+  maxUnapprovedClients,
+  promoteApprovedClientRecord,
+  unapprovedClientTtlMs,
+} from ${JSON.stringify(new URL('../lib/oauth/clients.mjs', import.meta.url).href)};
+`;
+
+function signInPatch(policy, html, withUnifiedHook = false) {
+  const hook = withUnifiedHook
+    ? `            if (req.app?.locals?.renderWebHarnessApprovalPage?.(req, res, next, { hasAdminAccount: true })) {\n                return;\n            }\n`
+    : '';
   return `        if (!session && req.method === 'GET') {
-            res.set('Content-Security-Policy', ${JSON.stringify(policy)});
+${hook}            res.set('Content-Security-Policy', ${JSON.stringify(policy)});
             res.set('Referrer-Policy', 'no-referrer');
             res.status(401).type('html').send(${JSON.stringify(html)});
             return;
@@ -150,7 +163,13 @@ export const PATCHES = [
   {
     id: 'owner-review-import', file: 'build/sdk/legacy/auth/sdkOAuthServerProvider.js', label: 'owner review renderer',
     upstream: 'export class SDKOAuthServerProvider',
-    patched: "import { renderReview } from '../../../transport/http/routes/oauth-review.mjs';\nexport class SDKOAuthServerProvider",
+    previous: ["import { renderReview } from '../../../transport/http/routes/oauth-review.mjs';\nexport class SDKOAuthServerProvider"],
+    patched: [
+      "import { TooManyRequestsError } from '../server/auth/errors.js';",
+      "import { renderReview } from '../../../transport/http/routes/oauth-review.mjs';",
+      "import { durableApprovedRegistrationsEnabled, enforceUnapprovedClientCap, maxUnapprovedClients, unapprovedClientTtlMs } from '../../../transport/http/routes/webHarnessAuth.mjs';",
+      'export class SDKOAuthServerProvider',
+    ].join('\n'),
   },
   {
     id: 'owner-selection-required', file: 'build/auth/oauthAuthorizationFlow.js', label: 'require a permission selection',
@@ -199,23 +218,54 @@ export function createOperatorConsentRoutes(authRouter, oauthRouter, guard) {
   {
     id: 'owner-link-route', file: 'build/sdk/legacy/transport/http/server.js', label: 'workstation approval route',
     upstream: '        this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));',
+    previous: [`        installOwnerLink(this.app, adminStorageDir, runtimeIdentity.externalUrl, authRouter, oauthFlow);
+        this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));`],
     patched: `        installOwnerLink(this.app, adminStorageDir, runtimeIdentity.externalUrl, authRouter, oauthFlow);
+        installWebHarnessAuthRoutes(this.app, { configDir: adminStorageDir, externalUrl: runtimeIdentity.externalUrl, authRouter, oauthFlow, oauthProvider: this.oauthProvider });
         this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));`,
   },
   {
     id: 'owner-link-import', file: 'build/sdk/legacy/transport/http/server.js', label: 'workstation approval module',
     upstream: 'import { createOperatorConsentGuard,',
-    patched: "import { installOwnerLink } from '../../../../transport/http/routes/webHarnessOwnerLink.mjs';\nimport { createOperatorConsentGuard,",
+    previous: ["import { installOwnerLink } from '../../../../transport/http/routes/webHarnessOwnerLink.mjs';\nimport { createOperatorConsentGuard,"],
+    patched: "import { installOwnerLink } from '../../../../transport/http/routes/webHarnessOwnerLink.mjs';\nimport { installWebHarnessAuthRoutes } from '../../../../transport/http/routes/webHarnessAuth.mjs';\nimport { createOperatorConsentGuard,",
   },
   {
     id: 'owner-link-consent', file: 'build/sdk/legacy/auth/sdkOAuthServerProvider.js', label: 'request-bound owner consent',
     upstream: '        const csrfToken = res.locals?.oauthConsentCsrfToken;',
-    patched: `        if (res.locals?.ownerLinkConsent) {
+    previous: [`        if (res.locals?.ownerLinkConsent) {
+            return res.locals.ownerLinkConsent(client, requestedScopes, () =>
+                this.oauthStorage.createAuthorizationRequest(client.client_id, params.redirectUri, params.codeChallenge,
+                    params.state, params.resource?.toString(), requestedScopes));
+        }
+        const csrfToken = res.locals?.oauthConsentCsrfToken;`],
+    patched: `        if (res.locals?.webHarnessConsentHandler) {
+            return res.locals.webHarnessConsentHandler(client, params, requestedScopes, () =>
+                this.oauthStorage.createAuthorizationRequest(client.client_id, params.redirectUri, params.codeChallenge,
+                    params.state, params.resource?.toString(), requestedScopes));
+        }
+        if (res.locals?.ownerLinkConsent) {
             return res.locals.ownerLinkConsent(client, requestedScopes, () =>
                 this.oauthStorage.createAuthorizationRequest(client.client_id, params.redirectUri, params.codeChallenge,
                     params.state, params.resource?.toString(), requestedScopes));
         }
         const csrfToken = res.locals?.oauthConsentCsrfToken;`,
+  },
+  {
+    id: 'webharness-passwordless-consent-entry',
+    file: 'build/transport/http/routes/operatorConsentRoutes.js',
+    label: 'passwordless approval page entry without admin account',
+    upstream: `        if (!enabled || !admin.hasAdminAccount()) {
+            res.status(403).json({ error: 'admin_setup_required' });
+            return;
+        }`,
+    patched: `        if (!enabled || !admin.hasAdminAccount()) {
+            if (req.method === 'GET' && req.app?.locals?.renderWebHarnessApprovalPage?.(req, res, next, { hasAdminAccount: false })) {
+                return;
+            }
+            res.status(403).json({ error: 'admin_setup_required' });
+            return;
+        }`,
   },
   {
     id: 'same-site-owner-consent',
@@ -224,8 +274,11 @@ export function createOperatorConsentRoutes(authRouter, oauthRouter, guard) {
     upstream: `        if (!session) {
             res
                 .status(401)`,
-    previous: [signInPatch(ownerPagePolicy, ownerSignIn)],
-    patched: signInPatch(`${ownerPagePolicy}; style-src 'sha256-${styleHash}'`, signInPage),
+    previous: [
+      signInPatch(ownerPagePolicy, ownerSignIn),
+      signInPatch(`${ownerPagePolicy}; style-src 'sha256-${styleHash}'`, signInPage),
+    ],
+    patched: signInPatch(`${ownerPagePolicy}; style-src 'sha256-${styleHash}'`, signInPage, true),
   },
   {
     id: 'constants-non-expiring-session',
@@ -590,8 +643,7 @@ import { bindResource, canonicalResource, sameResource } from '../../../auth/res
             readCredential(() => this.oauthStorage.clientDataRepository.save(clientKey, registered, durable ? null : AUTH_CONFIG.CLIENT.OAUTH.TTL_MS));
             logger.info('sdkOAuthServerProvider.registered.oauth.client.1661d38f');
             return registered;
-        }`],
-    patched: `    registerClient(client) {
+        }`, `    registerClient(client) {
         const clientKey = this.getClientKey(client.client_id);
         // Single-owner deployments keep inbound registrations durable: a connector
         // keeps working until the owner removes it. RFC 7591 spells "the secret does
@@ -603,7 +655,46 @@ import { bindResource, canonicalResource, sameResource } from '../../../auth/res
             readCredential(() => this.oauthStorage.clientDataRepository.save(clientKey, registered, durable ? null : AUTH_CONFIG.CLIENT.OAUTH.TTL_MS));
             logger.info('sdkOAuthServerProvider.registered.oauth.client.1661d38f');
             return registered;
+        }`],
+    patched: `    registerClient(client) {
+        const clientKey = this.getClientKey(client.client_id);
+        // Registration retention is separate from RFC 7591 client_secret_expires_at:
+        // unapproved registrations stay expiring and bounded; owner approval promotes
+        // the registration to durable storage retention independently of single-owner mode.
+        const durableApproved = durableApprovedRegistrationsEnabled();
+        const storageDir = this.oauthStorage.getStorageDir?.();
+        const cap = enforceUnapprovedClientCap(storageDir, { max: maxUnapprovedClients() });
+        if (!cap.allowed) {
+            throw new TooManyRequestsError('Too many pending unapproved client registrations');
+        }
+        const registered = durableApproved && client.client_secret !== undefined
+            ? { ...client, client_secret_expires_at: 0 }
+            : client;
+        const ttlMs = durableApproved ? unapprovedClientTtlMs() : AUTH_CONFIG.CLIENT.OAUTH.TTL_MS;
+        try {
+            readCredential(() => this.oauthStorage.clientDataRepository.save(clientKey, registered, ttlMs));
+            logger.info('sdkOAuthServerProvider.registered.oauth.client.1661d38f');
+            return registered;
         }`,
+  },
+  {
+    id: 'oauth-storage-promote-import',
+    file: 'build/auth/storage/oauthStorageService.js',
+    label: 'approved client promotion import',
+    upstream: `import { SessionRepository } from './sessionRepository.js';`,
+    patched: `import { SessionRepository } from './sessionRepository.js';
+import { promoteApprovedClientRecord } from '../../transport/http/routes/webHarnessAuth.mjs';`,
+  },
+  {
+    id: 'oauth-storage-promote-approved',
+    file: 'build/auth/storage/oauthStorageService.js',
+    label: 'promote approved client registrations to durable storage',
+    upstream: `            // Clean up the temporary auth request
+            this.authRequests.delete(authRequestId);`,
+    patched: `            // Clean up the temporary auth request
+            this.authRequests.delete(authRequestId);
+            // Promote the approved client registration to durable storage retention.
+            promoteApprovedClientRecord(this.clientData, \`\${AUTH_CONFIG.CLIENT.PREFIXES.CLIENT}\${authRequest.clientId}\`);`,
   },
   {
     id: 'oauth-provider-authorize-policy',
@@ -914,6 +1005,12 @@ export const CREATED_FILES = [
     content: fs.readFileSync(new URL('./oauth-owner-link.mjs', import.meta.url), 'utf8'),
   },
   {
+    id: 'webharness-auth-shim',
+    file: 'build/transport/http/routes/webHarnessAuth.mjs',
+    label: 'WebHarness auth routes and client policy shim',
+    content: WEBHARNESS_AUTH_SHIM_SOURCE,
+  },
+  {
     id: 'resource-identity-module',
     file: 'build/auth/resourceIdentity.js',
     label: 'WebHarness resource identity module',
@@ -1049,10 +1146,12 @@ async function main() {
   // Import the patched modules so a syntax error fails the install instead of the service.
   for (const relative of [
     'build/auth/resourceIdentity.js',
+    'build/auth/storage/oauthStorageService.js',
     'build/auth/storage/refreshTokenFamilyRepository.js',
     'build/sdk/legacy/auth/sdkOAuthServerProvider.js',
     'build/sdk/legacy/transport/http/middlewares/scopeAuthMiddleware.js',
     'build/transport/http/routes/cliTokenRoute.js',
+    'build/transport/http/routes/webHarnessAuth.mjs',
   ]) {
     await import(pathToFileURL(path.join(agentRoot, relative)).href);
   }

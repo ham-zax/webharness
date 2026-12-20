@@ -9,13 +9,20 @@ usage() {
 WebHarness operator CLI
 
 Usage:
+  webharness setup --local [--surface local|dev|all] [--workspace-root PATH] [--state-dir PATH] [--write-clients] [--clients LIST] [--skip-install]
   webharness setup --profile restricted|trusted-dev|personal|server [--enable-startup] [--env-file PATH] [--state-dir PATH]
+  webharness stdio [--surface local|dev] [--state-dir PATH] [--workspace-root PATH]
+  webharness doctor --local [--state-dir PATH]
   webharness doctor [--profile restricted|trusted-dev|personal|server] [--env-file PATH] [--state-dir PATH]
   webharness start
   webharness stop
   webharness restart [--wait] [--timeout SECONDS]
   webharness status
-  webharness approval-link [AUTHORIZATION_URL]  # reads the URL from stdin when omitted
+  webharness pair [list|confirm CODE] [--label NAME] [--no-wait] [--no-qr] [--yes]
+  webharness approve [CODE] [--yes|--deny] [--scopes LIST]
+  webharness clients list|revoke <clientId>|migrate [--apply]
+  webharness devices list|remove <id-or-prefix>
+  webharness approval-link [AUTHORIZATION_URL]  # legacy fallback; reads the URL from stdin when omitted
   webharness telemetry [--since 7d|24h|all] [--client NAME] [--repo NAME] [--issues] [--json]
   webharness extension list|install|enable|remove|disable|update ...
   webharness skills find|read|check|export ...
@@ -151,14 +158,32 @@ restart_command() {
 }
 
 setup_command() {
-  local args=("$@") profile="" i
+  local args=("$@") profile="" local_mode=0 i
+  local local_args=()
   for ((i = 0; i < ${#args[@]}; i += 1)); do
+    if [ "${args[$i]}" = "--local" ]; then
+      local_mode=1
+      continue
+    fi
     if [ "${args[$i]}" = "--profile" ]; then
       [ $((i + 1)) -lt ${#args[@]} ] || { echo "missing value for --profile" >&2; usage >&2; return 2; }
       profile="${args[$((i + 1))]}"
-      break
+      i=$((i + 1))
+      continue
     fi
+    local_args+=("${args[$i]}")
   done
+
+  if [ "$local_mode" -eq 1 ]; then
+    if [ -n "$profile" ]; then
+      echo "--local cannot be combined with --profile" >&2
+      usage >&2
+      return 2
+    fi
+    install_self
+    node "$ROOT/lib/local-mode.mjs" setup "${local_args[@]}"
+    return $?
+  fi
 
   case "$profile" in
     restricted|trusted-dev)
@@ -180,7 +205,7 @@ setup_command() {
       fi
       ;;
     "")
-      echo "setup requires --profile restricted, --profile trusted-dev, --profile personal, or --profile server" >&2
+      echo "setup requires --local or --profile restricted, --profile trusted-dev, --profile personal, or --profile server" >&2
       usage >&2
       return 2
       ;;
@@ -192,6 +217,30 @@ setup_command() {
   esac
 
   install_self
+}
+
+doctor_command() {
+  local args=("$@") local_mode=0 i
+  local local_args=()
+  for ((i = 0; i < ${#args[@]}; i += 1)); do
+    if [ "${args[$i]}" = "--local" ]; then
+      local_mode=1
+      continue
+    fi
+    local_args+=("${args[$i]}")
+  done
+  if [ "$local_mode" -eq 1 ]; then
+    exec node "$ROOT/lib/local-mode.mjs" doctor "${local_args[@]}"
+  fi
+  exec "$ROOT/scripts/doctor.sh" "$@"
+}
+
+oauth_cli_command() {
+  local sub="$1"
+  shift
+  # shellcheck source=lib/bridge/common.sh
+  source "$ROOT/lib/bridge/common.sh"
+  exec node "$ROOT/lib/oauth/cli.mjs" "$sub" "$@"
 }
 
 COMMAND="${1:-help}"
@@ -212,8 +261,14 @@ case "$COMMAND" in
   setup)
     setup_command "$@"
     ;;
+  stdio)
+    exec node "$ROOT/lib/local-mode.mjs" stdio "$@"
+    ;;
   doctor)
-    exec "$ROOT/scripts/doctor.sh" "$@"
+    doctor_command "$@"
+    ;;
+  clients|approve|pair|devices)
+    oauth_cli_command "$COMMAND" "$@"
     ;;
   start)
     [ "$#" -eq 0 ] || { usage >&2; exit 2; }

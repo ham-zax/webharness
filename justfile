@@ -18,6 +18,7 @@ test-fast:
         lib/bridge/test/http-diagnostics.test.mjs \
         lib/bridge/test/telemetry.test.mjs \
         lib/test/local-route-policy.test.mjs \
+        lib/test/local-mode.test.mjs \
         lib/test/stdio-diagnostics.test.mjs \
         providers/local-tools/test/server.test.mjs \
         providers/local-tools/test/shutdown.test.mjs \

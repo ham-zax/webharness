@@ -182,6 +182,10 @@ if (!loggerSource.includes('maxsize: options.maxSize') ||
 NODE
 echo "  verified native log rotation (structured maxSize/maxFiles)"
 
+echo "== installing WebHarness OAuth/WebAuthn helper dependencies =="
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+npm --prefix "$REPO_ROOT/lib/oauth" ci --omit=dev
+
 echo "== applying pinned 1MCP single-owner OAuth policy =="
 # Every patch is qualified against an exact upstream source shape and is
 # idempotent, so re-running this installer never applies a blind replacement.
