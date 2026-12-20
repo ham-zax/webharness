@@ -392,8 +392,8 @@ test('personal user mode exposes file_ops alongside edit with user-path descript
   const { env } = await userFixture();
   await withClient(env, async client => {
     const listed = await client.listTools();
-    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'file_ops', 'import_file', 'list_directory', 'mutation_status', 'push_watch', 'read', 'review_changes', 'run_script', 'search', 'wait', 'write']);
-    const readOnly = new Set(['read', 'list_directory', 'search', 'review_changes', 'push_watch', 'mutation_status']);
+    assert.deepEqual(listed.tools.map(x => x.name).sort(), ['bash', 'edit', 'exec', 'file_ops', 'import_file', 'list_directory', 'mutation_status', 'push_watch', 'read', 'review_changes', 'run_script', 'search', 'view_contact_sheet', 'view_image', 'view_video', 'wait', 'write']);
+    const readOnly = new Set(['read', 'list_directory', 'search', 'review_changes', 'push_watch', 'mutation_status', 'view_image', 'view_video', 'view_contact_sheet']);
     const nonDestructive = new Set([...readOnly, 'import_file', 'wait']);
     const external = new Set(['bash', 'exec', 'import_file', 'push_watch', 'run_script', 'wait']);
     for (const tool of listed.tools) {
@@ -1959,5 +1959,61 @@ test('read supports pinned Git rev and symbol lookup over MCP', async () => {
       'L3:   return { ...s, ...p, tag: TAG };',
       'L4: }',
     ].join('\n'));
+  });
+});
+
+test('personal media tools render local files with bounded sampling and reject invalid inputs', async t => {
+  try {
+    await execFileAsync('ffmpeg', ['-version']);
+    await execFileAsync('ffprobe', ['-version']);
+  } catch (error) {
+    if (error.code === 'ENOENT') return t.skip('requires ffmpeg and ffprobe');
+    throw error;
+  }
+  const { env, defaultCwd, stateDir } = await userFixture();
+  t.after(() => Promise.all([defaultCwd, stateDir].map(dir => fs.rm(dir, { recursive: true, force: true }))));
+  await execFileAsync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=s=128x64:r=4:d=2',
+    '-threads', '1', '-c:v', 'mpeg4', 'sample clip.mp4'], { cwd: defaultCwd });
+  await withClient(env, async client => {
+    const call = (name, args) => client.callTool({ name, arguments: args });
+    await execFileAsync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'testsrc=s=256x64',
+      '-frames:v', '1', '-threads', '1', 'sample.png'], { cwd: defaultCwd });
+    const still = await call('view_image', { path: 'sample.png', width: 128 });
+    assert.equal(still.content[0].mimeType, 'image/png');
+    assert.equal(Buffer.from(still.content[0].data, 'base64').readUInt32BE(16), 128);
+    await execFileAsync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i',
+      'nullsrc=s=1024x1024,geq=random(1)*255:128:128', '-frames:v', '1', '-threads', '1', 'noise.png'], { cwd: defaultCwd });
+    const photo = await call('view_image', { path: 'noise.png' });
+    assert.equal(photo.content[0].mimeType, 'image/jpeg');
+    const clip = { path: 'sample clip.mp4' };
+    const frames = await call('view_video', { ...clip, timestamps: [1, 0] });
+    const exact = await call('view_video', { ...clip, frames: [4, 0] });
+    assert.equal(exact.content[0].text, 'Frame 4');
+    assert.deepEqual(exact.content[1], frames.content[1]);
+    assert.deepEqual(exact.content[3], frames.content[3]);
+    const dense = await call('view_video', { ...clip, start: 0.5, end: 1, count: 2 });
+    assert.deepEqual(dense.content.filter(b => b.type === 'text').map(b => b.text), ['Requested 0.625 s', 'Requested 0.875 s']);
+    const zoomed = await call('view_image', { path: 'sample.png', crop: { x: 5, y: 0, width: 32, height: 24 }, zoom: 3 });
+    const output = Buffer.from(zoomed.content[0].data, 'base64');
+    assert.equal(output.readUInt32BE(16), 96);
+    assert.equal(output.readUInt32BE(20), 72);
+    const labeled = await call('view_contact_sheet', { ...clip, frames: [1, 4] });
+    const plain = await call('view_contact_sheet', { ...clip, frames: [1, 4], labels: false });
+    assert.notEqual(labeled.content[1].data, plain.content[1].data);
+    const highlights = await call('view_video', { ...clip, sampling: 'highlights', count: 2 });
+    assert.equal(highlights.content.filter(b => b.type === 'image').length, 2);
+    assert.deepEqual(frames.content.map(b => b.type), ['text', 'image', 'text', 'image']);
+    assert.equal(frames.content[0].text, 'Requested 1 s');
+    assert.notEqual(frames.content[1].data, frames.content[3].data);
+    const sheet = await call('view_contact_sheet', { ...clip, count: 3, columns: 2 });
+    assert.deepEqual(sheet.content.map(b => b.type), ['text', 'image']);
+    assert.match(sheet.content[0].text, /2x2.*0.333333, 1, 1.666667/);
+    const dimensions = await execFileAsync('ffprobe', ['-v', 'error', '-show_entries', 'stream=width,height',
+      '-of', 'csv=p=0', 'data:image/jpeg;base64,' + sheet.content[1].data]);
+    assert.equal(dimensions.stdout.trim(), '260,132');
+    for (const args of [{ frames: [0], timestamps: [0] }, { frames: [8] }, { end: 1, start: 2 }, { count: 13 }, { timestamps: [-1] }, { timestamps: [9] },
+      { count: 1, timestamps: [0] }, { path: '.' }, { path: 'missing.mp4' }, { path: 'https://example.invalid/a' }]) {
+      assert.equal((await call('view_video', { ...clip, ...args })).isError, true);
+    }
   });
 });

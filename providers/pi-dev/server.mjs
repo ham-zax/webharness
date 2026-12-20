@@ -7,6 +7,7 @@ import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/s
 // Kept local so providers/pi-dev stays self-contained in smaller-profile exports.
 import { createStdioErrorReporter } from './stdio-diagnostics.mjs';
 import { z } from 'zod';
+import { viewMedia } from './media-view.mjs';
 import { canonicalDefaultCwd, canonicalWorkspaceRoot, resolveUserCwd, resolveWorkspaceCwd } from './boundary.mjs';
 import { detectHostCliAccelerators, formatCliAcceleratorsInstruction } from './cli-accelerators.mjs';
 import { fileURLToPath } from 'node:url';
@@ -252,7 +253,7 @@ const executionHandlers = new Map();
 const executionToolConfigs = new Map();
 const toolRegistrations = [];
 const shutdownController = new AbortController();
-const READ_ONLY_TOOLS = new Set(['read', 'list_directory', 'search', 'review_changes', 'mutation_status', 'wait', 'push_watch']);
+const READ_ONLY_TOOLS = new Set(['view_image', 'view_video', 'view_contact_sheet', 'read', 'list_directory', 'search', 'review_changes', 'mutation_status', 'wait', 'push_watch']);
 function registerTool(name, config, handler) {
   const mutating = !READ_ONLY_TOOLS.has(name);
   if (executionWorker) {
@@ -592,6 +593,40 @@ registerTool('write', {
 }));
 
 if (pathMode === 'user') {
+  const sampling = {
+    frames: z.array(z.number().int().min(0).max(1000000)).min(1).max(12).optional()
+      .describe('Exact zero-based decoded frame numbers in output order. Use alone instead of time sampling.'),
+    start: z.number().min(0).optional().describe('Sample window start in seconds.'),
+    end: z.number().positive().optional().describe('Exclusive sample window end in seconds.'),
+    sampling: z.enum(['uniform', 'highlights']).optional().describe('Uniform by default. Highlights selects peak scene change or motion per bin at 8 fps, up to 120 seconds.'),
+    timestamps: z.array(z.number().min(0).max(864000)).min(1).max(12).optional()
+      .describe('Requested seconds in output order, instead of count.'),
+    count: z.number().int().min(1).max(12).optional().describe('Samples across the selected window (default 4).'),
+  };
+  for (const [name, description, options] of [
+    ['view_image', 'View a local image as PNG, or JPEG if PNG exceeds 1 MiB (default 1280 px).', {}],
+    ['view_video', 'View timestamped JPEG frames from a local video (default 640 px each). No audio.', sampling],
+    ['view_contact_sheet', 'View a local video as one JPEG grid in row order (default 320 px per frame).', {
+      ...sampling, labels: z.boolean().optional().describe('Overlay seconds or frame indices (default true).'), columns: z.number().int().min(1).max(6).optional(),
+    }],
+  ]) {
+    registerTool(name, {
+      description: description + ' Requires FFmpeg and an image-capable client. Use single calls. Reduce width or sample count for large results.',
+      inputSchema: z.strictObject({
+        path: modelPath,
+        crop: z.strictObject({
+          x: z.number().int().min(0), y: z.number().int().min(0),
+          width: z.number().int().positive(), height: z.number().int().positive(),
+        }).optional().describe('Source pixel rectangle before scaling.'),
+        zoom: z.number().min(1).max(4).optional().describe('Magnification before long-edge limit, default 1.'),
+        width: z.number().int().min(64).max(name === 'view_contact_sheet' ? 640 : 2048).optional()
+          .describe('Maximum long edge in pixels. May reduce automatically to fit.'),
+        ...options,
+      }),
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, (args, extra) => invoke(() => viewMedia(name, args, defaultCwd, extra.signal)));
+  }
+
   registerTool('import_file', {
     description: `Import one ChatGPT-native attached or generated file into the ${importDestinationLabel(hostId)} filesystem. This is create-only: the destination parent must already exist and an existing destination is never overwritten. Use this for binary or external file ingress instead of base64, shell downloads, or invented host paths. The source must be a native ChatGPT file value from a trusted OpenAI file host. Relative destinations resolve from the configured default cwd; absolute paths are accepted.`,
     inputSchema: z.object({

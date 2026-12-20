@@ -31,7 +31,7 @@ default:
   rpc_budget_seconds: 40
 
 clients:
-  # Gemini-only compatibility shim: hide outer write tools & apply compat_annotations
+  # Gemini-only compatibility shim: expose direct writes and omit native media tools
   # (Gemini sends User-Agent: Google, clientInfo.name "Gemini", or ?client=gemini),
   # while ChatGPT, Claude, and other connectors inherit default (direct write tools enabled).
   # Lean batching/just/pueue directives ship natively in tools/list & provider instructions,
@@ -39,7 +39,8 @@ clients:
   gemini:
     match:
       user_agent: "^Google$"
-    connector_write_tools: false
+    connector_write_tools: true
+    connector_media_tools: false
     compat_annotations: true
     banner: none
     rpc_budget_seconds: 25
@@ -47,7 +48,8 @@ clients:
   gemini_query:
     match:
       query_client: gemini
-    connector_write_tools: false
+    connector_write_tools: true
+    connector_media_tools: false
     compat_annotations: true
     banner: none
     rpc_budget_seconds: 25
@@ -55,7 +57,8 @@ clients:
   gemini_info:
     match:
       client_info: "gemini"
-    connector_write_tools: false
+    connector_write_tools: true
+    connector_media_tools: false
     compat_annotations: true
     banner: none
     rpc_budget_seconds: 25
