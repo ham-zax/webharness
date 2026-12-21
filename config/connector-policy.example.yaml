@@ -36,6 +36,8 @@ clients:
   # while ChatGPT, Claude, and other connectors inherit default (direct write tools enabled).
   # Lean batching/just/pueue directives ship natively in tools/list & provider instructions,
   # so banner: none avoids redundant initialize payload bloat.
+  # Measured Gemini Web hard single-RPC ceiling is 60s; 50s unlocks full 45s dev/wait holds
+  # and 47s exec/bash soft-promotion while leaving 10-13s headroom for cold wakes and jitter.
   gemini:
     match:
       user_agent: "^Google$"
@@ -43,7 +45,7 @@ clients:
     connector_media_tools: false
     compat_annotations: true
     banner: none
-    rpc_budget_seconds: 25
+    rpc_budget_seconds: 50
 
   gemini_query:
     match:
@@ -52,7 +54,7 @@ clients:
     connector_media_tools: false
     compat_annotations: true
     banner: none
-    rpc_budget_seconds: 25
+    rpc_budget_seconds: 50
 
   gemini_info:
     match:
@@ -61,4 +63,4 @@ clients:
     connector_media_tools: false
     compat_annotations: true
     banner: none
-    rpc_budget_seconds: 25
+    rpc_budget_seconds: 50

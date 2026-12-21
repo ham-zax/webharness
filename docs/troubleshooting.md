@@ -13,7 +13,7 @@ That is usually a connector/RPC request-duration limit, not a WSL process limit.
 
 Dev's internal `timeout_seconds` is capped at 300 seconds. The client RPC budget controls how long the caller can wait for the response.
 
-**Per-client RPC budgets & soft auto-detach:** When `connector-policy.yaml` sets `rpc_budget_seconds` (`10..300`, e.g. `25` for Gemini or `40` default), `wake-proxy` sends `x-webharness-rpc-budget-ms` and patched 1MCP propagates `_meta["webharness/rpc-budget-ms"]` to Local and Dev:
+**Per-client RPC budgets & soft auto-detach:** When `connector-policy.yaml` sets `rpc_budget_seconds` (`10..300`, e.g. `50` for Gemini or `40` default), `wake-proxy` sends `x-webharness-rpc-budget-ms` and patched 1MCP propagates `_meta["webharness/rpc-budget-ms"]` to Local and Dev:
 
 - Direct `exec`/`bash` commands running longer than `rpc_budget_seconds - 3s` automatically promote to durable background jobs (`stateDir/jobs/<jobId>.{log,exit}`) with a hard kill cap (`timeout_seconds`, default `120s`), returning partial output and the exact `wait(condition={kind:"file_exists",path:"...",companion_log_path:"..."})` follow-up.
 - `browser-daily/execute` defaults/clamps `timeoutMs` to `rpc_budget_seconds - 3s`.
