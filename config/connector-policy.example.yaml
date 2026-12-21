@@ -28,7 +28,7 @@ default:
   banner: none
   # Optional client RPC budget in seconds (10..300). Commands exceeding (budget - 3s)
   # auto-promote to durable background jobs, and wait hold_seconds clamps to (budget - 5s).
-  rpc_budget_seconds: 40
+  rpc_budget_seconds: 50
 
 clients:
   # Gemini-only compatibility shim: expose direct writes and omit native media tools
