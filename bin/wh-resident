@@ -43,6 +43,14 @@ function parseCliArgs(argv) {
     else if ((a === '--prompt' || a === '-p') && argv[i + 1] !== undefined) {
       opts.prompt = argv[i + 1];
       i += 1;
+    } else if (a === '--steer-thread') {
+      if (!argv[i + 1]?.trim() || !argv[i + 2]?.trim()) {
+        console.error('Usage: wh-resident --steer-thread THREAD_ID TEXT');
+        process.exit(2);
+      }
+      opts.threadId = argv[i + 1];
+      opts.steer = argv[i + 2];
+      i += 2;
     } else if (a === '--steer' && argv[i + 1] !== undefined) {
       opts.steer = argv[i + 1];
       i += 1;
@@ -52,9 +60,10 @@ function parseCliArgs(argv) {
         '  (no args)           Interactive streaming terminal client',
         '  --status            Print Resident Bus health JSON and exit',
         '  --prompt, -p TEXT   Submit a prompt and exit (use interactive mode to stream)',
+        '  --steer-thread ID TEXT  Steer only if this T3 thread is running',
         '  --steer TEXT        Send a live steer to the active turn and exit',
         '  --cancel            Cancel the active turn and exit',
-        '  browser COMMAND     Dedicated Gemini browser: up, visible, background, status, reload, down',
+        '  browser COMMAND     Dedicated Gemini browser: up, open [NAME], add NAME, use NAME, status, reload, down',
         '  --json              Emit raw JSON events in interactive mode',
         `Env: WH_RESIDENT_URL (default ${BASE})`,
       ].join('\n'));
@@ -71,6 +80,7 @@ if (cliOpts.status || cliOpts.prompt !== null || cliOpts.steer !== null || cliOp
     let out;
     if (cliOpts.status) out = await apiJson('/v1/resident/health');
     else if (cliOpts.cancel) out = await apiJson('/v1/resident/cancel', { method: 'POST', body: {} });
+    else if (cliOpts.threadId) out = await apiJson('/v1/resident/steer-thread', { method: 'POST', body: { threadId: cliOpts.threadId, text: cliOpts.steer } });
     else if (cliOpts.steer !== null) out = await apiJson('/v1/resident/steer', { method: 'POST', body: { text: cliOpts.steer } });
     else out = await apiJson('/v1/resident/prompt', { method: 'POST', body: { text: cliOpts.prompt } });
     console.log(JSON.stringify(out.data, null, 2));

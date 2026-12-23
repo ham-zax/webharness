@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { ResidentBus } from '../resident-bus.mjs';
 import { ResidentAcpAgent } from '../resident-acp.mjs';
-import { browserSettings, chromeArgs, createIdleClock, heldMemoryMb } from '../resident-browser.mjs';
+import { browserSettings, chromeArgs, createIdleClock, ensureResidentBrowser, heldMemoryMb, listProfiles, pickProfile, withProfile } from '../resident-browser.mjs';
 
 const DESKTOP = 'desktop-driver-1';
 const VIRTUAL = 'virtual-driver-1';
@@ -230,16 +231,25 @@ test('ACP restarts a browser that closed while the task was queued', async () =>
   let online = true;
   let starts = 0;
   const fx = acpWith({
-    health: () => ({ driverOnline: online, activeTurn: { id: 't1' } }),
+    health: () => ({ driverOnline: online }),
     ensureDriver: async () => { starts += 1; return 'started again'; },
-    onPrompt: (attempt) => {
-      if (attempt > 1) return Response.json({ ok: true, turnId: 't1', driverOnline: online });
+    onPrompt: () => {
       online = false;
       return Response.json({ ok: false, code: 'turn_busy' }, { status: 409 });
     },
   });
   assert.match((await fx.run()).error.message, /started again/);
   assert.equal(starts, 1);
+  assert.equal(fx.posts.length, 1);
+});
+
+test('ACP restarts a browser that closed just as the task was accepted, and ends the turn if it cannot', async () => {
+  const fx = acpWith({
+    health: () => ({ driverOnline: true, activeTurn: { id: 't1' } }),
+    ensureDriver: async () => 'started again',
+    onPrompt: () => Response.json({ ok: true, turnId: 't1', driverOnline: false }),
+  });
+  assert.match((await fx.run()).error.message, /started again/);
   assert.deepEqual(fx.posts.at(-1), { route: '/v1/resident/cancel', body: { turnId: 't1', sessionId: fx.posts[0].body.sessionId } });
 });
 
@@ -287,4 +297,169 @@ test('a permission card is recorded, so an automatic approval can be confirmed a
   for (const phase of ['working', 'approving', 'working']) bus.handleDriverEvent({ type: 'status', turnId, phase, driverId: VIRTUAL });
   const types = fs.readFileSync(bus.ledgerPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line).type);
   assert.equal(types.filter((type) => type === 'permission_card').length, 1);
+});
+
+const HOUR = 3_600_000;
+const NOW = 1_800_000_000_000;
+const account = (name, current, weekly, more = {}) => ({
+  name,
+  ready: true,
+  usage: { at: NOW, current: { percent: current, resetsAt: NOW + HOUR }, weekly: { percent: weekly, resetsAt: NOW + 24 * HOUR } },
+  ...more,
+});
+
+test('the account changes only at the limit, and a passed reset frees it again', () => {
+  const pick = (profiles, active = 'main', now = NOW) => pickProfile(profiles, active, { switchAt: 90, now });
+  assert.equal(pick([account('main', 89, 10), account('second', 0, 0)]).name, 'main');
+  assert.equal(pick([account('main', 90, 10), account('second', 50, 50)]).name, 'second');
+  assert.equal(pick([account('main', 10, 95), account('second', 50, 50)]).name, 'second');
+  assert.equal(pick([account('main', 5, 5), account('second', 50, 50)], 'second').name, 'second');
+  assert.equal(pick([account('main', 95, 10), account('second', 0, 0, { ready: false })]).name, 'main');
+  assert.equal(pick([account('main', 98, 10), account('second', 93, 10)]).name, 'second');
+  const full = [account('main', 100, 100), account('second', 100, 10)];
+  assert.deepEqual(pick(full), { name: null, freeAt: NOW + HOUR });
+  assert.equal(pick(full, 'main', NOW + 2 * HOUR).name, 'second');
+  assert.equal(pick([{ name: 'main', ready: true, usage: null }]).name, 'main');
+});
+
+async function accountsFixture(t, { health, running = 'main' }) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'wh-resident-accounts-'));
+  const server = http.createServer((_req, res) => res.end(JSON.stringify(health())));
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => { server.close(); fs.rmSync(root, { recursive: true, force: true }); });
+  const env = { WH_RESIDENT_BROWSER_DIR: root, WH_RESIDENT_URL: `http://127.0.0.1:${server.address().port}` };
+  const add = (name, usage) => {
+    const profile = withProfile(browserSettings(env), name);
+    fs.mkdirSync(profile.dir, { recursive: true });
+    fs.writeFileSync(profile.readyFile, '{}');
+    if (usage) fs.writeFileSync(profile.usageFile, JSON.stringify(usage));
+  };
+  const calls = [];
+  let current = running;
+  const system = {
+    unitState: async () => ({ running: Boolean(current), profile: current }),
+    releaseDriver: async () => calls.push('release'),
+    stop: async () => { calls.push('stop'); current = null; },
+    waitForDriver: async (settings) => { calls.push(`start ${settings.name}`); current = settings.name; return { driverOnline: true }; },
+  };
+  return { env, add, calls, ensure: () => ensureResidentBrowser(browserSettings(env), { system }) };
+}
+
+const usageOf = (percent) => ({ at: Date.now(), limits: { current: { percent, resetsAt: Date.now() + HOUR }, weekly: { percent: 1, resetsAt: Date.now() + HOUR } } });
+
+test('a task moves to the second account when the first is near its limit, but never during a turn', async (t) => {
+  let turn = { id: 'busy' };
+  const fx = await accountsFixture(t, { health: () => ({ driverOnline: true, driver: { auto: true }, activeTurn: turn, usage: usageOf(93) }) });
+  fx.add('main');
+  fx.add('second');
+  assert.equal(await fx.ensure(), null);
+  assert.deepEqual(fx.calls, []);
+  turn = null;
+  assert.equal(await fx.ensure(), null);
+  assert.deepEqual(fx.calls, ['release', 'stop', 'start second']);
+  assert.equal(browserSettings(fx.env).name, 'second');
+  assert.equal(listProfiles(browserSettings(fx.env))[0].usage.current.percent, 93);
+});
+
+test('a window where an account is being added is left alone, and full accounts say when they are free', async (t) => {
+  const adding = await accountsFixture(t, { health: () => ({ driverOnline: false }), running: 'second' });
+  adding.add('main');
+  assert.match(await adding.ensure(), /"second" is being set up/);
+  assert.deepEqual(adding.calls, []);
+
+  const full = await accountsFixture(t, { health: () => ({ driverOnline: true, driver: { auto: true }, usage: usageOf(100) }) });
+  full.add('main');
+  assert.match(await full.ensure(), /reached its usage limit\. The next one is free at/);
+  assert.deepEqual(full.calls, []);
+});
+
+test('usage belongs to the browser that reported it, and an unreadable page is not a number', (t) => {
+  const bus = makeBus(t);
+  bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true });
+  assert.equal(bus.reportUsage({ driverId: DESKTOP, usage: {} }).status, 409);
+  const usage = { current: { percent: 61, resetsAt: 5 }, weekly: { percent: 29, resetsAt: 6 } };
+  bus.reportUsage({ driverId: VIRTUAL, usage });
+  assert.deepEqual(bus.health().usage.limits, usage);
+  bus.reportUsage({ driverId: VIRTUAL, usage: null });
+  assert.equal(bus.health().usage.limits, null);
+  bus.releaseDriver({ driverId: VIRTUAL });
+  bus.registerDriver({ tabId: 1, driverId: 'other-account', auto: true });
+  assert.equal(bus.health().usage, null);
+});
+
+test('each Google account keeps its own chat for a thread, and chats from before accounts stay with the first', async (t) => {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wh-resident-chats-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const old = 'https://gemini.google.com/app/old';
+  fs.writeFileSync(path.join(stateDir, 'chats.json'), JSON.stringify({ A: old }));
+  const bus = new ResidentBus({ stateDir, now: () => NOW });
+  const chatFor = async (driverId) => {
+    const { cmdSeq } = bus.registerDriver({ tabId: 1, driverId, auto: true }).body;
+    const { turnId } = bus.submitPrompt({ text: 'x', chatKey: 'A' }).body;
+    const { commands } = (await next(bus, driverId, cmdSeq)).body;
+    bus.handleDriverEvent({ type: 'settled', turnId, text: 'ok', driverId, chatUrl: `https://gemini.google.com/app/${driverId}` });
+    bus.releaseDriver({ driverId });
+    return commands.at(-1).chat.url;
+  };
+  assert.equal(await chatFor(VIRTUAL), old);
+  assert.equal(await chatFor('second-account'), null);
+  assert.equal(await chatFor('second-account'), 'https://gemini.google.com/app/second-account');
+});
+
+test('an account that joins a thread gets the turns it missed, once', async () => {
+  let driverId = 'one';
+  let turns = 0;
+  const texts = [];
+  const sent = [];
+  let finished;
+  const agent = new ResidentAcpAgent({
+    baseUrl: 'http://bus.test',
+    captureSnapshot: async () => null,
+    output: { write: (line) => { const msg = JSON.parse(line); sent.push(msg); if (msg.id === 9) finished(); } },
+    fetchImpl: async (url, init = {}) => {
+      const health = { driverOnline: true, driver: { auto: true, driverId }, activeTurn: null };
+      const route = new URL(url).pathname;
+      if (route.endsWith('/health')) return Response.json(health);
+      if (route.endsWith('/prompt')) {
+        texts.push(JSON.parse(init.body).text);
+        turns += 1;
+        queueMicrotask(() => agent.emit('turn_done', { turnId: `t${turns}`, text: `reply ${turns}` }));
+        return Response.json({ ok: true, turnId: `t${turns}`, driverOnline: true });
+      }
+      return new Response(new ReadableStream({
+        start(controller) {
+          const write = (name, data) => controller.enqueue(new TextEncoder().encode(`event: ${name}\ndata: ${JSON.stringify(data)}\n\n`));
+          agent.emit = write;
+          write('hello', health);
+          init.signal.addEventListener('abort', () => controller.error(new Error('aborted')));
+        },
+      }));
+    },
+  });
+  await agent.handleMessage({ id: 1, method: 'session/new', params: { cwd: os.tmpdir() } });
+  const { sessionId } = sent[0].result;
+  const ask = async (text, account) => {
+    driverId = account;
+    const done = new Promise((resolve) => { finished = resolve; });
+    await agent.handleMessage({ id: 9, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text }] } });
+    await done;
+    return texts.at(-1);
+  };
+  assert.equal(await ask('first', 'one'), 'first');
+  assert.equal(await ask('second', 'one'), 'second');
+  const moved = await ask('third', 'two');
+  assert.match(moved, /User: first\n\nYou: reply 1[\s\S]*User: second\n\nYou: reply 2[\s\S]*third$/);
+  assert.equal(await ask('fourth', 'two'), 'fourth');
+  const back = await ask('fifth', 'one');
+  assert.match(back, /reply 3[\s\S]*reply 4/);
+  assert.doesNotMatch(back, /reply 1/);
+});
+
+test('an unreadable usage page supersedes a stale high reading before account selection', async (t) => {
+  const fx = await accountsFixture(t, { health: () => ({ driverOnline: true, driver: { auto: true }, usage: { at: Date.now(), limits: null } }) });
+  fx.add('main', { at: Date.now() - 1000, current: { percent: 97, resetsAt: Date.now() + HOUR } });
+  fx.add('second');
+  assert.equal(await fx.ensure(), null);
+  assert.deepEqual(fx.calls, []);
+  assert.equal(listProfiles(browserSettings(fx.env))[0].usage.unreadable, true);
 });

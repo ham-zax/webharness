@@ -29,6 +29,8 @@ const DRIVER_CHECK_MS = 15_000;
 const DRIVER_LOST_MS = 180_000;
 const MAX_DIRTY_FILES = 12;
 const MAX_TERMINALS = 8;
+const HISTORY_TURNS = 20;
+const HISTORY_MAX_CHARS = 24_000;
 const DEDUPE_T3_TAGS = ['t3_code_instructions', 'runtime_info', 'pull_request_linking'];
 
 function sha256Text(text) {
@@ -76,6 +78,41 @@ function makeSelectOption(id, name, category, currentValue, choices) {
     currentValue,
     options: Object.entries(choices).map(([value, label]) => ({ value, name: label })),
   };
+}
+
+function clip(text, max) {
+  return text.length > max ? `${text.slice(0, max)}\n[... shortened]` : text;
+}
+
+// What a Gemini account has not seen of this thread, because another account answered it. Newest turns win.
+export function formatMissedTurns(turns) {
+  const blocks = [];
+  let size = 0;
+  for (const turn of [...turns].reverse()) {
+    const prompt = DEDUPE_T3_TAGS.reduce((text, tag) => text.replace(new RegExp(`<${tag}>[\\s\\S]*?<\\/${tag}>`, 'g'), ''), turn.prompt).trim();
+    const block = `User: ${clip(prompt, 2_000)}\n\nYou: ${clip(turn.reply.trim(), 6_000) || '[no reply]'}`;
+    size += block.length;
+    if (size > HISTORY_MAX_CHARS) break;
+    blocks.unshift(block);
+  }
+  if (!blocks.length) return '';
+  return ['<earlier_conversation>', 'This thread moved here from another Gemini chat. These turns are already done; do not repeat them.', ...blocks, '</earlier_conversation>'].join('\n\n');
+}
+
+// T3's own command line, which reads and messages threads on this machine.
+export function findT3Command(env = process.env) {
+  const candidates = [
+    path.join(env.HOME || '', '.t3', 'wsl-runtime', 'current', 't3'),
+    ...String(env.PATH || '').split(path.delimiter).map((dir) => path.join(dir, 't3')),
+  ];
+  return candidates.find((file) => {
+    try {
+      fs.accessSync(file, fs.constants.X_OK);
+      return fs.statSync(file).isFile();
+    } catch {
+      return false;
+    }
+  }) || null;
 }
 
 export function buildConfigOptions(session) {
@@ -255,6 +292,7 @@ export async function captureWorkspaceSnapshot(session, { runGit = true, runTerm
     mode: session.mode,
     contextLevel: level,
     t3ThreadId: session.t3Context?.t3ThreadId || null,
+    t3Command: findT3Command(),
     git: gitInfo,
     terminals: Array.isArray(terminals)
       ? terminals.map((t) => `[${t.source}] ${t.session} (${t.dead ? 'dead' : 'live'}) cmd=${t.command} cwd=${t.path}`)
@@ -297,6 +335,13 @@ export function formatWorkspaceContext(snapshot, previous = null) {
       for (const t of snapshot.terminals) lines.push(`  - ${t}`);
     }
     lines.push('Default to this cwd for wsl_webharness file/search/command operations unless the prompt targets another path.');
+    lines.push('Other repositories on this machine are available too: use their absolute paths.');
+    if (snapshot.t3Command) {
+      lines.push(`T3 threads, from a shell: \`${snapshot.t3Command} thread list --project PATH\` and \`... thread show ID --messages 5\` read them.`);
+      if (snapshot.mode !== 'readonly') {
+        lines.push('To message one or start one when the task calls for it: `... thread send ID "TEXT"` and `... thread start PATH "TEXT"`. Your final answer already reaches the thread that gave you this task, so do not send it there, and never use --wait on a thread that is waiting for you.');
+      }
+    }
     lines.push('</t3_workspace_context>');
     return lines.join('\n');
   }
@@ -540,6 +585,8 @@ export class ResidentAcpAgent {
       statusLog: [],
       openTools: new Set(),
       streamedText: false,
+      reply: '',
+      driverKey: null,
       cancelled: false,
       settled: false,
       driverLabel: 'WebSession',
@@ -565,9 +612,18 @@ export class ResidentAcpAgent {
       }
     };
 
+    const recordTurn = () => {
+      if (!promptState.turnId || !promptState.driverKey) return;
+      session.turnSeq += 1;
+      session.history.push({ seq: session.turnSeq, prompt: rawPromptText, reply: promptState.reply });
+      if (session.history.length > HISTORY_TURNS) session.history.shift();
+      session.seenByDriver.set(promptState.driverKey, session.turnSeq);
+    };
+
     const finishOk = (stopReason) => {
       if (promptState.settled) return;
       promptState.settled = true;
+      recordTurn();
       this.activePrompts.delete(session.id);
       promptState.sseAbort.abort();
       closeOpenTools(stopReason === 'end_turn' ? 'completed' : 'failed');
@@ -577,6 +633,7 @@ export class ResidentAcpAgent {
     const finishErr = (code, message) => {
       if (promptState.settled) return;
       promptState.settled = true;
+      recordTurn();
       this.activePrompts.delete(session.id);
       promptState.sseAbort.abort();
       closeOpenTools('failed');
@@ -722,6 +779,7 @@ export class ResidentAcpAgent {
       if (event === 'text_delta') {
         if (data.delta) {
           promptState.streamedText = true;
+          promptState.reply += String(data.delta);
           this.sendUpdate(session.id, {
             sessionUpdate: 'agent_message_chunk',
             content: { type: 'text', text: String(data.delta) },
@@ -742,6 +800,7 @@ export class ResidentAcpAgent {
       if (event === 'turn_done') {
         if (!promptState.streamedText && data.text) {
           promptState.streamedText = true;
+          promptState.reply = String(data.text);
           this.sendUpdate(session.id, {
             sessionUpdate: 'agent_message_chunk',
             content: { type: 'text', text: String(data.text) },
@@ -762,7 +821,7 @@ export class ResidentAcpAgent {
     const startBrowser = async () => {
       const problem = await this.ensureDriver(
         { ...browserSettings(), url: this.baseUrl },
-        { onStart: () => updateStatusCard('Gemini Web · Starting the background browser') },
+        { onStart: (text) => updateStatusCard(`Gemini Web · ${text || 'Starting the browser'}`) },
       );
       return problem === NOT_SET_UP ? null : problem;
     };
@@ -772,43 +831,55 @@ export class ResidentAcpAgent {
         const { hello: firstHello, pump } = await this._openSseStream(promptState.sseAbort, dispatchBusEvent);
         pump.catch(() => {});
         let hello = firstHello;
-        if (!hello?.driverOnline && this.ensureDriver) {
+        // Also asked while a dedicated browser is online: its account may have reached the usage limit.
+        const readyBrowser = async () => {
+          if (!this.ensureDriver || (hello?.driverOnline && !hello.driver?.auto)) return true;
           const problem = await startBrowser();
-          if (promptState.cancelled || promptState.settled) return;
+          if (promptState.cancelled || promptState.settled) return false;
           if (problem) {
             finishErr(-32002, problem);
-            return;
+            return false;
           }
           hello = (await this.apiJson('/v1/resident/health')).data;
-        }
-        if (hello?.driver?.label) promptState.driverLabel = String(hello.driver.label);
-        if (promptState.cancelled || promptState.settled) return;
+          return !(promptState.cancelled || promptState.settled);
+        };
+        if (!await readyBrowser()) return;
 
         const chatKey = session.t3Context?.t3ThreadId || session.id;
-        // The dedicated browser gives every thread its own chat, so what Gemini already saw depends on the chat, not the tab.
-        const driverTabKey = hello?.driver?.auto ? `chat:${chatKey}` : hello?.driver?.tabId != null ? `tab:${hello.driver.tabId}` : 'tab:none';
-        const tabChanged = session.lastDriverTabKey !== null && session.lastDriverTabKey !== driverTabKey;
-        const previousSnapshot = tabChanged ? null : session.lastWorkspaceSnapshot;
-
-        let currentSnapshot = null;
-        let ctxBlock = '';
-        if (typeof this.collectContext === 'function') {
-          ctxBlock = await this.collectContext(session, { previousSnapshot });
-        } else {
-          currentSnapshot = await this.captureSnapshot(session);
-          ctxBlock = formatWorkspaceContext(currentSnapshot, previousSnapshot);
-        }
+        // The dedicated browser gives every thread its own chat per account, so what Gemini already saw depends on that chat, not the tab.
+        const driverKeyOf = (health) => (health?.driver?.auto
+          ? `chat:${health.driver.driverId || ''}:${chatKey}`
+          : health?.driver?.tabId != null ? `tab:${health.driver.tabId}` : 'tab:none');
+        const compose = async () => {
+          const driverTabKey = driverKeyOf(hello);
+          const tabChanged = session.lastDriverTabKey !== null && session.lastDriverTabKey !== driverTabKey;
+          const previousSnapshot = tabChanged ? null : session.lastWorkspaceSnapshot;
+          let currentSnapshot = null;
+          let ctxBlock = '';
+          if (typeof this.collectContext === 'function') {
+            ctxBlock = await this.collectContext(session, { previousSnapshot });
+          } else {
+            currentSnapshot = await this.captureSnapshot(session);
+            ctxBlock = formatWorkspaceContext(currentSnapshot, previousSnapshot);
+          }
+          const deduped = deduplicatePromptBoilerplate(rawPromptText, this.tabBoilerplateHashes.get(driverTabKey) || new Map());
+          const missed = hello?.driver?.auto
+            ? formatMissedTurns(session.history.filter((turn) => turn.seq > (session.seenByDriver.get(driverTabKey) || 0)))
+            : '';
+          return {
+            driverTabKey,
+            currentSnapshot,
+            nextHashes: deduped.nextHashes,
+            text: [ctxBlock, missed, deduped.text || rawPromptText].filter(Boolean).join('\n\n'),
+          };
+        };
+        let prompt = await compose();
         if (promptState.cancelled || promptState.settled) return;
-
-        const knownBoilerplate = this.tabBoilerplateHashes.get(driverTabKey) || new Map();
-        const deduped = deduplicatePromptBoilerplate(rawPromptText, knownBoilerplate);
-        const promptBody = deduped.text || rawPromptText;
-        const fullPrompt = ctxBlock ? `${ctxBlock}\n\n${promptBody}` : promptBody;
 
         const submit = () => this.apiJson('/v1/resident/prompt', {
           method: 'POST',
           body: {
-            text: fullPrompt,
+            text: prompt.text,
             sessionId: session.id,
             chatKey,
             rejectIfBusy: true,
@@ -821,8 +892,14 @@ export class ResidentAcpAgent {
           updateStatusCard('Gemini Web · Queued behind another task');
           await new Promise((resolve) => setTimeout(resolve, this.queueRetryMs));
           if (promptState.cancelled || promptState.settled) return;
+          hello = (await this.apiJson('/v1/resident/health')).data;
+          if (hello?.activeTurn) continue;
+          if (!await readyBrowser()) return;
+          if (driverKeyOf(hello) !== prompt.driverTabKey) prompt = await compose();
+          if (promptState.cancelled || promptState.settled) return;
           submitted = await submit();
         }
+        if (hello?.driver?.label) promptState.driverLabel = String(hello.driver.label);
 
         if (promptState.cancelled || promptState.settled) {
           if (submitted.data?.turnId) {
@@ -840,10 +917,11 @@ export class ResidentAcpAgent {
         }
 
         // Commit context & boilerplate baselines only after the Resident Bus accepts the turn.
-        session.lastDriverTabKey = driverTabKey;
-        if (currentSnapshot) session.lastWorkspaceSnapshot = currentSnapshot;
+        session.lastDriverTabKey = prompt.driverTabKey;
+        if (prompt.currentSnapshot) session.lastWorkspaceSnapshot = prompt.currentSnapshot;
         else if (session.contextLevel === 'off') session.lastWorkspaceSnapshot = null;
-        this.tabBoilerplateHashes.set(driverTabKey, deduped.nextHashes);
+        this.tabBoilerplateHashes.set(prompt.driverTabKey, prompt.nextHashes);
+        promptState.driverKey = prompt.driverTabKey;
 
         promptState.turnId = submitted.data.turnId;
         session.turnCount += 1;
@@ -962,6 +1040,9 @@ export class ResidentAcpAgent {
         turnCount: 0,
         lastDriverTabKey: null,
         lastWorkspaceSnapshot: null,
+        history: [],
+        turnSeq: 0,
+        seenByDriver: new Map(),
       };
       this.sessions.set(sessionId, session);
 

@@ -554,3 +554,17 @@ test('a failed send keeps its page diagnostic in the ledger and out of the repor
   assert.match(entry.diagnostic, /side-nav/);
   assert.deepEqual(sent.find((item) => item.type === 'turn_error').payload, { turnId, error: 'Layout not recognised' });
 });
+
+test('thread steering rejects idle, queued and cancelled targets and preserves long child IDs', async (t) => {
+  const { bus, rawRequest } = await startBusServer(t);
+  const prefix = 'thread:delegated-task:' + 'a'.repeat(128);
+  const chatKey = prefix + '1';
+  const steer = (threadId) => rawRequest('POST', '/v1/resident/steer-thread', { body: { threadId, text: 'include test results' } });
+  assert.equal((await steer(chatKey)).status, 409);
+  bus.submitPrompt({ chatKey, text: 'review' });
+  assert.equal((await steer(prefix + '2')).status, 409);
+  assert.equal((await steer(null)).status, 409);
+  assert.equal((await steer(chatKey)).json.steer.seq, 1);
+  bus.cancelTurn();
+  assert.equal((await steer(chatKey)).status, 409);
+});

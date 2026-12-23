@@ -175,6 +175,7 @@ export class ResidentBus {
     this.chats = new Map(Object.entries(readJsonSafe(this.chatsPath) || {}));
     this.driver = null;
     this.standby = null;
+    this.usage = null;
     this.activeTurn = null;
     // Drivers remember the last sequence they saw, so numbering must keep rising across restarts.
     this.cmdSeq = this.now();
@@ -303,11 +304,16 @@ export class ResidentBus {
     }
   }
 
-  // Each T3 thread keeps its own Gemini conversation.
+  // Each T3 thread keeps its own Gemini conversation in each Google account.
+  _chatId(chatKey) {
+    return `${this.driver?.driverId || ''}|${chatKey}`;
+  }
+
   _rememberChat(turn, chatUrl) {
-    if (!turn.chatKey || !CHAT_URL_RE.test(String(chatUrl || '')) || this.chats.get(turn.chatKey) === chatUrl) return;
-    this.chats.delete(turn.chatKey);
-    this.chats.set(turn.chatKey, chatUrl);
+    const id = this._chatId(turn.chatKey);
+    if (!turn.chatKey || !CHAT_URL_RE.test(String(chatUrl || '')) || this.chats.get(id) === chatUrl) return;
+    this.chats.delete(id);
+    this.chats.set(id, chatUrl);
     while (this.chats.size > MAX_CHATS) this.chats.delete(this.chats.keys().next().value);
     writeJsonAtomic(this.chatsPath, Object.fromEntries(this.chats));
   }
@@ -374,6 +380,7 @@ export class ResidentBus {
       driverOnline: this.isDriverOnline(),
       driver: this.driver,
       standby: this.standby,
+      usage: this.usage,
       defaults: {
         maxStitches: this.defaultMaxStitches,
         maxHeals: this.defaultMaxHeals,
@@ -455,7 +462,7 @@ export class ResidentBus {
     const turn = {
       id: randomUUID().slice(0, 8),
       sessionId: cleanSessionId,
-      chatKey: chatKey ? String(chatKey).trim().slice(0, 128) : null,
+      chatKey: chatKey ? String(chatKey).trim().slice(0, 1024) : null,
       nonce,
       prompt: clean,
       status: 'running',
@@ -489,7 +496,7 @@ export class ResidentBus {
       text: clean,
       promptWithContract: formatResidentPromptContract(clean, turn.nonce),
       stitch: false,
-      ...(turn.chatKey ? { chat: { url: this.chats.get(turn.chatKey) || null } } : {}),
+      ...(turn.chatKey ? { chat: { key: turn.chatKey } } : {}),
     });
     return {
       status: 200,
@@ -610,6 +617,11 @@ export class ResidentBus {
       lastSeenAt: this.now(),
     };
     if (auto === true) this.standby = null;
+    if (this.usage && this.usage.driverId !== id) this.usage = null;
+    if (auto === true && id) {
+      // Chats saved before accounts were told apart belong to the first dedicated browser that connects.
+      this.chats = new Map([...this.chats].map(([key, value]) => [key.includes('|') ? key : `${id}|${key}`, value]));
+    }
     if (!sameDriver) this._wakeDriverWaiters();
     this._syncDisk();
     this._broadcast('driver_status', { driverOnline: true, driver: this.driver });
@@ -634,6 +646,19 @@ export class ResidentBus {
   reportStandby({ reason = '' } = {}) {
     const clean = String(reason || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     this.standby = clean ? { reason: clean, at: this.now() } : null;
+    return { status: 200, body: { ok: true } };
+  }
+
+  // `usage: null` means the page could not be read.
+  reportUsage({ driverId = null, usage = null } = {}) {
+    const conflict = this._driverConflict(driverId);
+    if (conflict) return { status: 409, body: { ok: false, ...conflict } };
+    const limit = (value) => (Number.isFinite(value?.percent)
+      ? { percent: clampInt(value.percent, 0, 0, 100), resetsAt: Number.isFinite(value.resetsAt) ? value.resetsAt : null }
+      : null);
+    const current = limit(usage?.current);
+    const weekly = limit(usage?.weekly);
+    this.usage = { driverId: cleanDriverId(driverId), at: this.now(), limits: current && weekly ? { current, weekly } : null };
     return { status: 200, body: { ok: true } };
   }
 
@@ -673,7 +698,9 @@ export class ResidentBus {
       if (this.driver) this.driver.lastSeenAt = this.now();
       for (const cmd of ready) this.undelivered.delete(cmd.seq);
     }
-    return { status: 200, body: { ok: true, cmdSeq: this.cmdSeq, commands: ready } };
+    // Looked up on delivery, because the account can change after a prompt was accepted.
+    const commands = ready.map((cmd) => (cmd.chat ? { ...cmd, chat: { url: this.chats.get(this._chatId(cmd.chat.key)) || null } } : cmd));
+    return { status: 200, body: { ok: true, cmdSeq: this.cmdSeq, commands } };
   }
 
   handleDriverEvent(body = {}) {
@@ -1016,6 +1043,13 @@ export function createResidentRouteHandler(bus, { maxBodyBytes = MAX_RESIDENT_BO
     let result;
     if (pathname === '/v1/resident/prompt') {
       result = bus.submitPrompt(body);
+    } else if (pathname === '/v1/resident/steer-thread') {
+      const turn = bus.activeTurn;
+      if (!turn || turn.cancelled || !body.threadId || turn.chatKey !== body.threadId) {
+        result = { status: 409, body: { ok: false, code: 'thread_not_active' } };
+      } else {
+        result = bus.submitSteer({ text: body.text });
+      }
     } else if (pathname === '/v1/resident/steer') {
       result = bus.submitSteer(body);
     } else if (pathname === '/v1/resident/cancel') {
@@ -1028,6 +1062,8 @@ export function createResidentRouteHandler(bus, { maxBodyBytes = MAX_RESIDENT_BO
       result = bus.releaseDriver(body);
     } else if (pathname === '/v1/resident/driver/standby') {
       result = bus.reportStandby(body);
+    } else if (pathname === '/v1/resident/driver/usage') {
+      result = bus.reportUsage(body);
     } else if (pathname === '/v1/resident/driver/event') {
       result = bus.handleDriverEvent(body);
     } else {
