@@ -8,7 +8,6 @@ import { compactInstructions, extractExtensionHints, webSessionInstructions, dec
 import { parseMaxResultBytes, shapeResultForLimit } from './result-spool.mjs';
 import { isValidWatchId, resolveClaiveStateDir, resolvePushHostId, resolvePushWatchDir } from '../pi-dev/push-watch.mjs';
 import { PushHub } from './push-hub.mjs';
-import { ResidentBus, createResidentRouteHandler } from './resident-bus.mjs';
 import { GEMINI_TURN_LOG_MAX_BYTES, parseGeminiTurnEvents, storeGeminiTurnEvents } from './gemini-turn-log.mjs';
 import {
   GEMINI_TEMP_TURN_LOG_MAX_REQUEST_BYTES,
@@ -68,17 +67,6 @@ const pushHub = new PushHub({
   claiveStateDir,
 });
 pushHub.start();
-const residentEnabled = process.env.WEBSESSION_RESIDENT_ENABLED === '1';
-const residentBus = residentEnabled
-  ? new ResidentBus({
-    stateDir: process.env.WEBSESSION_RESIDENT_STATE_DIR || join(stateDir, 'resident'),
-    maxStitches: process.env.WEBSESSION_RESIDENT_MAX_STITCHES,
-    maxHeals: process.env.WEBSESSION_RESIDENT_MAX_HEALS,
-    stitchCallThreshold: process.env.WEBSESSION_RESIDENT_STITCH_CALL_THRESHOLD,
-  })
-  : null;
-residentBus?.start();
-const handleResidentRequest = residentBus ? createResidentRouteHandler(residentBus) : null;
 
 let evidenceModeVerified = false;
 
@@ -1314,24 +1302,6 @@ const server = createServer((req, res) => {
     handleTempGeminiTurnLog(req, res).catch(error => sendFailure(res, error));
     return;
   }
-  if (url.pathname.startsWith('/v1/resident/')) {
-    if (!handleResidentRequest) {
-      const payload = JSON.stringify({
-        ok: false,
-        code: 'resident_disabled',
-        hint: 'Set WEBSESSION_RESIDENT_ENABLED=1 in .env and redeploy to enable Resident Mode.',
-      });
-      res.writeHead(404, {
-        'content-type': 'application/json; charset=utf-8',
-        'content-length': String(Buffer.byteLength(payload)),
-        'cache-control': 'no-store',
-      });
-      res.end(payload);
-      return;
-    }
-    handleResidentRequest(req, res, url).catch(error => sendFailure(res, error));
-    return;
-  }
   if (tempMetaLog.enabled && url.pathname !== '/health/ready') {
     const startedAt = performance.now();
     const reqMeta = extractRequestMeta(req);
@@ -1563,7 +1533,6 @@ server.listen(port, host, () => {
 });
 
 function shutdown() {
-  residentBus?.close();
   pushHub.close();
   server.close(async () => {
     await tempMetaLog.flush().catch(() => {});

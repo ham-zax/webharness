@@ -140,3 +140,14 @@ The destination must be a clean existing Git repository. Staging preserves its `
 ## Dependency upgrades
 
 Treat 1MCP, Pi coding primitives, MCP SDK/Zod, and tmux behavior as qualified pins. Upgrade intentionally and rerun the relevant provider, lifecycle, OAuth, and product-path acceptance.
+
+## Optional connector tool hook
+
+Set `BRIDGE_TOOL_HOOK` in the wake proxy's service environment to the absolute path of a trusted local ES module. Restart the bridge when idle to load it. Leave the variable unset for the default behavior. The module runs with the bridge user's permissions and can see tool arguments and responses. Never take the module path from a connector request.
+
+The default export is a synchronous function receiving `{ matchedRule, bodyText }` for a bounded, permitted MCP `tools/call` request processed by connector policy. Return null to ignore the call, or an object with these callbacks.
+
+- `rewrite(body, isSse)` can return null to keep the response or `{ text, kind, delivered }` to replace the complete JSON or SSE payload. Use a short non-sensitive telemetry label for `kind`. The proxy invokes `delivered()` only after the rewritten response finishes successfully.
+- `finish({ ok, error })` reports transport completion or failure. Make it idempotent because a stream error may be followed by a close event.
+
+Oversized requests, large replies and slow streams can bypass rewriting. A missing hook or a synchronous exception leaves the normal proxy path available. Keep callbacks short and do not rely on the hook for authorization.

@@ -15,7 +15,6 @@ test-fast:
       files=( \
         lib/bridge/test/connector-policy.test.mjs \
         lib/bridge/test/wake-proxy.test.mjs \
-        lib/bridge/test/resident-hook.test.mjs \
         lib/bridge/test/http-diagnostics.test.mjs \
         lib/bridge/test/telemetry.test.mjs \
         lib/test/local-route-policy.test.mjs \
@@ -37,9 +36,7 @@ test-fast:
           providers/websession-adapter/test/gemini-turn-log.test.mjs \
           providers/websession-adapter/test/gemini-turn-temp-log.test.mjs \
           providers/websession-adapter/test/push-hub.test.mjs \
-          providers/websession-adapter/test/resident-bus.test.mjs \
-          providers/websession-adapter/test/resident-acp.test.mjs \
-          providers/websession-adapter/test/resident-browser.test.mjs \
+          providers/websession-adapter/test/route-isolation.test.mjs \
           lib/bridge/test/temp-meta-log.test.mjs \
         ); \
       fi; \
