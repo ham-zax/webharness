@@ -77,7 +77,7 @@ The sign-in and the extension stay in the profile, so steps 3 to 5 are needed on
 
 Every message is sent on **Neon High**. The extension checks the model first and switches back if Gemini changed it. If Neon High cannot be selected, nothing is sent and the task fails with the reason.
 
-If Gemini changes the model while it is answering, the reply ends with a note. This check relies on the name shown on the page. It cannot see a change that Gemini does not show.
+At peak times Gemini can answer on a lower model, which nothing on this side can prevent. The reply then ends with a note, and Neon High is selected again before the next message. This check relies on the name shown on the page. It cannot see a change that Gemini does not show.
 
 The model is set by `RESIDENT_MODEL` in `gemini-autopilot/extension/src/shared/resident.js`.
 

@@ -280,7 +280,8 @@ export class ResidentBus {
         stitches: turn.stitches,
         stitchCallThreshold: turn.stitchCallThreshold,
         cancelled: turn.cancelled,
-        steers: turn.steers,
+        // The tool hook adds these to tool results, so leave out what Gemini already got as a message.
+        steers: turn.steers.filter((s) => s.seq > turn.composerHandledSteerSeq),
       } : null,
     });
   }
@@ -339,9 +340,10 @@ export class ResidentBus {
   }
 
   _resumeSeq() {
-    const waiting = this.activeTurn && !this.activeTurn.cancelled
-      ? this.commands.find((c) => c.turnId === this.activeTurn.id && this.undelivered.has(c.seq))
-      : null;
+    const turn = this.activeTurn;
+    // A stopped turn still needs its stop command, but never its prompt.
+    const waiting = turn && this.commands.find((c) => c.turnId === turn.id && this.undelivered.has(c.seq)
+      && (!turn.cancelled || c.action === 'cancel'));
     return waiting ? waiting.seq - 1 : this.cmdSeq;
   }
 
@@ -540,13 +542,17 @@ export class ResidentBus {
     if (this.isDriverOnline()) {
       this._enqueueCommand({ action: 'cancel', turnId: turn.id });
     } else {
-      // No browser is left to confirm the stop.
-      this._appendLedger({ type: 'turn_cancelled', turnId: turn.id, textChars: turn.text.length });
-      this._broadcast('turn_cancelled', { turnId: turn.id, textChars: turn.text.length });
-      this.activeTurn = null;
-      this._syncDisk();
+      this._endCancelled(turn);
     }
     return { status: 200, body: { ok: true, cancelled: true, turnId: turn.id } };
+  }
+
+  // Used when no browser is left to confirm the stop.
+  _endCancelled(turn) {
+    this._appendLedger({ type: 'turn_cancelled', turnId: turn.id, textChars: turn.text.length });
+    this._broadcast('turn_cancelled', { turnId: turn.id, textChars: turn.text.length });
+    this.activeTurn = null;
+    this._syncDisk();
   }
 
   handleToolEvent(body = {}) {
@@ -620,6 +626,7 @@ export class ResidentBus {
       this._wakeDriverWaiters();
       this._syncDisk();
       this._broadcast('driver_status', { driverOnline: false, driver: null });
+      if (this.activeTurn?.cancelled) this._endCancelled(this.activeTurn);
     }
     return { status: 200, body: { ok: true, released: matches } };
   }
@@ -763,6 +770,8 @@ export class ResidentBus {
         turn.totalHeals += 1;
         turn.status = 'healing';
         turn.segmentStreamed = false;
+        // Both retry prompts below repeat every steer.
+        turn.composerHandledSteerSeq = turn.steers.length;
         const tier = turn.heals === 1 ? 'in_tab' : 'phoenix_new_tab';
         const detail = String(body.detail || 'abort_reply');
         this._appendLedger({ type: 'phoenix_heal', turnId: turn.id, heal: turn.heals, tier, detail });

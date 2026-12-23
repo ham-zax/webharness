@@ -100,9 +100,10 @@ test('Chrome opens the dedicated profile with no debugging interface', () => {
   assert.equal(args.some((arg) => /remote-debugging|enable-automation|headless/.test(arg)), false);
 });
 
-function acpWith({ health, ensureDriver, driverLostMs, onPrompt = () => Response.json({ ok: true, turnId: 't1', driverOnline: health().driverOnline }) }) {
+function acpWith({ health, hellos = [], dropFirstStream = false, ensureDriver, driverLostMs, onPrompt = () => Response.json({ ok: true, turnId: 't1', driverOnline: health().driverOnline }) }) {
   const sent = [];
   const posts = [];
+  let streams = 0;
   let finished;
   const done = new Promise((resolve) => { finished = resolve; });
   const agent = new ResidentAcpAgent({
@@ -116,9 +117,13 @@ function acpWith({ health, ensureDriver, driverLostMs, onPrompt = () => Response
     fetchImpl: async (url, init = {}) => {
       const route = new URL(url).pathname;
       if (route.endsWith('/events')) {
+        streams += 1;
+        const drop = dropFirstStream && streams === 1;
+        const hello = hellos[streams - 1] || health();
         const body = new ReadableStream({
           start(controller) {
-            controller.enqueue(new TextEncoder().encode(`event: hello\ndata: ${JSON.stringify(health())}\n\n`));
+            controller.enqueue(new TextEncoder().encode(`event: hello\ndata: ${JSON.stringify(hello)}\n\n`));
+            if (drop) { controller.close(); return; }
             init.signal.addEventListener('abort', () => controller.error(new Error('aborted')));
           },
         });
@@ -219,4 +224,58 @@ test('held memory counts RAM and swap but not file cache', (t) => {
   fs.writeFileSync(path.join(dir, 'memory.swap.current'), `${200 * mb}\n`);
   assert.equal(heldMemoryMb(dir), 700);
   assert.equal(heldMemoryMb(path.join(dir, 'missing')), null);
+});
+
+test('ACP restarts a browser that closed while the task was queued', async () => {
+  let online = true;
+  let starts = 0;
+  const fx = acpWith({
+    health: () => ({ driverOnline: online, activeTurn: { id: 't1' } }),
+    ensureDriver: async () => { starts += 1; return 'started again'; },
+    onPrompt: (attempt) => {
+      if (attempt > 1) return Response.json({ ok: true, turnId: 't1', driverOnline: online });
+      online = false;
+      return Response.json({ ok: false, code: 'turn_busy' }, { status: 409 });
+    },
+  });
+  assert.match((await fx.run()).error.message, /started again/);
+  assert.equal(starts, 1);
+  assert.deepEqual(fx.posts.at(-1), { route: '/v1/resident/cancel', body: { turnId: 't1', sessionId: fx.posts[0].body.sessionId } });
+});
+
+test('ACP ends a turn that finished while its event stream was down', async () => {
+  const live = { driverOnline: true, activeTurn: { id: 't1' } };
+  const fx = acpWith({
+    health: () => live,
+    hellos: [live, { driverOnline: true, activeTurn: null }],
+    dropFirstStream: true,
+  });
+  assert.match((await fx.run()).error.message, /last reply may be missing/);
+});
+
+test('a stop command survives a browser reconnect, and a closed browser ends a stopping turn', async (t) => {
+  const bus = makeBus(t);
+  const { cmdSeq } = bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true }).body;
+  const { turnId } = bus.submitPrompt({ text: 'long job' }).body;
+  const seen = (await next(bus, VIRTUAL, cmdSeq)).body.commands.at(-1).seq;
+  bus.cancelTurn({ turnId });
+  const again = bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true }).body;
+  assert.equal(again.cmdSeq >= seen, true);
+  assert.deepEqual((await next(bus, VIRTUAL, again.cmdSeq)).body.commands.map((c) => c.action), ['cancel']);
+  bus.releaseDriver({ driverId: VIRTUAL });
+  assert.equal(bus.health().activeTurn, null);
+});
+
+test('a retry repeats the steers once, and neither the hook nor the end of the turn sends them again', (t) => {
+  const bus = makeBus(t);
+  bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true });
+  const { turnId } = bus.submitPrompt({ text: 'job' }).body;
+  const hookSteers = () => JSON.parse(fs.readFileSync(bus.steerPath, 'utf8')).activeTurn.steers.length;
+  bus.submitSteer({ text: 'use tabs' });
+  assert.equal(hookSteers(), 1);
+  bus.handleDriverEvent({ type: 'aborted', turnId, driverId: VIRTUAL });
+  assert.match(bus.commands.at(-1).text, /use tabs/);
+  assert.equal(hookSteers(), 0);
+  bus.handleDriverEvent({ type: 'settled', turnId, text: 'ok', driverId: VIRTUAL });
+  assert.equal(bus.health().activeTurn, null);
 });

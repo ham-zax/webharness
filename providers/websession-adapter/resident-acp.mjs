@@ -623,6 +623,8 @@ export class ResidentAcpAgent {
 
     // A closed browser sends nothing, so a turn it was running would otherwise never end.
     const watchDriver = () => {
+      if (promptState.watching) return;
+      promptState.watching = true;
       let offlineSince = null;
       const timer = setInterval(async () => {
         if (promptState.settled) return clearInterval(timer);
@@ -653,6 +655,7 @@ export class ResidentAcpAgent {
       if (event === 'driver_status') {
         if (data?.driver?.label) promptState.driverLabel = String(data.driver.label);
         if (data?.driverOnline) {
+          watchDriver();
           updateStatusCard(`${promptState.driverLabel} · Connected (tab ${data.driver?.tabId ?? '?'})`);
         }
         return;
@@ -756,18 +759,23 @@ export class ResidentAcpAgent {
       }
     };
 
+    const startBrowser = async () => {
+      const problem = await this.ensureDriver(
+        { ...browserSettings(), url: this.baseUrl },
+        { onStart: () => updateStatusCard('Gemini Web · Starting the background browser') },
+      );
+      return problem === NOT_SET_UP ? null : problem;
+    };
+
     (async () => {
       try {
         const { hello: firstHello, pump } = await this._openSseStream(promptState.sseAbort, dispatchBusEvent);
         pump.catch(() => {});
         let hello = firstHello;
         if (!hello?.driverOnline && this.ensureDriver) {
-          const problem = await this.ensureDriver(
-            { ...browserSettings(), url: this.baseUrl },
-            { onStart: () => updateStatusCard('Gemini Web · Starting the background browser') },
-          );
+          const problem = await startBrowser();
           if (promptState.cancelled || promptState.settled) return;
-          if (problem && problem !== NOT_SET_UP) {
+          if (problem) {
             finishErr(-32002, problem);
             return;
           }
@@ -805,7 +813,7 @@ export class ResidentAcpAgent {
             chatKey,
             rejectIfBusy: true,
           },
-          signal: promptState.sseAbort.signal,
+          // Not aborted on cancel: the bus may already have accepted it, and the turn ID is needed to stop it.
         });
         let submitted = await submit();
         while (submitted.status === 409 && submitted.data?.code === 'turn_busy') {
@@ -852,6 +860,20 @@ export class ResidentAcpAgent {
           if (promptState.settled) return;
         }
 
+        // The browser may have closed while this task was queued. The prompt waits in the bus for the next one.
+        if (!submitted.data.driverOnline && this.ensureDriver) {
+          const problem = await startBrowser();
+          if (promptState.cancelled || promptState.settled) return;
+          if (problem) {
+            this.apiJson('/v1/resident/cancel', {
+              method: 'POST',
+              body: { turnId: promptState.turnId, sessionId: session.id },
+            }).catch(() => {});
+            finishErr(-32002, problem);
+            return;
+          }
+        }
+
         // Watch SSE lifecycle; if SSE drops transiently while our turn is still live, reconnect up to 3 times.
         let activePump = pump;
         for (let attempt = 0; attempt <= 3; attempt += 1) {
@@ -873,7 +895,15 @@ export class ResidentAcpAgent {
           }
           await new Promise((r) => setTimeout(r, 400));
           if (promptState.settled || promptState.cancelled) return;
-          ({ pump: activePump } = await this._openSseStream(promptState.sseAbort, dispatchBusEvent));
+          const reopened = await this._openSseStream(promptState.sseAbort, dispatchBusEvent);
+          activePump = reopened.pump;
+          if (promptState.settled || promptState.cancelled) return;
+          // The turn can end while the stream is down, and that event is never repeated.
+          if (reopened.hello?.activeTurn?.id !== promptState.turnId) {
+            activePump.catch(() => {});
+            finishErr(-32603, 'The connection to Gemini dropped just as this turn ended, so its last reply may be missing. Check the files before retrying.');
+            return;
+          }
         }
       } catch (err) {
         if (promptState.settled || promptState.cancelled) return;

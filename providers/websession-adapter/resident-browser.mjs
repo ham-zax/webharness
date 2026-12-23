@@ -286,7 +286,8 @@ async function supervise(settings, mode) {
         fs.writeFileSync(settings.readyFile, `${JSON.stringify({ connectedAt: new Date().toISOString() })}\n`, { mode: 0o600 });
       }
       const idle = isIdle(health);
-      const heldMb = isFree(health) ? heldMemoryMb(cgroupDir) : null;
+      // Without an answer from the adapter, a task may still be running. Only the longer idle limit applies.
+      const heldMb = isFree(health) && health ? heldMemoryMb(cgroupDir) : null;
       if (mode === 'background' && (idle || heldMb > settings.maxMb)) {
         // Released first, so a task arriving now starts a new browser instead of using the closing one.
         await releaseDriver(settings);
