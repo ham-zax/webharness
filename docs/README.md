@@ -12,6 +12,7 @@ Use the guide that matches what you are doing:
 | Check the qualified host/runtime assumptions | [Reference Environment](reference-environment.md) |
 | Understand profiles, generated state, and rendering | [Configuration](configuration.md) |
 | Start, stop, inspect, restart, or move a deployment | [Operations](operations.md) |
+| Run Gemini Web as a T3 Code agent, including setup on another machine | [Gemini Web agent](gemini-web-agent.md) |
 | Understand the outer Dev/Local split and Local Terminal, Host, and Browser ownership | [Architecture](architecture.md) |
 | Understand the model-facing compatibility contract | [MCP Compatibility](compatibility.md) |
 | Connect an HTTP sandbox using Python pairing or batched calls | [WebSession clients](websession-clients.md) |

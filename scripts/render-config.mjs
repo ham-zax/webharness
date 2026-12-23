@@ -307,7 +307,7 @@ export async function renderConfig(options) {
   const deployment = {
     ...(await readEnvFile(envFile, { optional: true })),
     ...Object.fromEntries(
-      ['MCP_WORKSPACE_ROOT', 'MCP_PUBLIC_URL', 'MCP_TUNNEL_NAME', 'MCP_DEV_MAX_OUTPUT_BYTES', 'MCP_DEV_READ_DEFAULT_LINES', 'MCP_DEV_IMPORT_MAX_BYTES', 'MCP_DEV_MAX_SPOOL_BYTES', 'MCP_DEV_SPOOL_TTL_SECONDS', 'MCP_DEV_SPOOL_MAX_TOTAL_BYTES', 'MCP_ONE_MCP_PORT', 'MCP_ONE_MCP_LOG_MAX_SIZE_BYTES', 'MCP_ONE_MCP_LOG_MAX_FILES', 'MCP_PERSONAL_DEFAULT_CWD', 'MCP_TERMINAL_FRONTEND', 'MCP_OWNER_CONTEXT_FILE', 'MCP_OWNER_ENV_FILE', 'MCP_SKILL_POLICY_FILE', 'MCP_SKILL_JEV_ENABLED', 'MCP_SKILL_JEV_ENV_FILE', 'MCP_LOCAL_SERVERS_FILE', 'BRIDGE_COLD_START', 'BRIDGE_BACKEND_PORT', 'BRIDGE_WAKE_IDLE_MS', 'BRIDGE_CONNECTOR_POLICY_FILE', 'MCP_LOCAL_INNER_IDLE_MS', 'MCP_DEV_WORKER_IDLE_MS', 'MCP_DEV_PREWARM_WORKER', 'MCP_LIFECYCLE_LEASE_DIR', 'MCP_PUSH_HOST_ID', 'MCP_PUSH_WATCH_DIR'].filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]),
+      ['MCP_WORKSPACE_ROOT', 'MCP_PUBLIC_URL', 'MCP_TUNNEL_NAME', 'MCP_DEV_MAX_OUTPUT_BYTES', 'MCP_DEV_READ_DEFAULT_LINES', 'MCP_DEV_IMPORT_MAX_BYTES', 'MCP_DEV_MAX_SPOOL_BYTES', 'MCP_DEV_SPOOL_TTL_SECONDS', 'MCP_DEV_SPOOL_MAX_TOTAL_BYTES', 'MCP_ONE_MCP_PORT', 'MCP_ONE_MCP_LOG_MAX_SIZE_BYTES', 'MCP_ONE_MCP_LOG_MAX_FILES', 'MCP_PERSONAL_DEFAULT_CWD', 'MCP_TERMINAL_FRONTEND', 'MCP_OWNER_CONTEXT_FILE', 'MCP_OWNER_ENV_FILE', 'MCP_SKILL_POLICY_FILE', 'MCP_SKILL_JEV_ENABLED', 'MCP_SKILL_JEV_ENV_FILE', 'MCP_LOCAL_SERVERS_FILE', 'BRIDGE_COLD_START', 'BRIDGE_BACKEND_PORT', 'BRIDGE_WAKE_IDLE_MS', 'BRIDGE_CONNECTOR_POLICY_FILE', 'MCP_LOCAL_INNER_IDLE_MS', 'MCP_DEV_WORKER_IDLE_MS', 'MCP_DEV_PREWARM_WORKER', 'MCP_LIFECYCLE_LEASE_DIR', 'MCP_PUSH_HOST_ID', 'MCP_PUSH_WATCH_DIR', 'WEBSESSION_RESIDENT_ENABLED'].filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]]),
     ),
   };
   const profileValues = await readEnvFile(path.join(repoRoot, 'config', 'profiles', `${profile}.env`));
@@ -441,6 +441,8 @@ export async function renderConfig(options) {
   if (!path.isAbsolute(lifecycleLeaseDir)) throw new Error('MCP_LIFECYCLE_LEASE_DIR must be an absolute path');
   const coldStart = deployment.BRIDGE_COLD_START ?? '1';
   if (!['0', '1'].includes(coldStart)) throw new Error('BRIDGE_COLD_START must be 0 or 1');
+  const residentEnabled = String(deployment.WEBSESSION_RESIDENT_ENABLED ?? '0');
+  if (!['0', '1'].includes(residentEnabled)) throw new Error('WEBSESSION_RESIDENT_ENABLED must be 0 or 1');
   const integerSetting = (key, fallback, minimum, maximum) => {
     const raw = String(deployment[key] === '' ? fallback : (deployment[key] ?? fallback));
     const value = Number(raw);
@@ -654,6 +656,7 @@ export async function renderConfig(options) {
     `WEBHARNESS_OAUTH_SINGLE_OWNER=${isServer ? '1' : '0'}`,
     `WEBHARNESS_OAUTH_DURABLE_APPROVED_REGISTRATIONS=1`,
     `WEBHARNESS_OAUTH_SERVICE_IDENTITY=${isServer || isPersonal ? '1' : '0'}`,
+    `WEBSESSION_RESIDENT_ENABLED=${isPersonal && residentEnabled === '1' ? '1' : '0'}`,
     '',
   ].join('\n');
 

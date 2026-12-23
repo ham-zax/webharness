@@ -1,0 +1,222 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { ResidentBus } from '../resident-bus.mjs';
+import { ResidentAcpAgent } from '../resident-acp.mjs';
+import { browserSettings, chromeArgs, createIdleClock, heldMemoryMb } from '../resident-browser.mjs';
+
+const DESKTOP = 'desktop-driver-1';
+const VIRTUAL = 'virtual-driver-1';
+
+function makeBus(t, { now = () => 1_700_000_000_000 } = {}) {
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'wh-resident-lease-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  return new ResidentBus({ stateDir, now });
+}
+const next = (bus, driverId, after = 0) => bus.waitForDriverCommands({ after, waitSeconds: 0, driverId });
+
+test('only the registered driver receives commands or changes a turn', async (t) => {
+  const bus = makeBus(t);
+  bus.registerDriver({ tabId: 1, driverId: DESKTOP });
+  assert.equal(bus.registerDriver({ tabId: 2, driverId: VIRTUAL, auto: true }).body.code, 'driver_busy');
+
+  const { turnId } = bus.submitPrompt({ text: 'work' }).body;
+  assert.equal((await next(bus, VIRTUAL)).body.code, 'driver_superseded');
+  assert.equal((await next(bus, null)).body.code, 'driver_superseded');
+  assert.equal(bus.handleDriverEvent({ type: 'settled', turnId, text: 'stolen', driverId: VIRTUAL }).status, 409);
+  assert.equal(bus.registerDriver({ tabId: 3, driverId: VIRTUAL }).body.code, 'turn_active');
+  assert.equal((await next(bus, DESKTOP)).body.commands[0].turnId, turnId);
+  assert.equal(bus.handleDriverEvent({ type: 'settled', turnId, text: 'done', driverId: DESKTOP }).body.action, 'done');
+
+  assert.equal(bus.registerDriver({ tabId: 3, driverId: VIRTUAL }).status, 200);
+  assert.equal((await next(bus, DESKTOP)).body.code, 'driver_superseded');
+});
+
+test('a takeover ends the previous driver long poll without handing it the next prompt', async (t) => {
+  const bus = makeBus(t);
+  const { cmdSeq } = bus.registerDriver({ tabId: 1, driverId: DESKTOP }).body;
+  const poll = bus.waitForDriverCommands({ after: cmdSeq, waitSeconds: 5, driverId: DESKTOP });
+  bus.registerDriver({ tabId: 2, driverId: VIRTUAL });
+  bus.submitPrompt({ text: 'for the new owner' });
+  assert.equal((await poll).body.code, 'driver_superseded');
+  assert.equal((await next(bus, VIRTUAL, cmdSeq)).body.commands.length, 1);
+});
+
+test('a prompt submitted before any browser is up reaches the browser that then registers, exactly once', async (t) => {
+  const bus = makeBus(t);
+  bus.submitPrompt({ text: 'early' });
+  const first = bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true }).body;
+  const got = (await next(bus, VIRTUAL, first.cmdSeq)).body;
+  assert.equal(got.commands[0].text, 'early');
+  const again = bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true }).body;
+  assert.deepEqual((await next(bus, VIRTUAL, again.cmdSeq)).body.commands, []);
+});
+
+test('restarting the bus never makes an older extension miss commands', async (t) => {
+  let clock = 1_700_000_000_000;
+  const old = makeBus(t, { now: () => clock });
+  for (let i = 0; i < 5; i += 1) {
+    const { turnId } = old.submitPrompt({ text: `turn ${i}` }).body;
+    old.handleDriverEvent({ type: 'settled', turnId, text: 'ok' });
+  }
+  const seen = (await next(old, null)).body.cmdSeq;
+  clock += 5_000;
+  const restarted = makeBus(t, { now: () => clock });
+  restarted.submitPrompt({ text: 'after restart' });
+  assert.equal((await next(restarted, null, seen)).body.commands[0].text, 'after restart');
+  assert.equal((await next(restarted, VIRTUAL)).body.code, 'driver_unregistered');
+});
+
+test('releasing a closed browser takes it offline at once, and cancel then ends the turn', (t) => {
+  const bus = makeBus(t);
+  bus.registerDriver({ tabId: 1, driverId: DESKTOP });
+  assert.equal(bus.releaseDriver({ auto: true }).body.released, false);
+  assert.equal(bus.isDriverOnline(), true);
+  bus.releaseDriver({ driverId: DESKTOP });
+  assert.equal(bus.isDriverOnline(), false);
+  const { turnId } = bus.submitPrompt({ text: 'nobody home' }).body;
+  assert.equal(bus.cancelTurn({ turnId }).body.cancelled, true);
+  assert.equal(bus.health().activeTurn, null);
+});
+
+test('the idle clock restarts after every turn', () => {
+  let clock = 0;
+  const idle = createIdleClock(100, () => clock);
+  clock = 99;
+  assert.equal(idle({ activeTurn: null }), false);
+  assert.equal(idle({ activeTurn: { id: 't' } }), false);
+  clock = 198;
+  assert.equal(idle({ activeTurn: null }), false);
+  clock = 199;
+  assert.equal(idle(null), true);
+});
+
+test('Chrome opens the dedicated profile with no debugging interface', () => {
+  const settings = browserSettings({ WH_RESIDENT_BROWSER_DIR: '/tmp/x' });
+  const args = chromeArgs(settings);
+  assert.ok(args.includes('--user-data-dir=/tmp/x/gemini-resident'));
+  assert.equal(args.some((arg) => /remote-debugging|enable-automation|headless/.test(arg)), false);
+});
+
+function acpWith({ health, ensureDriver, driverLostMs, onPrompt = () => Response.json({ ok: true, turnId: 't1', driverOnline: health().driverOnline }) }) {
+  const sent = [];
+  const posts = [];
+  let finished;
+  const done = new Promise((resolve) => { finished = resolve; });
+  const agent = new ResidentAcpAgent({
+    baseUrl: 'http://bus.test',
+    ensureDriver,
+    driverCheckMs: 5,
+    queueRetryMs: 5,
+    driverLostMs,
+    captureSnapshot: async () => null,
+    output: { write: (line) => { const msg = JSON.parse(line); sent.push(msg); if (msg.id === 9) finished(msg); } },
+    fetchImpl: async (url, init = {}) => {
+      const route = new URL(url).pathname;
+      if (route.endsWith('/events')) {
+        const body = new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode(`event: hello\ndata: ${JSON.stringify(health())}\n\n`));
+            init.signal.addEventListener('abort', () => controller.error(new Error('aborted')));
+          },
+        });
+        return new Response(body);
+      }
+      if (route.endsWith('/health')) return Response.json(health());
+      posts.push({ route, body: JSON.parse(init.body) });
+      return onPrompt(posts.length);
+    },
+  });
+  const run = async () => {
+    await agent.handleMessage({ id: 1, method: 'session/new', params: { cwd: os.tmpdir() } });
+    const { sessionId } = sent[0].result;
+    await agent.handleMessage({ id: 9, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: 'hi' }] } });
+    return done;
+  };
+  return { run, posts };
+}
+
+test('ACP starts the browser before submitting, and reports why when it cannot', async () => {
+  const fx = acpWith({
+    health: () => ({ driverOnline: false }),
+    ensureDriver: async (settings) => `Google sign-in is needed for ${settings.url}`,
+  });
+  const reply = await fx.run();
+  assert.match(reply.error.message, /sign-in is needed for http:\/\/bus\.test/);
+  assert.equal(fx.posts.length, 0);
+});
+
+test('ACP ends a turn with an error when its browser disappears', async () => {
+  let checks = 0;
+  const fx = acpWith({
+    driverLostMs: 10,
+    health: () => {
+      checks += 1;
+      return { driverOnline: checks <= 2, activeTurn: { id: 't1' } };
+    },
+  });
+  const reply = await fx.run();
+  assert.match(reply.error.message, /disconnected during this turn/);
+  assert.deepEqual(fx.posts.map((p) => p.route), ['/v1/resident/prompt', '/v1/resident/cancel']);
+});
+
+test('ACP submits a queued task as soon as the running one ends', async () => {
+  const fx = acpWith({
+    health: () => ({ driverOnline: true }),
+    onPrompt: (attempt) => (attempt < 3
+      ? Response.json({ ok: false, code: 'turn_busy' }, { status: 409 })
+      : Response.json({ ok: false, code: 'accepted_probe' }, { status: 400 })),
+  });
+  assert.match((await fx.run()).error.message, /accepted_probe/);
+  assert.equal(fx.posts.length, 3);
+  assert.ok(fx.posts[0].body.chatKey);
+});
+
+test('each thread keeps its own chat, also after a bus restart', async (t) => {
+  const bus = makeBus(t);
+  const { cmdSeq } = bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true }).body;
+  const chatUrl = 'https://gemini.google.com/app/abc123';
+  const turn = async (target, chatKey, after) => {
+    const { turnId } = target.submitPrompt({ text: 'x', chatKey }).body;
+    const { commands } = (await next(target, VIRTUAL, after)).body;
+    target.handleDriverEvent({ type: 'settled', turnId, text: 'ok', driverId: VIRTUAL, ...(chatKey === 'A' ? { chatUrl } : {}) });
+    return commands.at(-1).chat;
+  };
+  assert.deepEqual(await turn(bus, 'A', cmdSeq), { url: null });
+  assert.deepEqual(await turn(bus, 'B', cmdSeq), { url: null });
+  const restarted = new ResidentBus({ stateDir: bus.stateDir, now: () => 1_700_000_100_000 });
+  restarted.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true });
+  assert.deepEqual(await turn(restarted, 'A', 0), { url: chatUrl });
+});
+
+test('running out of automatic continuations is stated in the reply', (t) => {
+  const bus = makeBus(t);
+  const { turnId } = bus.submitPrompt({ text: 'x', maxStitches: 0 }).body;
+  const { activeTurn } = bus;
+  bus.handleDriverEvent({ type: 'settled', turnId, text: 'Part 1.', signalText: 'Part 1.\n[[CONTINUE]]' });
+  assert.match(activeTurn.text, /^Part 1\.\n\n\[Stopped after 0 automatic continuations/);
+});
+
+test('Gemini errors in a row end the turn, but errors between working tool calls do not', (t) => {
+  const bus = makeBus(t);
+  const { turnId } = bus.submitPrompt({ text: 'long task' }).body;
+  const abort = () => bus.handleDriverEvent({ type: 'aborted', turnId, detail: 'I encountered an error doing what you asked.' }).body.action;
+  for (let i = 0; i < 6; i += 1) {
+    assert.equal(abort(), 'in_tab');
+    bus.handleToolEvent({ type: 'tool_done', turnId, callId: `c${i}`, tool: 'dev_read' });
+  }
+  assert.deepEqual([abort(), abort(), abort()], ['in_tab', 'phoenix_new_tab', 'failed']);
+  assert.equal(bus.health().activeTurn, null);
+});
+
+test('held memory counts RAM and swap but not file cache', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'wh-resident-cgroup-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const mb = 1024 * 1024;
+  fs.writeFileSync(path.join(dir, 'memory.stat'), `anon ${500 * mb}\nfile ${900 * mb}\ninactive_anon 5\n`);
+  fs.writeFileSync(path.join(dir, 'memory.swap.current'), `${200 * mb}\n`);
+  assert.equal(heldMemoryMb(dir), 700);
+  assert.equal(heldMemoryMb(path.join(dir, 'missing')), null);
+});
