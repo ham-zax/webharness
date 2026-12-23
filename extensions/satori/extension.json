@@ -18,8 +18,12 @@
   },
   "connector_hints": {
     "tool_descriptions": {
-      "dev_search": "[For unfamiliar behavior, ownership, or callers in a repo, prefer local_fallback_dispatch(server=\"satori\", tool=\"search_codebase\", arguments={path:\"/abs/repo\", query:\"...\", alt_terms:[...]}); keep dev_search for exact literals.]",
-      "local_fallback_dispatch": "[Code intelligence: server=\"satori\" -> search_codebase(path,query,alt_terms?), read_file(path,open_symbol?), call_graph, file_outline, find_references, detect_changes, list_codebases.]"
+      "dev_search": "[For repo navigation and quoted literals, start with local_fallback_dispatch(server=\"satori\", tool=\"search_codebase\", arguments={path:\"/absolute/repo\",query:\"...\",format:\"text\"}).]",
+      "local_fallback_dispatch": "[Satori: search_codebase(path,query,format=\"text\") first. Check excerpts, then read_file with codebaseRoot and relative targets[]. Use call_graph for callers and tool_schema for exact inputs.]"
+    },
+    "exploration_nudge": {
+      "server": "satori",
+      "tip": "[For repository exploration use satori/search_codebase with absolute repo path and format=\"text\". Batch missing ranges via satori/read_file.]"
     }
   }
 }
