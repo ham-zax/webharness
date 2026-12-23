@@ -647,14 +647,14 @@ export async function renderConfig(options) {
     ...(connectorPolicyFile ? [`BRIDGE_CONNECTOR_POLICY_FILE=${shellSingleQuote(connectorPolicyFile)}`] : []),
     `MCP_BRIDGE_ROOT=${shellSingleQuote(repoRoot)}`,
     `BRIDGE_STATE_DIR=${shellSingleQuote(stateDir)}`,
-    // Single-owner server deployments approve one full-access decision and keep
-    // connector registrations durable. Other profiles keep the per-tag consent
-    // form and the default registration lifetime. Both server and personal
+    // Single-owner server deployments approve one full-access decision.
+    // Approved registrations are durable across profiles. Both server and personal
     // deployments can run websession-adapter, so they enable the loopback-only
     // service identity endpoint; restricted and trusted-dev keep it off. Emit
     // explicit zeroes so a profile switch clears inherited parent-shell flags.
     `WEBHARNESS_OAUTH_SINGLE_OWNER=${isServer ? '1' : '0'}`,
     `WEBHARNESS_OAUTH_DURABLE_APPROVED_REGISTRATIONS=1`,
+    `WEBHARNESS_OAUTH_LEGACY_APPROVAL=${deployment.WEBHARNESS_OAUTH_LEGACY_APPROVAL === '1' ? '1' : '0'}`,
     `WEBHARNESS_OAUTH_SERVICE_IDENTITY=${isServer || isPersonal ? '1' : '0'}`,
     `WEBSESSION_RESIDENT_ENABLED=${isPersonal && residentEnabled === '1' ? '1' : '0'}`,
     '',

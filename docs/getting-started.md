@@ -8,7 +8,7 @@ Before installing anything, read [Reference Environment](reference-environment.m
 
 WebHarness supports two independent operating modes:
 
-- **Local mode (offline stdio):** No domain, Cloudflare tunnel, internet access, 1MCP bridge, or password. Ideal for local coding agents (Claude Code, Codex, OpenCode) running on the same machine.
+- **Local mode (offline stdio):** Runs without a domain, tunnel, internet connection, 1MCP bridge, or password. Initial setup uses npm and may need network access for missing packages. If provider dependencies are already installed, use `./bin/webharness setup --local --skip-install` for offline setup. Ideal for local coding agents (Claude Code, Codex, OpenCode) running on the same machine.
   ```bash
   ./bin/webharness setup --local          # installs stdio providers and detects local clients
   ./bin/webharness doctor --local         # verifies local stdio prerequisites

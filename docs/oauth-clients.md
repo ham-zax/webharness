@@ -4,7 +4,7 @@ The gate is multi-tenant by design: each app mints its own OAuth client, identif
 
 ## Passwordless owner approval (Passkeys and terminal codes)
 
-Hosted connectors no longer require an interactive 1MCP admin password. When a connector starts OAuth at `/authorize`, WebHarness displays a unified approval page showing the target machine, verified return address, unverified self-declared application name, and requested permission groups.
+Hosted connectors no longer require an interactive 1MCP admin password. When a connector starts OAuth at `/authorize`, WebHarness displays a unified approval page showing the target machine, registered return address, unverified self-declared application name, and requested permission groups.
 
 ### 1. Pair a passkey (recommended)
 
@@ -47,7 +47,7 @@ webharness clients migrate [--apply]
 
 ## Set up the owner account (legacy / optional)
 
-To approve from a phone or another computer, use [Cloudflare owner sign-in](headless-server.md#browser-routes-behind-access) or the host's admin account. Start in the connector, complete sign-in in the same browser, then check the machine and return address. Clear any permissions you do not want to grant. Choose **Deny** if you did not start the request. A connector with a loopback callback must finish on the device running that connector.
+Password and workstation-link approval are disabled by default, including on bridges with an existing admin account. For temporary compatibility, set `WEBHARNESS_OAUTH_LEGACY_APPROVAL=1` in the deployment env file and redeploy the same profile. Remove the setting and redeploy to return to passwordless approval. The admin console and separately configured [Cloudflare owner sign-in](headless-server.md#browser-routes-behind-access) remain available independently.
 
 The following steps set up the local administrator. For an existing bridge, deploy the updated generated config with `just deploy <profile>` using the bridge's current profile. For a fresh install, `webharness setup` already renders the config.
 
@@ -77,7 +77,7 @@ The connector then registers itself through `POST /register` and builds its own 
 
 Choose one mode per connector. Either leave both optional fields empty and let the connector register itself, or paste a client you minted yourself. Mixing them sends the approval to a client the app registered by itself, and the pasted credentials never take effect. If the address bar shows a `client_id` you did not mint, the credentials did not take effect; delete the connector and start again.
 
-## Approve with a one-time workstation link
+## Approve with a one-time workstation link (legacy opt-in)
 
 Start the connector with the normal `/mcp` URL. Copy its full authorization URL, then run this command as the bridge owner on the workstation hosting that bridge:
 
@@ -146,7 +146,7 @@ Watch for those lines in `one-mcp.log` after clicking Approve. No `/token` line 
 
 ## Lifetime and revocation
 
-An approved connector keeps working until the owner revokes it:
+Approved registrations remain until revoked. On the `server` profile, token lifetimes work as follows.
 
 - Access tokens are issued for 365 days.
 - Refresh authority is 365 days and restarts on every successful rotation, so a connector that refreshes normally never reaches a fixed approval deadline.
@@ -155,9 +155,9 @@ An approved connector keeps working until the owner revokes it:
 
 This is long-lived access, not a promise that a client keeps its credentials or refreshes successfully forever. A client that discards its refresh token needs a new approval.
 
-These choices are scoped to the `server` profile. Other profiles keep the previous 30-day access-token and registration lifetimes, per-tag consent checkboxes, and replay-triggered family revocation.
+These choices are scoped to the `server` profile. Other profiles keep 30-day access tokens, per-tag consent checkboxes, and replay-triggered family revocation. Approved registrations remain durable across profiles.
 
-Revocation is owner-side. Removing a connector in the app's own settings does not notify this server: Gemini, ChatGPT, and Claude disconnects leave the registration and its grant in place until the owner revokes them here. Revoke through the gate's revocation endpoint or by deleting that client's records under the 1MCP state directory, and revoke one client at a time so unrelated connectors keep working.
+Revocation is owner-side. Removing a connector in the app's own settings does not notify this server: Gemini, ChatGPT, and Claude disconnects leave the registration and its grant in place until the owner revokes them here. Run `webharness clients list` and then `webharness clients revoke <clientId>` on the host to revoke a single connector.
 
 ## Multi-client safety
 

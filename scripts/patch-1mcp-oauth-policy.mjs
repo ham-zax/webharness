@@ -182,7 +182,8 @@ export const PATCHES = [
   {
     id: 'access-consent-guard', file: 'build/sdk/legacy/transport/http/server.js', label: 'Cloudflare Access owner verification',
     upstream: 'const consentGuard = createOperatorConsentGuard(adminDomain.adminService, adminEnabled);',
-    patched: 'const consentGuard = accessConsentGuard(createOperatorConsentGuard(adminDomain.adminService, adminEnabled));',
+    previous: ['const consentGuard = accessConsentGuard(createOperatorConsentGuard(adminDomain.adminService, adminEnabled));'],
+    patched: "const consentGuard = accessConsentGuard(createOperatorConsentGuard(adminDomain.adminService, adminEnabled && process.env.WEBHARNESS_OAUTH_LEGACY_APPROVAL === '1'));",
   },
   {
     id: 'access-consent-import', file: 'build/sdk/legacy/transport/http/server.js', label: 'Cloudflare Access verifier',
@@ -219,8 +220,15 @@ export function createOperatorConsentRoutes(authRouter, oauthRouter, guard) {
     id: 'owner-link-route', file: 'build/sdk/legacy/transport/http/server.js', label: 'workstation approval route',
     upstream: '        this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));',
     previous: [`        installOwnerLink(this.app, adminStorageDir, runtimeIdentity.externalUrl, authRouter, oauthFlow);
+        this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));`, `        installOwnerLink(this.app, adminStorageDir, runtimeIdentity.externalUrl, authRouter, oauthFlow);
+        installWebHarnessAuthRoutes(this.app, { configDir: adminStorageDir, externalUrl: runtimeIdentity.externalUrl, authRouter, oauthFlow, oauthProvider: this.oauthProvider });
         this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));`],
-    patched: `        installOwnerLink(this.app, adminStorageDir, runtimeIdentity.externalUrl, authRouter, oauthFlow);
+    patched: `        if (process.env.WEBHARNESS_OAUTH_LEGACY_APPROVAL === '1') {
+            installOwnerLink(this.app, adminStorageDir, runtimeIdentity.externalUrl, authRouter, oauthFlow);
+        } else {
+            // Keep expired bearer links out of the admin SPA fallback.
+            this.app.all('/admin/oauth/owner-link', (_req, res) => res.set('Cache-Control', 'no-store').sendStatus(410));
+        }
         installWebHarnessAuthRoutes(this.app, { configDir: adminStorageDir, externalUrl: runtimeIdentity.externalUrl, authRouter, oauthFlow, oauthProvider: this.oauthProvider });
         this.app.use(createOperatorConsentRoutes(authRouter, oauthRoutes, consentGuard));`,
   },

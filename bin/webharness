@@ -251,6 +251,10 @@ case "$COMMAND" in
     [ "$#" -le 1 ] || { usage >&2; exit 2; }
     # shellcheck source=lib/bridge/common.sh
     source "$ROOT/lib/bridge/common.sh"
+    if [ "${WEBHARNESS_OAUTH_LEGACY_APPROVAL:-0}" != 1 ]; then
+      echo "Workstation links are disabled. Choose Approve from terminal and run webharness approve CODE." >&2
+      exit 2
+    fi
     request_url="${1:-}"
     if [ -z "$request_url" ]; then IFS= read -r request_url || [ -n "$request_url" ]; fi
     node --input-type=module -e 'import {pathToFileURL} from "node:url";
