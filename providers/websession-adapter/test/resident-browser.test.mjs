@@ -279,3 +279,12 @@ test('a retry repeats the steers once, and neither the hook nor the end of the t
   bus.handleDriverEvent({ type: 'settled', turnId, text: 'ok', driverId: VIRTUAL });
   assert.equal(bus.health().activeTurn, null);
 });
+
+test('a permission card is recorded, so an automatic approval can be confirmed afterwards', (t) => {
+  const bus = makeBus(t);
+  bus.registerDriver({ tabId: 1, driverId: VIRTUAL, auto: true });
+  const { turnId } = bus.submitPrompt({ text: 'job' }).body;
+  for (const phase of ['working', 'approving', 'working']) bus.handleDriverEvent({ type: 'status', turnId, phase, driverId: VIRTUAL });
+  const types = fs.readFileSync(bus.ledgerPath, 'utf8').trim().split('\n').map((line) => JSON.parse(line).type);
+  assert.equal(types.filter((type) => type === 'permission_card').length, 1);
+});

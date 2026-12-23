@@ -715,6 +715,7 @@ export class ResidentBus {
       const phase = String(body.phase || '').trim();
       const detail = body.detail ? String(body.detail) : undefined;
       if (body.modelRestoredFrom) this._appendLedger({ type: 'model_restored', turnId: turn.id, from: String(body.modelRestoredFrom).slice(0, 60) });
+      if (phase === 'approving') this._appendLedger({ type: 'permission_card', turnId: turn.id, ...(detail ? { detail } : {}) });
       this._broadcast('turn_status', { turnId: turn.id, phase, ...(detail ? { detail } : {}) });
       return { status: 200, body: { ok: true } };
     }
