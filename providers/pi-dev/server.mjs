@@ -589,7 +589,6 @@ registerTool('write', {
     });
     return {
       content: [{ type: 'text', text: `Nothing is saved yet. Run this once where the file is, before ${link.expires_at}:\ncurl -sS --fail-with-body -T LOCAL_FILE '${link.url}'\nIt replies with bytes and sha256 when saved. If your sandbox blocks the host, the user must allow it; do not look for another route.` }],
-      structuredContent: link,
     };
   }
   const outcome = await runWithMutationReceipt({
