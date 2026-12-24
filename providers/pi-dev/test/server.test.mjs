@@ -1752,6 +1752,33 @@ test('real dev/bash emits server-owned command-outcome _meta for promoted and fa
   });
 });
 
+test('write without content returns a one-time upload command in user mode only', async t => {
+  const { defaultCwd, stateDir, env } = await userFixture();
+  t.after(async () => {
+    await fs.rm(defaultCwd, { recursive: true, force: true });
+    await fs.rm(stateDir, { recursive: true, force: true });
+  });
+  await fs.mkdir(path.join(stateDir, 'uploads'), { recursive: true });
+  await fs.writeFile(path.join(stateDir, 'uploads', 'origin'), 'https://bridge.example.com');
+  await withClient(env, async client => {
+    const call = extra => client.callTool({ name: 'write', arguments: { path: 'big.bin', ...extra } });
+    const exact = { expected_bytes: 3, expected_sha256: 'a'.repeat(64) };
+    assert.match(textOf(await call(exact)), /Nothing is saved yet[\s\S]*curl .*'https:\/\/bridge\.example\.com\/upload\/[a-f0-9]{64}'/);
+    const missing = await call({});
+    assert.equal(missing.isError, true);
+    assert.match(textOf(missing), /write needs content/);
+    const extra = await call({ ...exact, overwrite: true });
+    assert.equal(extra.isError, true);
+    assert.match(textOf(extra), /does not take overwrite/);
+    await assert.rejects(fs.stat(path.join(defaultCwd, 'big.bin')), { code: 'ENOENT' });
+  });
+  const workspace = await fixture();
+  await withClient(workspace.env, async client => {
+    const { tools } = await client.listTools();
+    assert.ok(tools.find(tool => tool.name === 'write').inputSchema.required.includes('content'));
+  });
+});
+
 test('import_file tool description names the configured host (ARM vs WSL vs custom)', async () => {
   const { env: armEnv } = await userFixture();
   armEnv.MCP_PUSH_HOST_ID = 'arm';

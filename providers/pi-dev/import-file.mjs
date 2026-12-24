@@ -90,7 +90,7 @@ async function openSource(reference, signal) {
   throw importError('IMPORT_FILE_DOWNLOAD_FAILED', 'ChatGPT file download exceeded the redirect limit');
 }
 
-async function resolveDestination(defaultCwd, value) {
+export async function resolveDestination(defaultCwd, value) {
   const unresolved = await resolveUserPath(defaultCwd, value, { mustExist: false });
   const name = path.basename(unresolved);
   if (!name || name === '.' || name === '..') {
@@ -110,7 +110,7 @@ async function resolveDestination(defaultCwd, value) {
   return path.join(parent, name);
 }
 
-async function writeAll(handle, buffer, position) {
+export async function writeAll(handle, buffer, position) {
   let offset = 0;
   while (offset < buffer.length) {
     const { bytesWritten } = await handle.write(buffer, offset, buffer.length - offset, position + offset);

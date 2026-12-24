@@ -27,6 +27,7 @@ const executionWorker = process.argv.includes('--dev-execution-worker');
 const { runRead, runEdit, runWrite } = executionWorker ? await import('./files.mjs') : {};
 const { runFileOps } = executionWorker ? await import('./file-ops.mjs') : {};
 const { runImportFile } = executionWorker ? await import('./import-file.mjs') : {};
+const { createUploadLink } = executionWorker ? await import('./upload.mjs') : {};
 const { runReviewChanges } = executionWorker ? await import('./review-changes.mjs') : {};
 const { runBash, runExec } = executionWorker ? await import('./shell.mjs') : {};
 const { runScript, scriptErrorCode } = executionWorker ? await import('./run-script.mjs') : {};
@@ -565,10 +566,11 @@ registerTool('edit', {
 
 registerTool('write', {
   annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
-  description: 'Create-only write; parent must exist unless mkdir_parents=true. overwrite=true atomically replaces an existing regular file. Symlinks and directories are refused. encoding=base64 writes binary content; for many files, write one base64 tar archive and extract it with exec. Content passes through model context, so keep it to small files.',
+  description: 'Create-only write; parent must exist unless mkdir_parents=true. overwrite=true atomically replaces an existing regular file. Symlinks and directories are refused. encoding=base64 writes binary content; for many files, write one base64 tar archive and extract it with exec. Content passes through model context, so keep it to small files.'
+    + (pathMode === 'user' ? ' If the file already exists where you run code (your own sandbox), omit content and give expected_bytes and expected_sha256: the reply is a one-time curl upload command for a new file.' : ''),
   inputSchema: z.object({
     path: modelPath,
-    content: z.string(),
+    content: pathMode === 'user' ? z.string().optional().describe('File content. Omit only to get an upload command') : z.string(),
     overwrite: z.boolean().optional().describe('Atomically replace an existing regular file'),
     encoding: z.enum(['utf8', 'base64']).optional().describe('Content encoding: utf8 (default) or base64 for binary'),
     mode: z.string().regex(/^0?[0-7]{3}$/).optional().describe('Octal permissions such as "755"; default keeps the replaced file mode or uses the umask'),
@@ -579,6 +581,17 @@ registerTool('write', {
   })
 }, async (args, extra) => invoke(async () => {
   const { operation_key: key, ...intent } = args;
+  if (args.content === undefined) {
+    const extras = ['overwrite', 'encoding', 'mode', 'mkdir_parents', 'operation_key'].filter(name => args[name] !== undefined);
+    if (extras.length) throw new Error(`UPLOAD_ARGUMENTS: an upload link creates a new file and does not take ${extras.join(', ')}`);
+    const link = await createUploadLink({
+      stateDir, defaultCwd, path: args.path, bytes: args.expected_bytes, sha256: args.expected_sha256, maxBytes: importMaxBytes,
+    });
+    return {
+      content: [{ type: 'text', text: `Nothing is saved yet. Run this once where the file is, before ${link.expires_at}:\ncurl -sS --fail-with-body -T LOCAL_FILE '${link.url}'\nIt replies with bytes and sha256 when saved. If your sandbox blocks the host, the user must allow it; do not look for another route.` }],
+      structuredContent: link,
+    };
+  }
   const outcome = await runWithMutationReceipt({
     stateDir, pathPolicy, key, kind: 'write', intent, signal: extra.signal,
   }, confirmNoEffect => runWrite({ ...pathPolicy, ...intent }, extra.signal, { confirmNoEffect }),
@@ -628,7 +641,7 @@ if (pathMode === 'user') {
   }
 
   registerTool('import_file', {
-    description: `Import one ChatGPT-native attached or generated file into the ${importDestinationLabel(hostId)} filesystem. This is create-only: the destination parent must already exist and an existing destination is never overwritten. Use this for binary or external file ingress instead of base64, shell downloads, or invented host paths. The source must be a native ChatGPT file value from a trusted OpenAI file host. Relative destinations resolve from the configured default cwd; absolute paths are accepted.`,
+    description: `ChatGPT only; other clients use write. Import one ChatGPT-native attached or generated file into the ${importDestinationLabel(hostId)} filesystem. This is create-only: the destination parent must already exist and an existing destination is never overwritten. Use this for binary or external file ingress instead of base64, shell downloads, or invented host paths. The source must be a native ChatGPT file value from a trusted OpenAI file host. Relative destinations resolve from the configured default cwd; absolute paths are accepted.`,
     inputSchema: z.object({
       file: z.object({
         download_url: z.string(),
@@ -784,7 +797,7 @@ if (mode === 'unrestricted') {
 
   registerTool('bash', {
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
-    description: 'Run a noninteractive Bash program for short known-duration commands (<15s) that need pipes, redirects or other shell syntax. Use dev/exec for literal argv. Queue long noninteractive work with Pueue when it has a completion point. Start persistent dev servers with terminal/terminal_open. For detached jobs, wait on the exit file with companion_log_path. Output is bounded.',
+    description: 'Run a noninteractive Bash program for short known-duration commands (<15s) that need pipes, redirects or other shell syntax. A pipeline reports only its last command, so start with set -eo pipefail when an earlier step must stop the rest. Use dev/exec for literal argv. Queue long noninteractive work with Pueue when it has a completion point. Start persistent dev servers with terminal/terminal_open. For detached jobs, wait on the exit file with companion_log_path. Output is bounded.',
   inputSchema: z.object({
       command: z.string().min(1),
       cwd: cwdPath.optional(),
