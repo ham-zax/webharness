@@ -62,7 +62,7 @@ Persistent state defaults to `${XDG_STATE_HOME:-$HOME/.local/state}/mcp-dev-brid
 |---|---|---|
 | `MCP_DEV_READ_DEFAULT_LINES` | `160` | `0..100000` (`0` disables line default; 16 KiB/file and 2000-line cap still apply; `targets` allows up to 20 files / 32 KiB combined). |
 | `MCP_DEV_MAX_OUTPUT_BYTES` | `16384` | Inline cap for `exec`/`bash`/`run_script` (keeps head + tail, appends `[exit N · Ts]`, writes complete output to `full_output_path`). Lower caps save context tokens. |
-| `MCP_DEV_IMPORT_MAX_BYTES` | `104857600` (100 MiB) | Cap up to 1 GiB for Personal `import_file`. |
+| `MCP_DEV_IMPORT_MAX_BYTES` | `104857600` (100 MiB) | Cap up to 1 GiB for `import_file` and upload links. |
 | `MCP_DEV_MAX_SPOOL_BYTES` | `67108864` (64 MiB) | Per-command retained spool cap (max 256 MiB). |
 | `MCP_DEV_SPOOL_TTL_SECONDS` | `604800` (7 days) | Finalized spool retention; GC runs on startup and after Bash calls. |
 | `MCP_DEV_SPOOL_MAX_TOTAL_BYTES` | `536870912` (512 MiB) | Aggregate finalized spool cap across retained logs. |
